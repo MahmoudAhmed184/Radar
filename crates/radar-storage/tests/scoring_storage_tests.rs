@@ -348,12 +348,28 @@ fn client_profile_cache_ttls_quota_readback_decisions_user_edited_and_audit_reda
             .is_some()
     );
 
-    // Pausing policy preserves rules_version so decision cache stays valid.
+    // Pausing policy preserves rules_version so decision cache stays valid and turns all 4 flags on.
     let paused = store
-        .set_apply_policy_paused(true, Some("WAF"), now)
+        .set_apply_policy_paused(true, Some("Manual break"), now)
         .unwrap();
-    assert!(paused.global_paused);
+    assert!(paused.pause_job_scoring);
+    assert!(paused.pause_draft_regeneration);
+    assert!(paused.pause_prefill_handoff);
+    assert!(paused.pause_auto_apply_on_arrival);
+    assert!(paused.all_workflow_paused());
     assert_eq!(paused.rules_version, 1);
+
+    // Individual pause flags update independently without bumping rules_version.
+    let partial = store
+        .set_apply_policy_pause_flags(true, false, true, false, Some("Partial"), now)
+        .unwrap();
+    assert!(partial.pause_job_scoring);
+    assert!(!partial.pause_draft_regeneration);
+    assert!(partial.pause_prefill_handoff);
+    assert!(!partial.pause_auto_apply_on_arrival);
+    assert!(partial.any_workflow_paused());
+    assert!(!partial.all_workflow_paused());
+    assert_eq!(partial.rules_version, 1);
 
     // 4. `user_edited` draft protection prevents overwriting manual edits without confirmation.
     let mut draft = ProposalDraft {
@@ -734,4 +750,60 @@ fn client_profile_cache_round_trips_full_parsed_metrics_and_ttls() {
     assert_eq!(nf_cached.completed_projects, MetricValue::Value(74));
     assert_eq!(nf_cached.payment_verified, Some(true));
     assert_eq!(nf_cached.buyer_level.as_deref(), Some("صاحب أعمال مميز"));
+}
+
+#[test]
+fn migrate_v42_to_v43_maps_global_paused_to_all_four_flags_and_drops_legacy_column() {
+    for (legacy_paused, expected) in [(1_i64, true), (0_i64, false)] {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("desktop.db");
+        {
+            let store = DesktopStore::open(&db_path).unwrap();
+            drop(store);
+        }
+        // Rewind DB to a v42-style schema with legacy `global_paused` column.
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE apply_policies ADD COLUMN global_paused INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE apply_policies DROP COLUMN pause_job_scoring;
+             ALTER TABLE apply_policies DROP COLUMN pause_draft_regeneration;
+             ALTER TABLE apply_policies DROP COLUMN pause_prefill_handoff;
+             ALTER TABLE apply_policies DROP COLUMN pause_auto_apply_on_arrival;",
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE apply_policies SET global_paused = ?1 WHERE id = 1",
+            rusqlite::params![legacy_paused],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 42_i64).unwrap();
+        drop(conn);
+
+        let migrated = DesktopStore::open(&db_path).unwrap();
+        let pol = migrated.get_apply_policy().unwrap();
+        assert_eq!(pol.pause_job_scoring, expected);
+        assert_eq!(pol.pause_draft_regeneration, expected);
+        assert_eq!(pol.pause_prefill_handoff, expected);
+        assert_eq!(pol.pause_auto_apply_on_arrival, expected);
+        assert_eq!(pol.all_workflow_paused(), expected);
+        assert_eq!(pol.any_workflow_paused(), expected);
+        drop(migrated);
+
+        let check = rusqlite::Connection::open(&db_path).unwrap();
+        let ver: i64 = check
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 43);
+        let cols: Vec<String> = {
+            let mut stmt = check.prepare("PRAGMA table_info(apply_policies)").unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert!(
+            !cols.iter().any(|c| c == "global_paused"),
+            "legacy global_paused column should be dropped: {cols:?}"
+        );
+    }
 }

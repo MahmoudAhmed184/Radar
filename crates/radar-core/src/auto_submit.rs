@@ -374,13 +374,13 @@ pub fn evaluate_auto_submit_guardrails(
     let mut allow_prefill = true;
     let platform = input.job.platform;
 
-    if input.policy.global_paused {
+    if input.policy.pause_prefill_handoff {
         failures.push(AutoSubmitGuardrailFailure::GlobalPaused {
             reason: input
                 .policy
                 .pause_reason
                 .clone()
-                .unwrap_or_else(|| "Paused in Settings → Scoring".into()),
+                .unwrap_or_else(|| "Paused in Settings -> Guardrails".into()),
         });
     }
 
@@ -727,13 +727,13 @@ pub fn evaluate_arrival_preflight(input: &ArrivalPreflightInput<'_>) -> ArrivalP
     if !input.policy.auto_apply_on_arrival_enabled {
         failures.push(ArrivalPreflightFailure::ArrivalDisabled);
     }
-    if input.policy.global_paused {
+    if input.policy.pause_auto_apply_on_arrival || input.policy.pause_prefill_handoff {
         failures.push(ArrivalPreflightFailure::GlobalPaused {
             reason: input
                 .policy
                 .pause_reason
                 .clone()
-                .unwrap_or_else(|| "Paused in Settings → Scoring".into()),
+                .unwrap_or_else(|| "Paused in Settings -> Guardrails".into()),
         });
     }
     if !platform.supports_auto_submit() {
@@ -990,7 +990,7 @@ mod tests {
         let profile = FreelancerProfile::default();
         let resolved = armed_resolved(&job, ApplyAction::PrefillTemplate);
         let mut policy = armed_policy();
-        policy.global_paused = true;
+        policy.pause_prefill_handoff = true;
         policy.daily_cap_cairo = 2;
 
         // Even with enforce_account_guardrails = false, cap/quota/staleness/pause all block!
@@ -1264,7 +1264,7 @@ mod tests {
         assert!(ok.failures.is_empty());
 
         let mut policy_paused = policy_on.clone();
-        policy_paused.global_paused = true;
+        policy_paused.pause_auto_apply_on_arrival = true;
         policy_paused.auto_apply_on_arrival_enabled = false;
         let quiet_on = QuietHoursConfig {
             enabled: true,

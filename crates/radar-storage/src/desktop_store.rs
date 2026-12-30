@@ -399,7 +399,7 @@ const FTS_BACKFILL_BATCH_SIZE: usize = 200;
 
 /// Latest desktop SQLite `PRAGMA user_version`. Keep in sync with the highest migration in
 /// `DesktopStore::init_connection` so existing databases always run newly added migrations.
-pub const CURRENT_DESKTOP_SCHEMA_VERSION: i64 = 42;
+pub const CURRENT_DESKTOP_SCHEMA_VERSION: i64 = 43;
 
 /// Local desktop SQLite (WAL mode) repository mirroring synced/fallback jobs,
 /// filter profiles, quiet hours, local fallback config, and v2 drafting tables:
@@ -715,6 +715,7 @@ impl DesktopStore {
         crate::apply_rules_store::migrate_v39_to_v40(&mut conn)?;
         crate::apply_rules_store::migrate_v40_to_v41(&mut conn)?;
         crate::apply_rules_store::migrate_v41_to_v42(&mut conn)?;
+        crate::scoring_store::migrate_v42_to_v43(&mut conn)?;
         crate::analytics::normalize_job_timestamps(&mut conn)?;
         conn.execute_batch("PRAGMA optimize=0x10002;")
             .map_err(|e| map_sqlite_err(path, e))?;

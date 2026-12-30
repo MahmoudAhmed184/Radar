@@ -626,7 +626,10 @@ pub struct ApplyPolicy {
     pub max_example_chars: usize,
     pub quota_stale_hours: u32,
     pub enforce_account_guardrails: bool,
-    pub global_paused: bool,
+    pub pause_job_scoring: bool,
+    pub pause_draft_regeneration: bool,
+    pub pause_prefill_handoff: bool,
+    pub pause_auto_apply_on_arrival: bool,
     pub pause_reason: Option<String>,
     /// Global opt-in kill switch and default mode for guarded auto-submit (`#166`).
     #[serde(default)]
@@ -673,7 +676,10 @@ impl Default for ApplyPolicy {
             max_example_chars: DEFAULT_MAX_EXAMPLE_CHARS,
             quota_stale_hours: 24,
             enforce_account_guardrails: true,
-            global_paused: false,
+            pause_job_scoring: false,
+            pause_draft_regeneration: false,
+            pause_prefill_handoff: false,
+            pause_auto_apply_on_arrival: false,
             pause_reason: None,
             auto_submit_mode: crate::apply_rules::AutoSubmitMode::Off,
             auto_submit_min_score: None,
@@ -685,6 +691,28 @@ impl Default for ApplyPolicy {
 }
 
 impl ApplyPolicy {
+    pub fn any_workflow_paused(&self) -> bool {
+        self.pause_job_scoring
+            || self.pause_draft_regeneration
+            || self.pause_prefill_handoff
+            || self.pause_auto_apply_on_arrival
+    }
+
+    pub fn all_workflow_paused(&self) -> bool {
+        self.pause_job_scoring
+            && self.pause_draft_regeneration
+            && self.pause_prefill_handoff
+            && self.pause_auto_apply_on_arrival
+    }
+
+    pub fn set_all_workflow_paused(&mut self, paused: bool, reason: Option<String>) {
+        self.pause_job_scoring = paused;
+        self.pause_draft_regeneration = paused;
+        self.pause_prefill_handoff = paused;
+        self.pause_auto_apply_on_arrival = paused;
+        self.pause_reason = if paused { reason } else { None };
+    }
+
     pub fn normalized_band_thresholds(&self) -> (u8, u8) {
         let high = self.high_score_threshold.min(100);
         let mid = self.mid_score_threshold.min(high);
@@ -1007,12 +1035,12 @@ pub fn evaluate_cheap_job_gates(
 ) -> Vec<Stage1GateFailure> {
     let mut failures = Vec::new();
 
-    if policy.global_paused {
+    if policy.pause_job_scoring {
         failures.push(Stage1GateFailure::PolicyPaused {
             reason: policy
                 .pause_reason
                 .clone()
-                .unwrap_or_else(|| "Paused by user or safety guardrail".into()),
+                .unwrap_or_else(|| "Paused in Settings -> Guardrails".into()),
         });
     }
     if !profile.available {

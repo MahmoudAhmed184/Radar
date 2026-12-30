@@ -102,7 +102,10 @@ pub(crate) fn migrate_v16_to_v17(conn: &mut Connection) -> Result<(), StorageErr
             style_example_limit INTEGER NOT NULL DEFAULT 3,
             max_example_chars INTEGER NOT NULL DEFAULT 6000,
             quota_stale_hours INTEGER NOT NULL DEFAULT 24,
-            global_paused INTEGER NOT NULL DEFAULT 0,
+            pause_job_scoring INTEGER NOT NULL DEFAULT 0,
+            pause_draft_regeneration INTEGER NOT NULL DEFAULT 0,
+            pause_prefill_handoff INTEGER NOT NULL DEFAULT 0,
+            pause_auto_apply_on_arrival INTEGER NOT NULL DEFAULT 0,
             pause_reason TEXT,
             updated_at TEXT NOT NULL
         );
@@ -183,7 +186,8 @@ pub(crate) fn migrate_v16_to_v17(conn: &mut Connection) -> Result<(), StorageErr
             max_open_projects, max_in_progress_projects, max_ongoing_communications, max_offers,
             allow_new_client_metrics, allow_missing_client_metrics, allow_missing_budget,
             system_prompt_id, style_example_limit, max_example_chars, quota_stale_hours,
-            global_paused, pause_reason, updated_at
+            pause_job_scoring, pause_draft_regeneration, pause_prefill_handoff,
+            pause_auto_apply_on_arrival, pause_reason, updated_at
          ) VALUES (
             1, 1, 80, 65, 5,
             3, 3, 180,
@@ -191,7 +195,7 @@ pub(crate) fn migrate_v16_to_v17(conn: &mut Connection) -> Result<(), StorageErr
             NULL, NULL, NULL, NULL,
             1, 1, 1,
             ?1, 3, 6000, 24,
-            0, NULL, ?2
+            0, 0, 0, 0, NULL, ?2
          )",
         params![default_sys_id, now],
     )?;
@@ -353,6 +357,68 @@ pub(crate) fn migrate_v38_to_v39(conn: &mut Connection) -> Result<(), StorageErr
     }
 
     tx.pragma_update(None, "user_version", 39_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Additive migration `v42 -> v43` for the Settings redesign:
+/// Splits `apply_policies.global_paused` into 4 independent pause flags:
+/// - `pause_job_scoring`
+/// - `pause_draft_regeneration`
+/// - `pause_prefill_handoff`
+/// - `pause_auto_apply_on_arrival`
+///
+/// Existing databases with `global_paused = 1` turn all 4 flags on so nothing silently resumes,
+/// then drop the legacy `global_paused` column.
+pub(crate) fn migrate_v42_to_v43(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 43 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+
+    for (col, ddl) in [
+        (
+            "pause_job_scoring",
+            "ALTER TABLE apply_policies ADD COLUMN pause_job_scoring INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "pause_draft_regeneration",
+            "ALTER TABLE apply_policies ADD COLUMN pause_draft_regeneration INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "pause_prefill_handoff",
+            "ALTER TABLE apply_policies ADD COLUMN pause_prefill_handoff INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "pause_auto_apply_on_arrival",
+            "ALTER TABLE apply_policies ADD COLUMN pause_auto_apply_on_arrival INTEGER NOT NULL DEFAULT 0",
+        ),
+    ] {
+        crate::ensure_column(&tx, "apply_policies", col, ddl)?;
+    }
+
+    let has_legacy_col: bool = {
+        let mut stmt = tx.prepare("PRAGMA table_info(apply_policies)")?;
+        stmt.query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("global_paused"))
+    };
+    if has_legacy_col {
+        tx.execute(
+            "UPDATE apply_policies SET
+                pause_job_scoring = 1,
+                pause_draft_regeneration = 1,
+                pause_prefill_handoff = 1,
+                pause_auto_apply_on_arrival = 1
+             WHERE global_paused != 0",
+            [],
+        )?;
+        tx.execute("ALTER TABLE apply_policies DROP COLUMN global_paused", [])?;
+    }
+
+    tx.pragma_update(None, "user_version", 43_i64)?;
     tx.commit()?;
     Ok(())
 }
@@ -600,9 +666,12 @@ impl DesktopStore {
                 max_example_chars = ?24,
                 quota_stale_hours = ?25,
                 enforce_account_guardrails = ?26,
-                global_paused = ?27,
-                pause_reason = ?28,
-                updated_at = ?29
+                pause_job_scoring = ?27,
+                pause_draft_regeneration = ?28,
+                pause_prefill_handoff = ?29,
+                pause_auto_apply_on_arrival = ?30,
+                pause_reason = ?31,
+                updated_at = ?32
              WHERE id = 1",
             params![
                 next_ver,
@@ -631,7 +700,10 @@ impl DesktopStore {
                 policy.max_example_chars.clamp(500, 20_000) as i64,
                 i64::from(policy.quota_stale_hours),
                 i64::from(policy.enforce_account_guardrails),
-                i64::from(policy.global_paused),
+                i64::from(policy.pause_job_scoring),
+                i64::from(policy.pause_draft_regeneration),
+                i64::from(policy.pause_prefill_handoff),
+                i64::from(policy.pause_auto_apply_on_arrival),
                 policy.pause_reason,
                 ts_str,
             ],
@@ -647,7 +719,8 @@ impl DesktopStore {
         Ok(saved)
     }
 
-    /// Updates global pause status without bumping `rules_version`, preserving Stage 2a decision caches.
+    /// Sets all 4 independent workflow pause flags together without bumping `rules_version`,
+    /// preserving Stage 2a decision caches.
     pub fn set_apply_policy_paused(
         &self,
         paused: bool,
@@ -665,8 +738,60 @@ impl DesktopStore {
             None
         };
         conn.execute(
-            "UPDATE apply_policies SET global_paused = ?1, pause_reason = ?2, updated_at = ?3 WHERE id = 1",
+            "UPDATE apply_policies SET
+                pause_job_scoring = ?1,
+                pause_draft_regeneration = ?1,
+                pause_prefill_handoff = ?1,
+                pause_auto_apply_on_arrival = ?1,
+                pause_reason = ?2,
+                updated_at = ?3
+             WHERE id = 1",
             params![i64::from(paused), clean_reason, ts_str],
+        )?;
+        get_apply_policy_conn(&conn)
+    }
+
+    /// Updates all 4 independent workflow pause flags individually without bumping `rules_version`.
+    pub fn set_apply_policy_pause_flags(
+        &self,
+        pause_job_scoring: bool,
+        pause_draft_regeneration: bool,
+        pause_prefill_handoff: bool,
+        pause_auto_apply_on_arrival: bool,
+        reason: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<ApplyPolicy, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let ts_str = format_utc_secs(truncate_utc_secs(now));
+        let any_paused = pause_job_scoring
+            || pause_draft_regeneration
+            || pause_prefill_handoff
+            || pause_auto_apply_on_arrival;
+        let clean_reason = if any_paused {
+            reason
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        } else {
+            None
+        };
+        conn.execute(
+            "UPDATE apply_policies SET
+                pause_job_scoring = ?1,
+                pause_draft_regeneration = ?2,
+                pause_prefill_handoff = ?3,
+                pause_auto_apply_on_arrival = ?4,
+                pause_reason = ?5,
+                updated_at = ?6
+             WHERE id = 1",
+            params![
+                i64::from(pause_job_scoring),
+                i64::from(pause_draft_regeneration),
+                i64::from(pause_prefill_handoff),
+                i64::from(pause_auto_apply_on_arrival),
+                clean_reason,
+                ts_str,
+            ],
         )?;
         get_apply_policy_conn(&conn)
     }
@@ -1359,7 +1484,8 @@ pub(crate) fn get_apply_policy_conn(conn: &Connection) -> Result<ApplyPolicy, St
                 max_offers, allow_new_client_metrics, allow_missing_client_metrics,
                 allow_missing_budget, system_prompt_id, style_example_limit,
                 max_example_chars, quota_stale_hours, enforce_account_guardrails,
-                global_paused, pause_reason, auto_submit_mode, auto_submit_min_score,
+                pause_job_scoring, pause_draft_regeneration, pause_prefill_handoff,
+                pause_auto_apply_on_arrival, pause_reason, auto_submit_mode, auto_submit_min_score,
                 auto_apply_on_arrival_enabled, auto_apply_respect_quiet_hours, updated_at
          FROM apply_policies WHERE id = 1",
         [],
@@ -1383,11 +1509,11 @@ pub(crate) fn get_apply_policy_conn(conn: &Connection) -> Result<ApplyPolicy, St
             let ex_limit: i64 = r.get(22)?;
             let ex_chars: i64 = r.get(23)?;
             let stale_h: i64 = r.get(24)?;
-            let auto_submit_mode_raw: String = r.get(28)?;
-            let auto_submit_min_score_raw: Option<i64> = r.get(29)?;
-            let auto_apply_enabled: bool = r.get::<_, i64>(30)? != 0;
-            let auto_apply_respect_quiet: bool = r.get::<_, i64>(31)? != 0;
-            let updated_raw: String = r.get(32)?;
+            let auto_submit_mode_raw: String = r.get(31)?;
+            let auto_submit_min_score_raw: Option<i64> = r.get(32)?;
+            let auto_apply_enabled: bool = r.get::<_, i64>(33)? != 0;
+            let auto_apply_respect_quiet: bool = r.get::<_, i64>(34)? != 0;
+            let updated_raw: String = r.get(35)?;
             let high_u8 =
                 u8::try_from(high_thr.clamp(0, 100)).unwrap_or(DEFAULT_HIGH_SCORE_THRESHOLD);
             let mid_u8 = u8::try_from(mid_thr.clamp(0, i64::from(high_u8)))
@@ -1421,8 +1547,11 @@ pub(crate) fn get_apply_policy_conn(conn: &Connection) -> Result<ApplyPolicy, St
                 max_example_chars: usize::try_from(ex_chars.clamp(500, 20_000)).unwrap_or(6000),
                 quota_stale_hours: u32::try_from(stale_h.max(0)).unwrap_or(24),
                 enforce_account_guardrails: r.get::<_, i64>(25)? != 0,
-                global_paused: r.get::<_, i64>(26)? != 0,
-                pause_reason: r.get(27)?,
+                pause_job_scoring: r.get::<_, i64>(26)? != 0,
+                pause_draft_regeneration: r.get::<_, i64>(27)? != 0,
+                pause_prefill_handoff: r.get::<_, i64>(28)? != 0,
+                pause_auto_apply_on_arrival: r.get::<_, i64>(29)? != 0,
+                pause_reason: r.get(30)?,
                 auto_submit_mode: radar_core::AutoSubmitMode::from_str(&auto_submit_mode_raw)
                     .unwrap_or_default(),
                 auto_submit_min_score: auto_submit_min_score_raw

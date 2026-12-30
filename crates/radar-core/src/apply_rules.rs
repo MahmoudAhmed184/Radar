@@ -50,7 +50,7 @@ impl ApplyAction {
         match self {
             ApplyAction::PrefillTemplate => "Prefill with template",
             ApplyAction::OpenPropose => "Open Composer",
-            ApplyAction::AiGenerateAndPrefill => "AI Generate & Prefill",
+            ApplyAction::AiGenerateAndPrefill => "Propose with AI",
         }
     }
 
@@ -58,7 +58,7 @@ impl ApplyAction {
         match self {
             ApplyAction::PrefillTemplate => "Prefill",
             ApplyAction::OpenPropose => "Open Composer",
-            ApplyAction::AiGenerateAndPrefill => "AI Prefill",
+            ApplyAction::AiGenerateAndPrefill => "Propose with AI",
         }
     }
 
@@ -652,9 +652,9 @@ impl ResolvedApplySettings {
         mode: AutoSubmitMode,
         platform: Platform,
         platform_auto_submit_enabled: bool,
-        global_paused: bool,
+        prefill_handoff_paused: bool,
     ) -> bool {
-        !global_paused
+        !prefill_handoff_paused
             && mode != AutoSubmitMode::Off
             && platform.supports_auto_submit()
             && platform_auto_submit_enabled
@@ -672,9 +672,9 @@ impl ResolvedApplySettings {
         global_enabled: bool,
         platform: Platform,
         platform_enabled: bool,
-        global_paused: bool,
+        auto_apply_or_prefill_paused: bool,
     ) -> bool {
-        !global_paused
+        !auto_apply_or_prefill_paused
             && global_enabled
             && platform.supports_auto_submit()
             && platform_enabled
@@ -1678,11 +1678,11 @@ mod tests {
         );
         assert_eq!(
             ApplyAction::AiGenerateAndPrefill.display_name(),
-            "AI Generate & Prefill"
+            "Propose with AI"
         );
         assert_eq!(
             ApplyAction::AiGenerateAndPrefill.short_label(),
-            "AI Prefill"
+            "Propose with AI"
         );
 
         // Verify rule stacking resolves AiGenerateAndPrefill along with persona, prompts, style & pricing.

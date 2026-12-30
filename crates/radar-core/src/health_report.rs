@@ -59,7 +59,7 @@ pub struct SanitizedPlatformHealth {
     pub coverage_warning: Option<SanitizedCoverageWarning>,
 }
 
-/// Allowlisted health report copied to clipboard from Settings -> Sources (#27).
+/// Allowlisted health report copied to clipboard from Settings -> Platforms (#27).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SanitizedHealthReport {
     pub app_version: String,
