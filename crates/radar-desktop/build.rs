@@ -25,11 +25,7 @@ fn main() {
         "radar-desktop.exe",
         version,
     )
-    .names(
-        "Radar: Freelance Job Monitor",
-        "Radar",
-        "Mahmoud Ahmed",
-    );
+    .names("Radar: Freelance Job Monitor", "Radar", "Mahmoud Ahmed");
 
     if let Err(err) = rune_update::win_install::resources::embed(&resources) {
         panic!("failed to embed Windows executable resources: {err}");
