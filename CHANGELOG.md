@@ -3,6 +3,10 @@
 All notable changes to Radar are recorded in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.1.0] - 2026-12-30
+
+First stable release of Radar under a proprietary All Rights Reserved license, featuring cross-platform desktop clients (Linux, macOS, Windows on `x86_64` and `aarch64`), headless Axum `radar-server`, Chrome/Firefox MV3 companion extension, and Ed25519-signed self-updates.
+
 ## [0.1.0-alpha.1] - 2026-12-30
 
 Initial alpha release of Radar under a proprietary All Rights Reserved license, with cross-platform desktop builds, headless server, companion extension, and signed self-update pipeline.
