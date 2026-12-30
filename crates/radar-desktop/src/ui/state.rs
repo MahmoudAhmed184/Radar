@@ -1076,7 +1076,7 @@ pub struct AppState {
     pub ai_prefill_in_flight: BTreeMap<i64, crate::ai_pipeline::AiPrefillStage>,
     pub(crate) ai_prefill_async_events: Arc<Mutex<Vec<crate::ai_pipeline::AiPrefillPipelineEvent>>>,
 
-    // Ordered Apply Rules (#63)
+    // Ordered Apply Rules & Guarded Auto-submit (#63, #166)
     pub apply_rules: Vec<ApplyRule>,
     pub default_apply_action: ApplyAction,
     pub apply_rule_editor: Option<Box<ApplyRuleEditorState>>,
@@ -1087,6 +1087,10 @@ pub struct AppState {
     pub ar_persona_select: SelectState,
     pub ar_sys_prompt_select: SelectState,
     pub ar_prompt_tpl_select: SelectState,
+    pub auto_submit_min_score_input: TextEdit,
+    pub auto_submit_min_score_error: Option<String>,
+    pub pending_auto_submit_mode_confirm: Option<radar_core::AutoSubmitMode>,
+    pub auto_submit_audit_log: Vec<ApplyAuditEntry>,
 
     // Client-metric scoring, drafting policy, and ranked prefill queue (#23)
     pub freelancer_profile: FreelancerProfile,
@@ -1188,6 +1192,7 @@ impl AppState {
                 enabled: true,
                 alerts_muted: false,
                 listing_source_mode: ListingSourceMode::HtmlOnly,
+                auto_submit_enabled: false,
             })
             .collect();
         let quiet = QuietHoursConfig::default();
@@ -1540,6 +1545,10 @@ impl AppState {
             ar_persona_select: SelectState::default(),
             ar_sys_prompt_select: SelectState::default(),
             ar_prompt_tpl_select: SelectState::default(),
+            auto_submit_min_score_input: TextEdit::new(""),
+            auto_submit_min_score_error: None,
+            pending_auto_submit_mode_confirm: None,
+            auto_submit_audit_log: Vec::new(),
             fp_min_budget_input: TextEdit::new(
                 default_fp
                     .min_budget
@@ -2412,6 +2421,7 @@ impl AppState {
             load_jobs || load_config || (load_tracked && self.sidebar_view == SidebarView::Tracked);
         if reload_job_view {
             if let Ok(pol) = engine.store.get_apply_policy() {
+                self.sync_auto_submit_inputs_from_policy(&pol);
                 self.apply_policy = pol;
             }
             self.refresh_counts_from_store();
@@ -6033,12 +6043,13 @@ impl AppState {
         dirty
     }
 
-    /// Resolves effective Apply settings for `job` using the shared `radar-core` resolver (`#63`).
+    /// Resolves effective Apply settings for `job` using the shared `radar-core` resolver (`#63`, `#166`).
     pub fn resolve_apply_settings_for_job(&self, job: &DesktopJob) -> ResolvedApplySettings {
         let latest_score = self.apply_decisions.get(&job.id).and_then(|d| d.score);
         let ctx = ApplyRuleMatchContext::from_job(&job.job, latest_score, &job.matched_profile_ids);
         let defaults = ApplyResolutionDefaults {
             default_apply_action: self.default_apply_action,
+            auto_submit_mode: self.apply_policy.auto_submit_mode,
             default_templates: &self.default_templates,
             personas: &self.personas,
             system_prompts: &self.system_prompts,
@@ -8037,6 +8048,7 @@ impl AppState {
                 enabled: true,
                 alerts_muted: false,
                 listing_source_mode: normalized,
+                auto_submit_enabled: false,
             });
         }
         if let (Some(engine), Some(rt)) = (&self.engine, &self.tokio_handle) {
@@ -8083,6 +8095,7 @@ impl AppState {
                 enabled: true,
                 alerts_muted: next_muted,
                 listing_source_mode: ListingSourceMode::HtmlOnly,
+                auto_submit_enabled: false,
             });
         }
         if let Some(eng) = &self.engine {
@@ -8112,6 +8125,7 @@ impl AppState {
                 enabled: next,
                 alerts_muted: false,
                 listing_source_mode: ListingSourceMode::HtmlOnly,
+                auto_submit_enabled: false,
             });
         }
         if let (Some(engine), Some(rt)) = (&self.engine, &self.tokio_handle) {
@@ -8123,6 +8137,61 @@ impl AppState {
         self.push_toast(
             format!(
                 "{} {}",
+                platform.display_name(),
+                if next { "enabled" } else { "disabled" }
+            ),
+            None,
+        );
+    }
+
+    pub fn is_platform_auto_submit_enabled(&self, platform: Platform) -> bool {
+        if !platform.supports_auto_submit() {
+            return false;
+        }
+        self.platform_preferences
+            .iter()
+            .find(|p| p.platform == platform)
+            .is_some_and(|p| p.auto_submit_enabled)
+    }
+
+    pub fn toggle_platform_auto_submit_enabled(&mut self, platform: Platform) {
+        if !platform.supports_auto_submit() {
+            self.push_toast(
+                format!(
+                    "{} auto-submit is unavailable until live selectors are verified (#48).",
+                    platform.display_name()
+                ),
+                None,
+            );
+            return;
+        }
+        let next = !self.is_platform_auto_submit_enabled(platform);
+        if let Some(engine) = &self.engine
+            && let Err(err) = engine
+                .store
+                .set_platform_auto_submit_enabled(platform, next)
+        {
+            self.push_toast(format!("Failed to update auto-submit setting: {err}"), None);
+            return;
+        }
+        if let Some(pref) = self
+            .platform_preferences
+            .iter_mut()
+            .find(|p| p.platform == platform)
+        {
+            pref.auto_submit_enabled = next;
+        } else {
+            self.platform_preferences.push(PlatformPreference {
+                platform,
+                enabled: true,
+                alerts_muted: false,
+                listing_source_mode: ListingSourceMode::HtmlOnly,
+                auto_submit_enabled: next,
+            });
+        }
+        self.push_toast(
+            format!(
+                "{} auto-submit {}",
                 platform.display_name(),
                 if next { "enabled" } else { "disabled" }
             ),

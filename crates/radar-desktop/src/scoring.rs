@@ -43,7 +43,7 @@ impl SubmissionBridge for BridgeServer {
     }
 
     fn prefill_draft(&self, req: &PrefillRequest) -> AutofillDispatchOutcome {
-        <BridgeServer as PrefillTransportPort>::dispatch_autofill(self, req)
+        <BridgeServer as PrefillTransportPort>::dispatch_autofill(self, req, false)
     }
 }
 
@@ -1731,9 +1731,16 @@ pub fn handoff_draft_to_prefill_with_context(
     updated_draft.expires_at = Some(now + Duration::seconds(PREFILL_TTL_SECS));
     updated_draft.updated_at = now;
     let action_taken = match &outcome {
-        AutofillDispatchOutcome::Prefilled { .. } | AutofillDispatchOutcome::Partial { .. } => {
+        AutofillDispatchOutcome::Prefilled { .. }
+        | AutofillDispatchOutcome::Partial { .. }
+        | AutofillDispatchOutcome::Submitted { .. } => {
             updated_draft.status = DraftStatus::Prefilled;
             updated_draft.error_reason = None;
+            updated_draft.status.as_str().to_string()
+        }
+        AutofillDispatchOutcome::SubmitBlocked { message, .. } => {
+            updated_draft.status = DraftStatus::Prefilled;
+            updated_draft.error_reason = Some(message.clone());
             updated_draft.status.as_str().to_string()
         }
         AutofillDispatchOutcome::AlreadyBid { .. } => {

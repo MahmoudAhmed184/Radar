@@ -1,7 +1,7 @@
 import type { BridgeAiProvider } from '../entities/ai/chat-url';
 
 export const BRIDGE_DEFAULT_PORT = 8788;
-export const BRIDGE_PROTOCOL_VERSION = 1;
+export const BRIDGE_PROTOCOL_VERSION = 2;
 export const BRIDGE_CLOSE_DISPLACED = 4001;
 export const BRIDGE_CLOSE_AUTH_FAILED = 4002;
 export const BRIDGE_KEEPALIVE_MS = 20_000;
@@ -35,12 +35,25 @@ export type AiGenerateStatus =
 export type AutofillStatus =
   | 'applied'
   | 'partial'
+  | 'submitted'
+  | 'submit_blocked'
   | 'login_required'
   | 'already_bid'
   | 'form_not_found'
   | 'permission_required'
   | 'unsupported'
   | 'expired';
+
+export type SubmitBlockReason =
+  | 'captcha_detected'
+  | 'missing_required_field'
+  | 'invalid_field_value'
+  | 'field_skipped_non_empty'
+  | 'submit_button_not_found'
+  | 'submit_button_disabled'
+  | 'submit_selectors_unverified'
+  | 'form_validation_failed'
+  | 'partial_fill';
 
 export type AutofillFieldOutcome =
   | 'filled'
@@ -81,6 +94,7 @@ export interface AutofillProposalPayload {
   bid_usd?: number;
   delivery_days?: number;
   force_overwrite: boolean;
+  submit: boolean;
 }
 
 export interface AutofillFieldResult {
@@ -151,6 +165,7 @@ export type BridgeMessage =
       status: AutofillStatus;
       fields?: AutofillFieldResult[];
       form_limits?: PrefillFormLimits;
+      submit_block_reason?: SubmitBlockReason;
       tab_url?: string;
       error?: string;
     };

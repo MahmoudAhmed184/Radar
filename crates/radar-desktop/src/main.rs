@@ -474,6 +474,7 @@ fn start_background_services(
                         radar_desktop::NotificationPrefillOutcome::AiGenerateAndPrefill {
                             job_id,
                             job_key: open_key,
+                            auto_submit_requested,
                         } => {
                             if !active_set
                                 .lock()
@@ -516,6 +517,7 @@ fn start_background_services(
                                 Some(http_transport),
                                 bridge.clone(),
                                 Some(sync_tx),
+                                auto_submit_requested,
                             );
                             let initial_stage = if matches!(
                                 input.meta.mode,
@@ -553,7 +555,7 @@ fn start_background_services(
                                     .unwrap_or_else(|e| e.into_inner())
                                     .remove(&job_id);
                                 match outcome {
-                                    radar_desktop::ai_pipeline::AiPrefillPipelineOutcome::GenerationFailed { reason }
+                                    radar_desktop::ai_pipeline::AiPrefillPipelineOutcome::GenerationFailed { reason, .. }
                                     | radar_desktop::ai_pipeline::AiPrefillPipelineOutcome::DraftSaveFailed { reason } => {
                                         let _ = sink_ev.notify_prefill_failure_with_view(
                                             &open_key_ev,
@@ -601,9 +603,34 @@ fn start_background_services(
                                         proposal_text,
                                         job_url,
                                         outcome: prefill_out,
+                                        submit_sent,
+                                        auto_submit_failure_reasons,
                                         ..
                                     } => match prefill_out {
-                                        radar_desktop::AutofillDispatchOutcome::Prefilled { .. } => {}
+                                        radar_desktop::AutofillDispatchOutcome::Submitted { .. } => {}
+                                        radar_desktop::AutofillDispatchOutcome::SubmitBlocked {
+                                            message,
+                                            ..
+                                        } => {
+                                            let _ = sink_ev.notify_prefill_failure_with_view(
+                                                &open_key_ev,
+                                                "Auto-submit stopped (form prefilled)",
+                                                &message,
+                                                None,
+                                                "inbox",
+                                            );
+                                        }
+                                        radar_desktop::AutofillDispatchOutcome::Prefilled { .. } => {
+                                            if !submit_sent && !auto_submit_failure_reasons.is_empty() {
+                                                let _ = sink_ev.notify_prefill_failure_with_view(
+                                                    &open_key_ev,
+                                                    "Auto-submit stopped (form prefilled)",
+                                                    &auto_submit_failure_reasons.join("; "),
+                                                    None,
+                                                    "inbox",
+                                                );
+                                            }
+                                        }
                                         radar_desktop::AutofillDispatchOutcome::Partial { summary, .. } => {
                                             let _ = sink_ev.notify_prefill_failure_with_view(
                                                 &open_key_ev,
@@ -627,42 +654,64 @@ fn start_background_services(
                                                 "inbox",
                                             );
                                         }
+                                        radar_desktop::AutofillDispatchOutcome::Disconnected { .. }
+                                        | radar_desktop::AutofillDispatchOutcome::Expired { .. }
+                                            if submit_sent =>
+                                        {
+                                            let _ = sink_ev.notify_prefill_failure_with_view(
+                                                &open_key_ev,
+                                                "Auto-submit outcome unknown",
+                                                "Check the open tab before retrying.",
+                                                None,
+                                                "inbox",
+                                            );
+                                        }
                                         radar_desktop::AutofillDispatchOutcome::Disconnected { ref reason, .. }
                                         | radar_desktop::AutofillDispatchOutcome::Expired { ref reason, .. }
                                         | radar_desktop::AutofillDispatchOutcome::Rejected { ref reason, .. } => {
-                                            let already_opened = matches!(
-                                                prefill_out,
-                                                radar_desktop::AutofillDispatchOutcome::Rejected {
-                                                    tab_url: Some(_),
-                                                    ..
-                                                }
-                                            );
-                                            let clip = radar_desktop::SystemClipboard;
-                                            let copied = radar_desktop::ClipboardPort::copy_text(&clip, &proposal_text).is_ok();
-                                            let opened = if already_opened {
-                                                false
+                                            if submit_sent {
+                                                let _ = sink_ev.notify_prefill_failure_with_view(
+                                                    &open_key_ev,
+                                                    "Auto-submit failed",
+                                                    reason,
+                                                    None,
+                                                    "composer",
+                                                );
                                             } else {
-                                                let launcher = radar_desktop::SystemUrlLauncher;
-                                                radar_desktop::UrlLauncher::open_url_with_token(
-                                                    &launcher,
-                                                    &job_url,
-                                                    activation_token.as_deref(),
-                                                )
-                                                .is_ok()
-                                            };
-                                            let suffix = match (copied, opened) {
-                                                (true, true) => " Draft copied and project opened.",
-                                                (true, false) => " Draft copied to clipboard.",
-                                                (false, true) => " Project opened in browser.",
-                                                (false, false) => "",
-                                            };
-                                            let _ = sink_ev.notify_prefill_failure_with_view(
-                                                &open_key_ev,
-                                                "AI Prefill — draft saved, browser prefill failed",
-                                                &format!("{reason}{suffix}"),
-                                                None,
-                                                "composer",
-                                            );
+                                                let already_opened = matches!(
+                                                    prefill_out,
+                                                    radar_desktop::AutofillDispatchOutcome::Rejected {
+                                                        tab_url: Some(_),
+                                                        ..
+                                                    }
+                                                );
+                                                let clip = radar_desktop::SystemClipboard;
+                                                let copied = radar_desktop::ClipboardPort::copy_text(&clip, &proposal_text).is_ok();
+                                                let opened = if already_opened {
+                                                    false
+                                                } else {
+                                                    let launcher = radar_desktop::SystemUrlLauncher;
+                                                    radar_desktop::UrlLauncher::open_url_with_token(
+                                                        &launcher,
+                                                        &job_url,
+                                                        activation_token.as_deref(),
+                                                    )
+                                                    .is_ok()
+                                                };
+                                                let suffix = match (copied, opened) {
+                                                    (true, true) => " Draft copied and project opened.",
+                                                    (true, false) => " Draft copied to clipboard.",
+                                                    (false, true) => " Project opened in browser.",
+                                                    (false, false) => "",
+                                                };
+                                                let _ = sink_ev.notify_prefill_failure_with_view(
+                                                    &open_key_ev,
+                                                    "AI Prefill — draft saved, browser prefill failed",
+                                                    &format!("{reason}{suffix}"),
+                                                    None,
+                                                    "composer",
+                                                );
+                                            }
                                         }
                                     },
                                 }
@@ -1935,6 +1984,41 @@ fn main() {
             ("settings-apply-rules", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.seed_demo_apply_rules();
+                s.seed_demo_auto_submit_audit_log();
+                s.apply_policy.auto_submit_mode = radar_core::AutoSubmitMode::RulesOnly;
+                s.apply_policy.auto_submit_min_score = Some(80);
+                s.auto_submit_min_score_input = rune::TextEdit::new("80");
+                if let Some(p) = s
+                    .platform_preferences
+                    .iter_mut()
+                    .find(|p| p.platform == radar_core::Platform::Mostaql)
+                {
+                    p.auto_submit_enabled = true;
+                }
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::ApplyRules);
+            }),
+            ("apply-auto-submit-armed", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.all_drafts.clear();
+                s.apply_rules.clear();
+                s.default_apply_action = radar_core::ApplyAction::PrefillTemplate;
+                s.apply_policy.global_paused = false;
+                s.apply_policy.auto_submit_mode = radar_core::AutoSubmitMode::DefaultOn;
+                if let Some(p) = s
+                    .platform_preferences
+                    .iter_mut()
+                    .find(|p| p.platform == radar_core::Platform::Mostaql)
+                {
+                    p.auto_submit_enabled = true;
+                }
+                s.selected_job_id = Some(1);
+                s.dismiss_all_toasts();
+            }),
+            ("auto-submit-risk-confirm", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.seed_demo_apply_rules();
+                s.pending_auto_submit_mode_confirm = Some(radar_core::AutoSubmitMode::RulesOnly);
                 s.dismiss_all_toasts();
                 s.open_settings(SettingsTab::ApplyRules);
             }),

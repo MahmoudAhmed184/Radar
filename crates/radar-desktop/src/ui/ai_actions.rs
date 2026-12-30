@@ -651,6 +651,7 @@ impl AppState {
             Some(saved_id),
             true,
             "Prefilling browser…",
+            None,
         );
     }
 
@@ -1909,7 +1910,7 @@ impl AppState {
                     self.start_job_offer_ai_estimate(job_id);
                 }
                 crate::ui::state::PendingGeminiPrivacyAction::AiPrefill(job_id) => {
-                    self.start_ai_generate_and_prefill(job_id, false);
+                    self.start_ai_generate_and_prefill(job_id, false, None);
                 }
                 crate::ui::state::PendingGeminiPrivacyAction::ScoreJob(job_id) => {
                     self.start_score_job_now(job_id);

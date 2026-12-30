@@ -98,6 +98,87 @@ impl FromStr for ApplyAction {
     }
 }
 
+/// Global opt-in kill switch and fallback default for guarded auto-submit (`#166`).
+///
+/// - `Off` (default): hard kill switch blocking all auto-submit even if a rule enables it.
+/// - `RulesOnly`: only auto-submit when a matching Apply Rule sets `auto_submit: Some(true)`.
+/// - `DefaultOn`: auto-submit unmatched jobs unless a matching Apply Rule sets `auto_submit: Some(false)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoSubmitMode {
+    #[default]
+    Off,
+    RulesOnly,
+    DefaultOn,
+}
+
+impl AutoSubmitMode {
+    pub const ALL: [AutoSubmitMode; 3] = [
+        AutoSubmitMode::Off,
+        AutoSubmitMode::RulesOnly,
+        AutoSubmitMode::DefaultOn,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AutoSubmitMode::Off => "off",
+            AutoSubmitMode::RulesOnly => "rules_only",
+            AutoSubmitMode::DefaultOn => "default_on",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            AutoSubmitMode::Off => "Off (kill switch)",
+            AutoSubmitMode::RulesOnly => "Rules only",
+            AutoSubmitMode::DefaultOn => "Default on",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            AutoSubmitMode::Off => "Off",
+            AutoSubmitMode::RulesOnly => "Rules only",
+            AutoSubmitMode::DefaultOn => "Default on",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            AutoSubmitMode::Off => 0,
+            AutoSubmitMode::RulesOnly => 1,
+            AutoSubmitMode::DefaultOn => 2,
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => AutoSubmitMode::RulesOnly,
+            2 => AutoSubmitMode::DefaultOn,
+            _ => AutoSubmitMode::Off,
+        }
+    }
+}
+
+impl fmt::Display for AutoSubmitMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AutoSubmitMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "disabled" => Ok(AutoSubmitMode::Off),
+            "rules_only" | "rules" => Ok(AutoSubmitMode::RulesOnly),
+            "default_on" | "on" => Ok(AutoSubmitMode::DefaultOn),
+            other => Err(format!("unknown auto-submit mode: {other}")),
+        }
+    }
+}
+
 /// Ordered Apply Rule stored in desktop SQLite (`apply_rules`, `#63`).
 ///
 /// Completely separate from Inbox `FilterProfile`s — never changes Inbox matching or alerts.
@@ -153,6 +234,9 @@ pub struct ApplyRule {
     pub price_position_pct: Option<u8>,
     #[serde(default)]
     pub extra_days: Option<u16>,
+    /// Separate opt-in auto-submit override (`None` = inherit, `Some(true)` = arm, `Some(false)` = force off) (`#166`).
+    #[serde(default)]
+    pub auto_submit: Option<bool>,
 }
 
 impl Default for ApplyRule {
@@ -182,6 +266,7 @@ impl Default for ApplyRule {
             include_style_examples: None,
             price_position_pct: None,
             extra_days: None,
+            auto_submit: None,
         }
     }
 }
@@ -284,6 +369,7 @@ pub fn validate_apply_rule(rule: &ApplyRule) -> Result<ApplyRule, String> {
         include_style_examples: rule.include_style_examples,
         price_position_pct: rule.price_position_pct,
         extra_days: rule.extra_days,
+        auto_submit: rule.auto_submit,
     })
 }
 
@@ -465,10 +551,11 @@ pub struct MatchedApplyRule {
     pub name: String,
 }
 
-/// Existing defaults supplied to [`resolve_apply_settings`] for fallback after rule stacking (`#63`).
+/// Existing defaults supplied to [`resolve_apply_settings`] for fallback after rule stacking (`#63`, `#166`).
 #[derive(Debug, Clone, Copy)]
 pub struct ApplyResolutionDefaults<'a> {
     pub default_apply_action: ApplyAction,
+    pub auto_submit_mode: AutoSubmitMode,
     pub default_templates: &'a [DefaultTemplate],
     pub personas: &'a [FreelancerPersona],
     pub system_prompts: &'a [SystemPrompt],
@@ -478,7 +565,7 @@ pub struct ApplyResolutionDefaults<'a> {
     pub prefill_pricing: PrefillPricingConfig,
 }
 
-/// Complete resolved Apply configuration and rule provenance for a single job (`#63`).
+/// Complete resolved Apply configuration and rule provenance for a single job (`#63`, `#166`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedApplySettings {
     pub detected_language: PersonaLanguage,
@@ -487,6 +574,7 @@ pub struct ResolvedApplySettings {
     /// Distinct rules that won at least one effective setting, in priority order.
     pub winning_rules: Vec<MatchedApplyRule>,
     pub apply_action: ResolvedSetting<ApplyAction>,
+    pub auto_submit: ResolvedSetting<bool>,
     pub default_template: Option<ResolvedSetting<DefaultTemplate>>,
     pub persona: Option<ResolvedSetting<FreelancerPersona>>,
     pub system_prompt: Option<ResolvedSetting<SystemPrompt>>,
@@ -551,12 +639,33 @@ impl ResolvedApplySettings {
         })
     }
 
+    /// Returns whether auto-submit is armed by policy/platform/rule gating for a fresh Apply click
+    /// (before runtime score/cap/quota/content/DOM guardrails execute) (`#166`).
+    pub fn is_auto_submit_armed(
+        &self,
+        mode: AutoSubmitMode,
+        platform: Platform,
+        platform_auto_submit_enabled: bool,
+        global_paused: bool,
+    ) -> bool {
+        !global_paused
+            && mode != AutoSubmitMode::Off
+            && platform.supports_auto_submit()
+            && platform_auto_submit_enabled
+            && self.auto_submit.value
+            && matches!(
+                self.apply_action.value,
+                ApplyAction::PrefillTemplate | ApplyAction::AiGenerateAndPrefill
+            )
+    }
+
     /// Distinct winning rules that supplied any Prefill-relevant setting (`apply_action`,
-    /// `default_template`, `price_position_pct`, `extra_days`).
+    /// `auto_submit`, `default_template`, `price_position_pct`, `extra_days`).
     pub fn prefill_winning_rules(&self) -> Vec<MatchedApplyRule> {
         collect_distinct_rules(
             [
                 Some(&self.apply_action.source),
+                Some(&self.auto_submit.source),
                 self.default_template.as_ref().map(|r| &r.source),
                 Some(&self.price_position_pct.source),
                 Some(&self.extra_days.source),
@@ -672,6 +781,7 @@ pub fn resolve_apply_settings(
 
     let mut matched_rules: Vec<MatchedApplyRule> = Vec::new();
     let mut apply_action: Option<ResolvedSetting<ApplyAction>> = None;
+    let mut auto_submit: Option<ResolvedSetting<bool>> = None;
     let mut default_template: Option<ResolvedSetting<DefaultTemplate>> = None;
     let mut persona: Option<ResolvedSetting<FreelancerPersona>> = None;
     let mut system_prompt: Option<ResolvedSetting<SystemPrompt>> = None;
@@ -771,12 +881,25 @@ pub fn resolve_apply_settings(
                 source: source(),
             });
         }
+
+        if auto_submit.is_none()
+            && let Some(sub) = rule.auto_submit
+        {
+            auto_submit = Some(ResolvedSetting {
+                value: sub,
+                source: source(),
+            });
+        }
     }
 
     let clamped_pricing = defaults.prefill_pricing.clamped();
 
     let apply_action = apply_action.unwrap_or(ResolvedSetting {
         value: defaults.default_apply_action,
+        source: ApplySettingSource::GlobalDefault,
+    });
+    let auto_submit = auto_submit.unwrap_or(ResolvedSetting {
+        value: defaults.auto_submit_mode == AutoSubmitMode::DefaultOn,
         source: ApplySettingSource::GlobalDefault,
     });
     let default_template = default_template.or_else(|| {
@@ -827,6 +950,7 @@ pub fn resolve_apply_settings(
     let winning_rules = collect_distinct_rules(
         [
             Some(&apply_action.source),
+            Some(&auto_submit.source),
             default_template.as_ref().map(|r| &r.source),
             persona.as_ref().map(|r| &r.source),
             system_prompt.as_ref().map(|r| &r.source),
@@ -843,6 +967,7 @@ pub fn resolve_apply_settings(
         matched_rules,
         winning_rules,
         apply_action,
+        auto_submit,
         default_template,
         persona,
         system_prompt,
@@ -967,6 +1092,7 @@ mod tests {
     ) -> ApplyResolutionDefaults<'a> {
         ApplyResolutionDefaults {
             default_apply_action: ApplyAction::PrefillTemplate,
+            auto_submit_mode: AutoSubmitMode::Off,
             default_templates,
             personas,
             system_prompts,
@@ -1570,5 +1696,110 @@ mod tests {
             resolved.summary_for_composer(),
             "Rules: AI VIP, Lower Stack"
         );
+    }
+
+    #[test]
+    fn auto_submit_mode_and_rule_stacking_respect_kill_switch_and_khamsat_gate() {
+        let tpls = sample_templates();
+        let personas = sample_personas();
+        let sys = sample_system_prompts();
+        let pts = sample_prompt_templates();
+        let job = make_job(
+            Platform::Mostaql,
+            "Build Rust API",
+            "Need Rust service",
+            Some("برمجة، تطوير المواقع والتطبيقات"),
+            Some((400.0, 800.0)),
+            Some(3),
+        );
+        let ctx = ApplyRuleMatchContext::from_job(&job, Some(88), &[]);
+        let rule_on = ApplyRule {
+            id: 1,
+            name: "Arm Mostaql".into(),
+            enabled: true,
+            sort_order: 0,
+            auto_submit: Some(true),
+            ..ApplyRule::default()
+        };
+        let rule_off = ApplyRule {
+            id: 1,
+            name: "Disarm".into(),
+            enabled: true,
+            sort_order: 0,
+            auto_submit: Some(false),
+            ..ApplyRule::default()
+        };
+
+        // 1. Global Off is a hard kill switch even when rule sets Some(true).
+        let mut d = make_defaults(&tpls, &personas, &sys, &pts);
+        d.auto_submit_mode = AutoSubmitMode::Off;
+        let res_off = resolve_apply_settings(std::slice::from_ref(&rule_on), &ctx, &d);
+        assert!(res_off.auto_submit.value);
+        assert!(!res_off.is_auto_submit_armed(AutoSubmitMode::Off, Platform::Mostaql, true, false));
+
+        // 2. RulesOnly requires a rule with Some(true); unmatched jobs stay false.
+        d.auto_submit_mode = AutoSubmitMode::RulesOnly;
+        let res_unmatched = resolve_apply_settings(&[], &ctx, &d);
+        assert!(!res_unmatched.auto_submit.value);
+        assert!(!res_unmatched.is_auto_submit_armed(
+            AutoSubmitMode::RulesOnly,
+            Platform::Mostaql,
+            true,
+            false
+        ));
+        let res_armed = resolve_apply_settings(std::slice::from_ref(&rule_on), &ctx, &d);
+        assert!(res_armed.is_auto_submit_armed(
+            AutoSubmitMode::RulesOnly,
+            Platform::Mostaql,
+            true,
+            false
+        ));
+        // Platform toggle off, global pause, or Khamsat always block.
+        assert!(!res_armed.is_auto_submit_armed(
+            AutoSubmitMode::RulesOnly,
+            Platform::Mostaql,
+            false,
+            false
+        ));
+        assert!(!res_armed.is_auto_submit_armed(
+            AutoSubmitMode::RulesOnly,
+            Platform::Mostaql,
+            true,
+            true
+        ));
+        assert!(!res_armed.is_auto_submit_armed(
+            AutoSubmitMode::RulesOnly,
+            Platform::Khamsat,
+            true,
+            false
+        ));
+
+        // 3. DefaultOn arms unmatched jobs and lets Some(false) disarm them.
+        d.auto_submit_mode = AutoSubmitMode::DefaultOn;
+        let res_default_on = resolve_apply_settings(&[], &ctx, &d);
+        assert!(res_default_on.is_auto_submit_armed(
+            AutoSubmitMode::DefaultOn,
+            Platform::Nafezly,
+            true,
+            false
+        ));
+        let res_rule_off = resolve_apply_settings(&[rule_off], &ctx, &d);
+        assert!(!res_rule_off.auto_submit.value);
+        assert!(!res_rule_off.is_auto_submit_armed(
+            AutoSubmitMode::DefaultOn,
+            Platform::Nafezly,
+            true,
+            false
+        ));
+
+        // 4. OpenPropose action is never armed.
+        d.default_apply_action = ApplyAction::OpenPropose;
+        let res_open = resolve_apply_settings(std::slice::from_ref(&rule_on), &ctx, &d);
+        assert!(!res_open.is_auto_submit_armed(
+            AutoSubmitMode::DefaultOn,
+            Platform::Mostaql,
+            true,
+            false
+        ));
     }
 }

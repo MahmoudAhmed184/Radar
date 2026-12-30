@@ -6,12 +6,71 @@ import {
   type PlatformAdapter,
 } from './platform-adapter';
 
+const FORM_CAPTCHA_SELECTORS = [
+  'input[name="cf-turnstile-response"]',
+  'input[name="g-recaptcha-response"]',
+  'input[name="h-captcha-response"]',
+  'input[name*="captcha" i]',
+  '.cf-turnstile',
+  '.g-recaptcha',
+  '.h-captcha',
+  '[data-sitekey]',
+  'iframe[src*="recaptcha"]',
+  'iframe[src*="hcaptcha"]',
+  'iframe[src*="challenges.cloudflare.com"]',
+].join(', ');
+
+const PAGE_CAPTCHA_SELECTORS = [
+  'iframe[src*="challenges.cloudflare.com"]',
+  'iframe[src*="recaptcha"]',
+  'iframe[src*="hcaptcha"]',
+  '.cf-turnstile',
+  '.g-recaptcha',
+  '.h-captcha',
+  '[data-sitekey]',
+  '#challenge-form',
+  'form[action*="challenge"]',
+].join(', ');
+
+function isHiddenStripeFrame(el: Element): boolean {
+  if (el.tagName?.toUpperCase() !== 'IFRAME') {
+    return false;
+  }
+  const src = (el.getAttribute?.('src') ?? '').toLowerCase();
+  if (!src.includes('js.stripe.com')) {
+    return false;
+  }
+  const htmlEl = el as HTMLElement;
+  const styleText = (el.getAttribute?.('style') ?? '').toLowerCase();
+  const visHidden =
+    htmlEl.style?.visibility === 'hidden' ||
+    htmlEl.style?.display === 'none' ||
+    styleText.includes('visibility: hidden') ||
+    styleText.includes('visibility:hidden') ||
+    styleText.includes('display: none') ||
+    styleText.includes('display:none');
+  const noPointer =
+    htmlEl.style?.pointerEvents === 'none' ||
+    styleText.includes('pointer-events: none') ||
+    styleText.includes('pointer-events:none');
+  const tinyBox =
+    typeof htmlEl.getBoundingClientRect === 'function'
+      ? (() => {
+          const rect = htmlEl.getBoundingClientRect();
+          return rect.width <= 2 && rect.height <= 2;
+        })()
+      : styleText.includes('width: 1px') || styleText.includes('height: 1px');
+  return visHidden || (noPointer && tinyBox);
+}
+
 function createBasePlatformAdapter(config: {
   id: MarketplacePlatform;
   selectorsVerified: boolean;
+  submitSelectorsVerified: boolean;
   bodySelectors: readonly string[];
   bidSelectors: readonly string[];
   daysSelectors: readonly string[];
+  submitSelectors: readonly string[];
   alreadyBidSelectors: readonly string[];
   alreadyBidTextPattern?: RegExp;
   formContainerSelectors: readonly string[];
@@ -49,9 +108,11 @@ function createBasePlatformAdapter(config: {
     id: config.id,
     host,
     selectorsVerified: config.selectorsVerified,
+    submitSelectorsVerified: config.submitSelectorsVerified,
     bodySelectors: config.bodySelectors,
     bidSelectors: config.bidSelectors,
     daysSelectors: config.daysSelectors,
+    submitSelectors: config.submitSelectors,
     alreadyBidSelectors: config.alreadyBidSelectors,
     formContainerSelectors: config.formContainerSelectors,
     matchesPage(rawUrl: string): boolean {
@@ -111,6 +172,36 @@ function createBasePlatformAdapter(config: {
       }
       return false;
     },
+    detectCaptcha(doc: Document, container: HTMLElement | null): boolean {
+      // Layer A: Any challenge widget or token input inside the bid form, even if invisible.
+      if (container && typeof container.querySelector === 'function') {
+        if (container.querySelector(FORM_CAPTCHA_SELECTORS)) {
+          return true;
+        }
+      }
+      // Layer B: Any visible challenge widget/interstitial anywhere on the page,
+      // explicitly ignoring Mostaql's hidden 1x1 Stripe payment iframe outside the bid form.
+      if (typeof doc.querySelectorAll === 'function') {
+        const nodes = doc.querySelectorAll(PAGE_CAPTCHA_SELECTORS);
+        for (const node of nodes) {
+          if (isHiddenStripeFrame(node)) {
+            continue;
+          }
+          if (isVisibleFormElement(node)) {
+            return true;
+          }
+        }
+      }
+      const bodyText = (doc.body?.textContent ?? '').toLowerCase();
+      if (
+        /verify you are human|attention required!\s*\|\s*cloudflare|just a moment\.\.\./.test(
+          bodyText
+        )
+      ) {
+        return true;
+      }
+      return false;
+    },
     isRecurringForm(doc: Document): boolean {
       return config.isRecurringForm ? config.isRecurringForm(doc, queryFirst) : false;
     },
@@ -124,6 +215,24 @@ function createBasePlatformAdapter(config: {
         null;
       return { body, bid, days, container };
     },
+    findSubmitButton(
+      _doc: Document,
+      container: HTMLElement | null
+    ): HTMLElement | null {
+      // Fail closed: never click a submit button outside the matched proposal form container.
+      if (!config.submitSelectorsVerified || !container) {
+        return null;
+      }
+      for (const selector of config.submitSelectors) {
+        const nodes = container.querySelectorAll(selector);
+        for (const node of nodes) {
+          if (isVisibleFormElement(node)) {
+            return node;
+          }
+        }
+      }
+      return null;
+    },
   };
 }
 
@@ -135,11 +244,19 @@ function createBasePlatformAdapter(config: {
 const mostaqlAdapter = createBasePlatformAdapter({
   id: 'mostaql',
   selectorsVerified: true,
+  // Verified live on logged-in project 1301637: `<button type="submit" id="bid__submit" ...>` inside `form#project__bid`.
+  submitSelectorsVerified: true,
   formContainerSelectors: [
     'form#project__bid',
     '#add-bid',
     '#add-bid-panel',
     'form[action*="/bid"]',
+  ],
+  submitSelectors: [
+    'button#bid__submit[type="submit"]',
+    'button#bid__submit',
+    'button[type="submit"]',
+    'input[type="submit"]',
   ],
   bodySelectors: [
     '#bid__details',
@@ -231,12 +348,15 @@ const mostaqlAdapter = createBasePlatformAdapter({
 const khamsatAdapter = createBasePlatformAdapter({
   id: 'khamsat',
   selectorsVerified: true,
+  // Khamsat live proposal form and submit button are not verified yet (#48).
+  submitSelectorsVerified: false,
   formContainerSelectors: [
     '#proposal-form',
     'form#new_reply',
     'form[action*="/replies"]',
     'form[action*="/requests/"]',
   ],
+  submitSelectors: [],
   bodySelectors: [
     '#proposal-form textarea',
     'form#new_reply textarea',
@@ -260,6 +380,8 @@ const khamsatAdapter = createBasePlatformAdapter({
 const nafezlyAdapter = createBasePlatformAdapter({
   id: 'nafezly',
   selectorsVerified: true,
+  // Verified live on logged-in project 60814: `<button id="make-offer">` inside `form#offer-form`.
+  submitSelectorsVerified: true,
   formContainerSelectors: [
     'form#offer-form',
     'form[action*="/offer/create"]',
@@ -267,6 +389,11 @@ const nafezlyAdapter = createBasePlatformAdapter({
     'form[action*="bid"]',
     'form[action*="offer"]',
     'form[action*="proposal"]',
+  ],
+  submitSelectors: [
+    'button#make-offer',
+    'button[type="submit"]',
+    'input[type="submit"]',
   ],
   bodySelectors: [
     '#offer_description',
@@ -310,7 +437,10 @@ const nafezlyAdapter = createBasePlatformAdapter({
 const kafiilAdapter = createBasePlatformAdapter({
   id: 'kafiil',
   selectorsVerified: true,
+  // Verified live on logged-in project 27022: `<input type="submit" value="أضف عرضك">` inside `form[action*="/projectBid"]`.
+  submitSelectorsVerified: true,
   formContainerSelectors: ['form[action*="/projectBid"]'],
+  submitSelectors: ['input[type="submit"]', 'button[type="submit"]'],
   bodySelectors: [
     'form[action*="/projectBid"] textarea[name="description"]',
     'textarea[name="description"]',

@@ -20,7 +20,10 @@ export interface AutofillDispatcherDeps {
   getTab: (tabId: number) => Promise<{ url?: string; pendingUrl?: string }>;
   hasPermission: (origins: string[]) => Promise<boolean>;
   injectScript: (tabId: number) => Promise<void>;
-  sendAutofillTask: (tabId: number, task: ActiveAutofillTask) => Promise<void>;
+  sendAutofillTask: (
+    tabId: number,
+    task: ActiveAutofillTask
+  ) => Promise<AutofillTaskOutcome | void>;
   sendBridgeResult: (outcome: AutofillTaskOutcome) => Promise<void>;
   now?: () => number;
   lockTimeoutMs?: number;
@@ -41,6 +44,17 @@ export function createAutofillDispatcher(deps: AutofillDispatcherDeps) {
   const injectingAutofillIds = new Set<string>();
   const lockTabs = new Map<string, number>();
   const lockTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const handledResultIds = new Set<string>();
+
+  function markHandled(id: string): boolean {
+    if (handledResultIds.has(id)) return false;
+    handledResultIds.add(id);
+    if (handledResultIds.size > 256) {
+      const oldest = handledResultIds.values().next().value;
+      if (oldest !== undefined) handledResultIds.delete(oldest);
+    }
+    return true;
+  }
 
   function releaseLock(id: string): void {
     const timer = lockTimers.get(id);
@@ -66,11 +80,20 @@ export function createAutofillDispatcher(deps: AutofillDispatcherDeps) {
   }
 
   async function sendAutofillResult(
-    outcome: AutofillTaskOutcome
+    outcome: AutofillTaskOutcome,
+    isSubmit = false
   ): Promise<void> {
+    const isTerminal = shouldClearPendingAutofill(outcome.status, isSubmit);
+    if (handledResultIds.has(outcome.id)) {
+      releaseLock(outcome.id);
+      return;
+    }
+    if (isTerminal) {
+      markHandled(outcome.id);
+    }
     try {
       await deps.sendBridgeResult(outcome);
-      if (shouldClearPendingAutofill(outcome.status)) {
+      if (isTerminal) {
         const remaining = (await deps.loadPendingAutofill()).filter(
           (item) => item.id !== outcome.id
         );
@@ -88,6 +111,8 @@ export function createAutofillDispatcher(deps: AutofillDispatcherDeps) {
     if (injectingAutofillIds.has(entry.id)) return;
     armLock(entry.id, tabId);
     let delegatedToContentScript = false;
+    let didSendTask = false;
+    const isSubmit = Boolean(entry.payload.submit);
 
     try {
       const livePending = await deps.loadPendingAutofill();
@@ -105,15 +130,18 @@ export function createAutofillDispatcher(deps: AutofillDispatcherDeps) {
 
       // Check cross-host login redirects (e.g. accounts.hsoub.com) BEFORE executeScript
       // so login redirects return `login_required` without throwing a host-permission error.
-      // Keep the pending draft stored so signing in triggers autofill on return.
+      // For prefill-only drafts, keep stored so signing in resumes; for `submit: true`, always clear.
       if (isKnownLoginRedirectUrl(tabUrl)) {
-        await sendAutofillResult({
-          id: entry.id,
-          status: 'login_required',
-          fields: [],
-          tabUrl,
-          error: `Please sign in to ${entry.payload.platform}`,
-        });
+        await sendAutofillResult(
+          {
+            id: entry.id,
+            status: 'login_required',
+            fields: [],
+            tabUrl,
+            error: `Please sign in to ${entry.payload.platform}`,
+          },
+          isSubmit
+        );
         return;
       }
 
@@ -125,30 +153,54 @@ export function createAutofillDispatcher(deps: AutofillDispatcherDeps) {
       const origins = [...MARKETPLACE_HOST_PATTERNS[entry.payload.platform]];
       const hasPermission = await deps.hasPermission(origins);
       if (!hasPermission) {
-        await sendAutofillResult({
-          id: entry.id,
-          status: 'permission_required',
-          fields: [],
-          tabUrl,
-          error: `Grant ${entry.payload.platform} host permission in the Radar Companion popup`,
-        });
+        await sendAutofillResult(
+          {
+            id: entry.id,
+            status: 'permission_required',
+            fields: [],
+            tabUrl,
+            error: `Grant ${entry.payload.platform} host permission in the Radar Companion popup`,
+          },
+          isSubmit
+        );
         return;
       }
 
       await deps.injectScript(tabId);
-      await deps.sendAutofillTask(tabId, {
+      // Consume-before-dispatch for `submit: true`: delete from storage BEFORE sending
+      // so MV3 wake/navigation can never replay a submit command.
+      if (isSubmit) {
+        const remaining = (await deps.loadPendingAutofill()).filter(
+          (item) => item.id !== entry.id
+        );
+        await deps.savePendingAutofill(remaining);
+      }
+      didSendTask = true;
+      const responseOutcome = await deps.sendAutofillTask(tabId, {
         id: entry.id,
         payload: entry.payload,
       });
       delegatedToContentScript = true;
+      if (responseOutcome) {
+        await sendAutofillResult(responseOutcome, isSubmit);
+      }
     } catch (err) {
-      await sendAutofillResult({
-        id: entry.id,
-        status: 'form_not_found',
-        fields: [],
-        tabUrl: entry.payload.project_url,
-        error: err instanceof Error ? err.message : String(err),
-      });
+      if (isSubmit && didSendTask) {
+        // Synchronous full-page form POST can close the message port after `.click()`.
+        // Do NOT emit a fake failure; wait for `radar:autofill_task_result` or let desktop treat timeout as ambiguous.
+        delegatedToContentScript = true;
+        return;
+      }
+      await sendAutofillResult(
+        {
+          id: entry.id,
+          status: 'form_not_found',
+          fields: [],
+          tabUrl: entry.payload.project_url,
+          error: err instanceof Error ? err.message : String(err),
+        },
+        isSubmit
+      );
     } finally {
       if (!delegatedToContentScript) {
         releaseLock(entry.id);

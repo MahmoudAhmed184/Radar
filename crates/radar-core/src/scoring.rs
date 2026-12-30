@@ -624,6 +624,12 @@ pub struct ApplyPolicy {
     pub enforce_account_guardrails: bool,
     pub global_paused: bool,
     pub pause_reason: Option<String>,
+    /// Global opt-in kill switch and default mode for guarded auto-submit (`#166`).
+    #[serde(default)]
+    pub auto_submit_mode: crate::apply_rules::AutoSubmitMode,
+    /// Optional minimum job score (`0..=100`) required before auto-submit clicks Submit (`#166`).
+    #[serde(default)]
+    pub auto_submit_min_score: Option<u8>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -658,6 +664,8 @@ impl Default for ApplyPolicy {
             enforce_account_guardrails: true,
             global_paused: false,
             pause_reason: None,
+            auto_submit_mode: crate::apply_rules::AutoSubmitMode::Off,
+            auto_submit_min_score: None,
             updated_at: truncate_utc_secs(Utc::now()),
         }
     }
@@ -2858,6 +2866,8 @@ pub enum LinterFlag {
     OffPlatformWhatsApp,
     OffPlatformTelegram,
     CommissionPassthrough,
+    AiPreambleLeak,
+    MarkdownCodeFence,
 }
 
 impl LinterFlag {
@@ -2871,6 +2881,8 @@ impl LinterFlag {
             LinterFlag::OffPlatformWhatsApp => "off_platform_whatsapp",
             LinterFlag::OffPlatformTelegram => "off_platform_telegram",
             LinterFlag::CommissionPassthrough => "commission_passthrough",
+            LinterFlag::AiPreambleLeak => "ai_preamble_leak",
+            LinterFlag::MarkdownCodeFence => "markdown_code_fence",
         }
     }
 
@@ -2884,6 +2896,8 @@ impl LinterFlag {
             LinterFlag::OffPlatformWhatsApp => "WhatsApp mention",
             LinterFlag::OffPlatformTelegram => "Telegram mention",
             LinterFlag::CommissionPassthrough => "Commission passthrough",
+            LinterFlag::AiPreambleLeak => "AI preamble leak",
+            LinterFlag::MarkdownCodeFence => "Markdown code fence",
         }
     }
 }
@@ -2901,9 +2915,89 @@ impl FromStr for LinterFlag {
             "off_platform_whatsapp" => Ok(LinterFlag::OffPlatformWhatsApp),
             "off_platform_telegram" => Ok(LinterFlag::OffPlatformTelegram),
             "commission_passthrough" => Ok(LinterFlag::CommissionPassthrough),
+            "ai_preamble_leak" => Ok(LinterFlag::AiPreambleLeak),
+            "markdown_code_fence" => Ok(LinterFlag::MarkdownCodeFence),
             other => Err(format!("unknown linter flag: {other}")),
         }
     }
+}
+
+/// Detects obvious leading AI assistant preambles, headers, or refusals in English or Arabic (`#166`).
+pub fn detect_ai_preamble_leak(body: &str) -> bool {
+    let Some(first_line) = body.lines().map(str::trim).find(|l| !l.is_empty()) else {
+        return false;
+    };
+    let lower_en = first_line
+        .trim_start_matches(['*', '#', '>', '-', '—', '•'])
+        .trim()
+        .to_ascii_lowercase();
+    const EN_PREFIXES: &[&str] = &[
+        "sure,",
+        "sure!",
+        "sure —",
+        "sure-",
+        "certainly,",
+        "certainly!",
+        "certainly:",
+        "of course,",
+        "of course!",
+        "absolutely,",
+        "absolutely!",
+        "here is a ",
+        "here is the ",
+        "here is your ",
+        "here's a ",
+        "here's the ",
+        "here's your ",
+        "here’s a ",
+        "here’s the ",
+        "here’s your ",
+        "below is ",
+        "proposal:",
+        "draft:",
+        "draft proposal:",
+        "subject:",
+        "as an ai",
+        "i'm an ai",
+        "i am an ai",
+        "i cannot ",
+        "i'm sorry",
+        "i apologize",
+        "note:",
+    ];
+    if EN_PREFIXES.iter().any(|p| lower_en.starts_with(p)) {
+        return true;
+    }
+
+    let norm_ar = normalize_text(first_line.trim_start_matches(['*', '#', '>', '-', '—', '•']));
+    const AR_PREFIXES: &[&str] = &[
+        "بالتاكيد",
+        "بالطبع",
+        "تفضل",
+        "اليك العرض",
+        "اليك عرض",
+        "اليك مسوده",
+        "اليك نص",
+        "اليك صياغه",
+        "هذا هو العرض",
+        "هذا عرض مقترح",
+        "نموذج العرض",
+        "العرض المقترح:",
+        "عرض مقترح:",
+        "مسوده العرض",
+        "بصفتي ذكاء اصطناعي",
+        "كنموذج لغوي",
+        "كذكاء اصطناعي",
+        "اعتذر",
+        "لا يمكنني",
+        "ملاحظه:",
+    ];
+    AR_PREFIXES.iter().any(|p| norm_ar.starts_with(p))
+}
+
+/// Returns `true` when the proposal body contains a triple-backtick Markdown code fence (`#166`).
+pub fn has_markdown_code_fence(body: &str) -> bool {
+    body.contains("```")
 }
 
 static PLACEHOLDER_LINT_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -2999,6 +3093,14 @@ pub fn lint_proposal_draft_with_min_chars(body: &str, min_chars: usize) -> Vec<L
     ];
     if COMMISSION_PHRASES.iter().any(|p| norm.contains(p)) {
         flags.push(LinterFlag::CommissionPassthrough);
+    }
+
+    if detect_ai_preamble_leak(trimmed) {
+        flags.push(LinterFlag::AiPreambleLeak);
+    }
+
+    if has_markdown_code_fence(trimmed) {
+        flags.push(LinterFlag::MarkdownCodeFence);
     }
 
     flags

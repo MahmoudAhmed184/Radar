@@ -8,7 +8,7 @@ use url::Url;
 pub const BRIDGE_DEFAULT_PORT: u16 = 8788;
 /// Port reserved for `radar-server` (must not be bound by the desktop bridge).
 pub const RADAR_SERVER_RESERVED_PORT: u16 = 8787;
-pub const BRIDGE_PROTOCOL_VERSION: u32 = 1;
+pub const BRIDGE_PROTOCOL_VERSION: u32 = 2;
 pub const BRIDGE_CLOSE_DISPLACED: u16 = 4001;
 pub const BRIDGE_CLOSE_AUTH_FAILED: u16 = 4002;
 pub const BRIDGE_KEEPALIVE_SECS: u64 = 20;
@@ -161,18 +161,67 @@ pub enum AiGenerateStatus {
     Interrupted,
 }
 
-/// Status vocabulary for `autofill_proposal` (`#14` shared contract parity).
+/// Status vocabulary for `autofill_proposal` (`#14`, `#166`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AutofillStatus {
     Applied,
     Partial,
+    Submitted,
+    SubmitBlocked,
     LoginRequired,
     AlreadyBid,
     FormNotFound,
     PermissionRequired,
     Unsupported,
     Expired,
+}
+
+/// Typed reason returned when `autofill_proposal` with `submit: true` stops before clicking Submit (`#166`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubmitBlockReason {
+    CaptchaDetected,
+    MissingRequiredField,
+    InvalidFieldValue,
+    FieldSkippedNonEmpty,
+    SubmitButtonNotFound,
+    SubmitButtonDisabled,
+    SubmitSelectorsUnverified,
+    FormValidationFailed,
+    PartialFill,
+}
+
+impl SubmitBlockReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SubmitBlockReason::CaptchaDetected => "captcha_detected",
+            SubmitBlockReason::MissingRequiredField => "missing_required_field",
+            SubmitBlockReason::InvalidFieldValue => "invalid_field_value",
+            SubmitBlockReason::FieldSkippedNonEmpty => "field_skipped_non_empty",
+            SubmitBlockReason::SubmitButtonNotFound => "submit_button_not_found",
+            SubmitBlockReason::SubmitButtonDisabled => "submit_button_disabled",
+            SubmitBlockReason::SubmitSelectorsUnverified => "submit_selectors_unverified",
+            SubmitBlockReason::FormValidationFailed => "form_validation_failed",
+            SubmitBlockReason::PartialFill => "partial_fill",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            SubmitBlockReason::CaptchaDetected => "CAPTCHA or challenge detected",
+            SubmitBlockReason::MissingRequiredField => "Required form field missing or empty",
+            SubmitBlockReason::InvalidFieldValue => "Invalid bid or delivery value",
+            SubmitBlockReason::FieldSkippedNonEmpty => "Existing form value was not overwritten",
+            SubmitBlockReason::SubmitButtonNotFound => "Submit button not found",
+            SubmitBlockReason::SubmitButtonDisabled => "Submit button is disabled",
+            SubmitBlockReason::SubmitSelectorsUnverified => {
+                "Submit selector is not verified for this platform"
+            }
+            SubmitBlockReason::FormValidationFailed => "Form validation failed",
+            SubmitBlockReason::PartialFill => "Form was only partially filled",
+        }
+    }
 }
 
 /// Per-field outcome for `autofill_proposal` (`#14`).
@@ -227,7 +276,8 @@ fn default_get_method() -> String {
     "GET".to_string()
 }
 
-/// Payload for an `autofill_proposal` bridge command (`#14`).
+/// Payload for an `autofill_proposal` bridge command (`#14`, `#166`).
+/// The extension never clicks Submit unless `submit` is explicitly `true`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutofillProposalPayload {
     pub platform: Platform,
@@ -238,6 +288,7 @@ pub struct AutofillProposalPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivery_days: Option<u32>,
     pub force_overwrite: bool,
+    pub submit: bool,
 }
 
 /// Per-field outcome reported by `autofill_proposal_result`.
@@ -247,7 +298,7 @@ pub struct AutofillFieldResult {
     pub outcome: AutofillFieldOutcome,
 }
 
-/// Envelope exchanged over the authenticated loopback WebSocket bridge (`protocol_version: 1`).
+/// Envelope exchanged over the authenticated loopback WebSocket bridge (`BRIDGE_PROTOCOL_VERSION`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BridgeMessage {
@@ -329,6 +380,8 @@ pub enum BridgeMessage {
         fields: Vec<AutofillFieldResult>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         form_limits: Option<PrefillFormLimits>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        submit_block_reason: Option<SubmitBlockReason>,
         #[serde(skip_serializing_if = "Option::is_none")]
         tab_url: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -597,7 +650,7 @@ mod tests {
     }
 
     #[test]
-    fn autofill_proposal_result_round_trips_optional_form_limits() {
+    fn autofill_proposal_result_round_trips_form_limits_and_submit_block_reason() {
         let with_limits = BridgeMessage::AutofillProposalResult {
             id: "req-limits-1".into(),
             protocol_version: BRIDGE_PROTOCOL_VERSION,
@@ -615,29 +668,56 @@ mod tests {
                 days_step: Some(1),
                 body_max_length: Some(5000),
             }),
+            submit_block_reason: None,
             tab_url: Some("https://nafezly.com/project/60803".into()),
             error: None,
         };
         let encoded = serde_json::to_string(&with_limits).unwrap();
         assert!(encoded.contains("\"form_limits\""));
         assert!(encoded.contains("\"body_max_length\":5000"));
+        assert!(!encoded.contains("\"submit_block_reason\""));
         let decoded: BridgeMessage = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, with_limits);
 
-        // Backwards compatibility: older extension messages omitting `form_limits` still deserialize.
-        let legacy_json = r#"{"kind":"autofill_proposal_result","id":"req-legacy","protocol_version":1,"status":"already_bid","error":"Already bid"}"#;
-        let legacy: BridgeMessage = serde_json::from_str(legacy_json).unwrap();
+        let blocked = BridgeMessage::AutofillProposalResult {
+            id: "req-blocked-1".into(),
+            protocol_version: BRIDGE_PROTOCOL_VERSION,
+            status: AutofillStatus::SubmitBlocked,
+            fields: vec![AutofillFieldResult {
+                field: "body".into(),
+                outcome: AutofillFieldOutcome::Filled,
+            }],
+            form_limits: None,
+            submit_block_reason: Some(SubmitBlockReason::CaptchaDetected),
+            tab_url: Some("https://mostaql.com/project/1301637".into()),
+            error: Some("Visible CAPTCHA widget detected".into()),
+        };
+        let blocked_json = serde_json::to_string(&blocked).unwrap();
+        assert!(blocked_json.contains("\"status\":\"submit_blocked\""));
+        assert!(blocked_json.contains("\"submit_block_reason\":\"captcha_detected\""));
         assert_eq!(
-            legacy,
-            BridgeMessage::AutofillProposalResult {
-                id: "req-legacy".into(),
-                protocol_version: 1,
-                status: AutofillStatus::AlreadyBid,
-                fields: Vec::new(),
-                form_limits: None,
-                tab_url: None,
-                error: Some("Already bid".into()),
-            }
+            serde_json::from_str::<BridgeMessage>(&blocked_json).unwrap(),
+            blocked
+        );
+
+        let submitted = BridgeMessage::AutofillProposalResult {
+            id: "req-sub-1".into(),
+            protocol_version: BRIDGE_PROTOCOL_VERSION,
+            status: AutofillStatus::Submitted,
+            fields: vec![AutofillFieldResult {
+                field: "body".into(),
+                outcome: AutofillFieldOutcome::Filled,
+            }],
+            form_limits: None,
+            submit_block_reason: None,
+            tab_url: Some("https://nafezly.com/project/60814".into()),
+            error: None,
+        };
+        let submitted_json = serde_json::to_string(&submitted).unwrap();
+        assert!(submitted_json.contains("\"status\":\"submitted\""));
+        assert_eq!(
+            serde_json::from_str::<BridgeMessage>(&submitted_json).unwrap(),
+            submitted
         );
     }
 }

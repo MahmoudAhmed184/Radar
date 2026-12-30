@@ -2693,9 +2693,11 @@ impl PrefillRequest {
     }
 
     /// Maps this validated request onto `#14`'s `autofill_proposal` bridge command payload.
+    /// `submit` must be explicitly `true` only after all `#166` guardrails pass.
     pub fn to_autofill_payload(
         &self,
         force_overwrite: bool,
+        submit: bool,
     ) -> Result<AutofillProposalPayload, PrefillError> {
         let platform = Platform::from_str(&self.platform)
             .map_err(|_| PrefillError::UnsupportedPlatform("Unsupported platform."))?;
@@ -2706,6 +2708,7 @@ impl PrefillRequest {
             bid_usd: self.amount,
             delivery_days: self.delivery_days,
             force_overwrite,
+            submit,
         })
     }
 }
@@ -2860,7 +2863,7 @@ mod tests {
         assert_eq!(req.amount, Some(225.0));
         assert_eq!(req.delivery_days, Some(10));
         assert_eq!(req.expires_at, "2026-12-25T12:35:45Z");
-        let payload = req.to_autofill_payload(false).unwrap();
+        let payload = req.to_autofill_payload(false, false).unwrap();
         assert_eq!(payload.bid_usd, Some(225.0));
         assert_eq!(payload.delivery_days, Some(10));
     }

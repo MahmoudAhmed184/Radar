@@ -5,6 +5,7 @@ import type {
   AutofillProposalPayload,
   AutofillStatus,
   PrefillFormLimits,
+  SubmitBlockReason,
 } from '../bridge/protocol';
 import { resolveMarketplaceFromHostname } from '../entities/marketplace/hosts';
 import { getMarketplacePlatformAdapter } from '../entities/marketplace/platform-registry';
@@ -19,6 +20,7 @@ export interface AutofillTaskOutcome {
   status: AutofillStatus;
   fields: AutofillFieldResult[];
   formLimits?: PrefillFormLimits;
+  submitBlockReason?: SubmitBlockReason;
   tabUrl?: string;
   error?: string;
 }
@@ -131,6 +133,13 @@ function writeFieldValue(element: HTMLElement, value: string): boolean {
   assignRawFieldValue(element, value);
   element.dispatchEvent(new Event('input', { bubbles: true }));
   element.dispatchEvent(new Event('change', { bubbles: true }));
+  // Nafezly `#cost` updates net earnings (`#gain_value`) via an inline `onkeyup` handler.
+  if (
+    element.tagName?.toUpperCase() === 'INPUT' ||
+    element.hasAttribute?.('onkeyup')
+  ) {
+    element.dispatchEvent(new Event('keyup', { bubbles: true }));
+  }
   return true;
 }
 
@@ -562,11 +571,20 @@ function highlightTarget(element: HTMLElement | null): void {
   }
 }
 
+function isButtonDisabled(btn: HTMLElement): boolean {
+  const b = btn as HTMLButtonElement;
+  return Boolean(
+    b.disabled ||
+      btn.hasAttribute?.('disabled') ||
+      btn.getAttribute?.('aria-disabled') === 'true'
+  );
+}
+
 /**
- * Pure document-level autofill runner (NEVER submits any marketplace form).
- * Validates `step`, `maxLength`, and `checkValidity()`, captures initial values before writing,
- * rolls back atomically on any field validation/write failure, skips delivery days on Mostaql
- * recurring contracts, and reports live `formLimits` back to desktop (`#88`).
+ * Pure document-level autofill runner.
+ * NEVER submits any marketplace form unless `task.payload.submit === true` AND every
+ * live DOM safety check passes (verified submit selector, no CAPTCHA/challenge, all
+ * required fields filled & valid, form valid, visible enabled submit button).
  */
 export function runAutofillInDocument(
   task: ActiveAutofillTask,
@@ -695,12 +713,166 @@ export function runAutofillInDocument(
     highlightTarget(form.container ?? form.body);
   }
 
-  const status: AutofillStatus =
+  const baseStatus: AutofillStatus =
     filledCount === fields.length ? 'applied' : 'partial';
+
+  if (!task.payload.submit) {
+    return {
+      id: task.id,
+      status: baseStatus,
+      fields,
+      ...(formLimits ? { formLimits } : {}),
+      tabUrl,
+    };
+  }
+
+  const blockSubmit = (
+    submitBlockReason: SubmitBlockReason,
+    error: string
+  ): AutofillTaskOutcome => ({
+    id: task.id,
+    status: 'submit_blocked',
+    fields,
+    ...(formLimits ? { formLimits } : {}),
+    submitBlockReason,
+    tabUrl,
+    error,
+  });
+
+  if (!adapter.submitSelectorsVerified) {
+    return blockSubmit(
+      'submit_selectors_unverified',
+      `${adapter.id} submit button selector is not verified yet (#48) — left form prefilled`
+    );
+  }
+
+  if (adapter.detectCaptcha(doc, form.container)) {
+    return blockSubmit(
+      'captcha_detected',
+      `CAPTCHA or anti-bot challenge detected on ${adapter.id} — left form prefilled`
+    );
+  }
+
+  if (fields.some((f) => f.outcome === 'skipped_non_empty')) {
+    return blockSubmit(
+      'field_skipped_non_empty',
+      'Existing value was kept in one or more fields — stopped before clicking Submit'
+    );
+  }
+
+  if (fields.some((f) => f.outcome === 'missing')) {
+    return blockSubmit(
+      'missing_required_field',
+      'One or more required form fields could not be found — stopped before clicking Submit'
+    );
+  }
+
+  if (!form.body || readFieldValue(form.body).trim().length === 0) {
+    return blockSubmit(
+      'missing_required_field',
+      'Proposal body field is empty — stopped before clicking Submit'
+    );
+  }
+
+  if (
+    typeof task.payload.bid_usd !== 'number' ||
+    !Number.isFinite(task.payload.bid_usd) ||
+    task.payload.bid_usd <= 0 ||
+    !form.bid
+  ) {
+    return blockSubmit(
+      'missing_required_field',
+      'Valid bid amount is required before auto-submit'
+    );
+  }
+  const bidVal = Number(readFieldValue(form.bid).trim());
+  if (!Number.isFinite(bidVal) || bidVal <= 0) {
+    return blockSubmit(
+      'invalid_field_value',
+      'Bid field value is invalid — stopped before clicking Submit'
+    );
+  }
+  const bidCheck = verifyWrittenElement(form.bid, readFieldValue(form.bid), 'bid_usd', true);
+  if (bidCheck) {
+    return blockSubmit('invalid_field_value', bidCheck);
+  }
+
+  if (!recurringForm) {
+    if (
+      typeof task.payload.delivery_days !== 'number' ||
+      !Number.isFinite(task.payload.delivery_days) ||
+      task.payload.delivery_days < 1 ||
+      !form.days
+    ) {
+      return blockSubmit(
+        'missing_required_field',
+        'Valid delivery duration is required before auto-submit'
+      );
+    }
+    const daysVal = Number(readFieldValue(form.days).trim());
+    if (!Number.isInteger(daysVal) || daysVal < 1) {
+      return blockSubmit(
+        'invalid_field_value',
+        'Delivery days field value is invalid — stopped before clicking Submit'
+      );
+    }
+    const daysCheck = verifyWrittenElement(
+      form.days,
+      readFieldValue(form.days),
+      'delivery_days',
+      true
+    );
+    if (daysCheck) {
+      return blockSubmit('invalid_field_value', daysCheck);
+    }
+  }
+
+  if (baseStatus !== 'applied') {
+    return blockSubmit(
+      'partial_fill',
+      'Form was only partially filled — stopped before clicking Submit'
+    );
+  }
+
+  if (
+    form.container &&
+    typeof (form.container as HTMLFormElement).checkValidity === 'function'
+  ) {
+    try {
+      if (!(form.container as HTMLFormElement).checkValidity()) {
+        return blockSubmit(
+          'form_validation_failed',
+          'Browser form validation failed — stopped before clicking Submit'
+        );
+      }
+    } catch {
+      return blockSubmit(
+        'form_validation_failed',
+        'Browser form validation threw an error — stopped before clicking Submit'
+      );
+    }
+  }
+
+  const submitButton = adapter.findSubmitButton(doc, form.container);
+  if (!submitButton) {
+    return blockSubmit(
+      'submit_button_not_found',
+      `Could not locate verified submit button on ${adapter.id} — left form prefilled`
+    );
+  }
+
+  if (isButtonDisabled(submitButton)) {
+    return blockSubmit(
+      'submit_button_disabled',
+      `Submit button on ${adapter.id} is disabled — left form prefilled`
+    );
+  }
+
+  submitButton.click();
 
   return {
     id: task.id,
-    status,
+    status: 'submitted',
     fields,
     ...(formLimits ? { formLimits } : {}),
     tabUrl,

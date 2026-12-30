@@ -191,7 +191,7 @@ describe('RadarBridgeClient', () => {
         message: {
           kind: 'ai_generate_result',
           id: 'buf-1',
-          protocol_version: 1,
+          protocol_version: BRIDGE_PROTOCOL_VERSION,
           status: 'completed',
           output: 'Saved offline draft',
         },
@@ -219,12 +219,12 @@ describe('RadarBridgeClient', () => {
     ws.emit('open', {});
     expect(JSON.parse(ws.sent[0])).toEqual({
       kind: 'auth',
-      protocol_version: 1,
+      protocol_version: BRIDGE_PROTOCOL_VERSION,
       token: 'tok-abc',
     });
 
     ws.emit('message', {
-      data: JSON.stringify({ kind: 'auth_ok', protocol_version: 1 }),
+      data: JSON.stringify({ kind: 'auth_ok', protocol_version: BRIDGE_PROTOCOL_VERSION }),
     });
     await new Promise((r) => setTimeout(r, 10));
     expect(client.getState()).toBe('connected');
@@ -268,7 +268,7 @@ describe('RadarBridgeClient', () => {
       const ws1 = FakeWebSocket.instances[0];
       ws1.emit('open', {});
       ws1.emit('message', {
-        data: JSON.stringify({ kind: 'auth_ok', protocol_version: 1 }),
+        data: JSON.stringify({ kind: 'auth_ok', protocol_version: BRIDGE_PROTOCOL_VERSION }),
       });
       expect(client.getState()).toBe('connected');
 
@@ -281,7 +281,7 @@ describe('RadarBridgeClient', () => {
       const ws2 = FakeWebSocket.instances[1];
       ws2.emit('open', {});
       ws2.emit('message', {
-        data: JSON.stringify({ kind: 'auth_ok', protocol_version: 1 }),
+        data: JSON.stringify({ kind: 'auth_ok', protocol_version: BRIDGE_PROTOCOL_VERSION }),
       });
       expect(client.getState()).toBe('connected');
 
@@ -292,7 +292,7 @@ describe('RadarBridgeClient', () => {
       ws1.emit('message', {
         data: JSON.stringify({
           kind: 'auth_error',
-          protocol_version: 1,
+          protocol_version: BRIDGE_PROTOCOL_VERSION,
           code: BRIDGE_CLOSE_AUTH_FAILED,
           message: 'stale error',
         }),
@@ -338,7 +338,7 @@ describe('RadarBridgeClient', () => {
       const ws1 = FakeWebSocket.instances[0];
       ws1.emit('open', {});
       ws1.emit('message', {
-        data: JSON.stringify({ kind: 'auth_ok', protocol_version: 1 }),
+        data: JSON.stringify({ kind: 'auth_ok', protocol_version: BRIDGE_PROTOCOL_VERSION }),
       });
       expect(client.getState()).toBe('connected');
 
@@ -356,11 +356,11 @@ describe('RadarBridgeClient', () => {
       ws2.emit('open', {});
       expect(JSON.parse(ws2.sent[0])).toEqual({
         kind: 'auth',
-        protocol_version: 1,
+        protocol_version: BRIDGE_PROTOCOL_VERSION,
         token: 'tok-v2',
       });
       ws2.emit('message', {
-        data: JSON.stringify({ kind: 'auth_ok', protocol_version: 1 }),
+        data: JSON.stringify({ kind: 'auth_ok', protocol_version: BRIDGE_PROTOCOL_VERSION }),
       });
       expect(client.getState()).toBe('connected');
       expect(states).not.toContain('displaced');

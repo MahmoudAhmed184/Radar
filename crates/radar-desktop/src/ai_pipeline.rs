@@ -9,18 +9,23 @@ use crate::form_limits::{
 use crate::proposal_sync::{AuthFetchPort, ProposalSyncTrigger};
 use chrono::{Duration, Utc};
 use radar_core::{
-    BidSkipReason, BridgeTarget, DeliveryEstimateInput, DesktopJob, DraftStatus,
-    DurationSkipReason, EstimateExecutionMode, EstimateModelConfig, ExecutionMode,
-    FreelancerPersona, GeminiErrorCategory, GeminiRequest, HistoricalDurationStats, HttpTransport,
-    JobOfferEstimate, ObservedPlatformPriceStats, PREFILL_TTL_SECS, Platform, PrefillEstimate,
-    PrefillFormLimits, PrefillPagePrecheck, PrefillPricingConfig, PrefillRequest, ProposalDraft,
-    ProposalRecord, ResolvedApplySettings, ScrapedJob, build_bridge_prompt_with_limit,
+    AUTO_SUBMIT_ACTION_AMBIGUOUS, AUTO_SUBMIT_ACTION_BLOCKED_ABORTED,
+    AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED, AUTO_SUBMIT_ACTION_FAILED, AUTO_SUBMIT_ACTION_SUBMITTED,
+    AUTO_SUBMIT_AUDIT_STAGE, ApplyAuditEntry, ApplyPolicy, AutoSubmitGuardrailInput,
+    AutoSubmitMode, AutoSubmitSource, AutoSubmitTrigger, BidSkipReason, BridgeTarget,
+    DeliveryEstimateInput, DesktopJob, DraftStatus, DurationSkipReason, EstimateExecutionMode,
+    EstimateModelConfig, ExecutionMode, FreelancerPersona, FreelancerProfile, GeminiErrorCategory,
+    GeminiRequest, HistoricalDurationStats, HttpTransport, JobOfferEstimate,
+    ObservedPlatformPriceStats, PREFILL_TTL_SECS, Platform, PrefillEstimate, PrefillFormLimits,
+    PrefillPagePrecheck, PrefillPricingConfig, PrefillRequest, ProposalDraft, ProposalRecord,
+    ProposalSyncState, ResolvedApplySettings, ScrapedJob, build_bridge_prompt_with_limit,
     build_offer_estimate_decision_request, build_offer_estimate_prompt,
     clamp_proposal_post_prefill_delay_secs, compute_prefill_numbers_with_estimate,
-    create_gemini_decision, generate_uuid_v4, generate_with_gemini,
-    lint_proposal_draft_with_min_chars, normalize_custom_base_url, offer_estimate_response_schema,
-    parse_ai_offer_estimate, parse_decision_offer_estimate,
-    render_prompt_with_examples_and_persona, select_scoring_style_examples, truncate_utc_secs,
+    create_gemini_decision, evaluate_auto_submit_guardrails, format_auto_submit_audit_rationale,
+    generate_uuid_v4, generate_with_gemini, lint_proposal_draft_with_min_chars,
+    normalize_custom_base_url, offer_estimate_response_schema, parse_ai_offer_estimate,
+    parse_decision_offer_estimate, render_prompt_with_examples_and_persona,
+    select_scoring_style_examples, truncate_utc_secs,
 };
 use radar_storage::DesktopStore;
 use std::sync::Arc;
@@ -327,6 +332,20 @@ pub struct AiPrefillDraftMeta {
     pub pricing: PrefillPricingConfig,
 }
 
+/// Optional `#166` guarded auto-submit context captured when **AI Generate & Prefill** is armed.
+#[derive(Debug, Clone)]
+pub struct AiPrefillAutoSubmitContext {
+    pub trigger: AutoSubmitTrigger,
+    pub resolved: ResolvedApplySettings,
+    pub is_applied: bool,
+    pub policy: ApplyPolicy,
+    pub profile: FreelancerProfile,
+    pub platform_auto_submit_enabled: bool,
+    pub cached_score: Option<u8>,
+    pub sync_state: Option<ProposalSyncState>,
+    pub cairo_day_actions_count: u32,
+}
+
 /// Complete self-contained input for [`run_ai_prefill_pipeline`]. Runs strictly off the UI thread
 /// so both UI clicks (even if the window closes to tray mid-flight) and OS notification Prefill
 /// finish cleanly without depending on `ui::poll()`.
@@ -359,6 +378,7 @@ pub struct AiPrefillPipelineInput {
     pub prefill_transport: Option<Arc<dyn PrefillTransportPort>>,
     pub auth_fetch_port: Option<Arc<dyn AuthFetchPort>>,
     pub proposal_sync_trigger: Option<UnboundedSender<ProposalSyncTrigger>>,
+    pub auto_submit: Option<AiPrefillAutoSubmitContext>,
     pub now_override: Option<chrono::DateTime<Utc>>,
 }
 
@@ -378,34 +398,89 @@ pub enum AiPrefillPipelineEvent {
     },
 }
 
-/// Terminal outcome produced by [`run_ai_prefill_pipeline`].
+/// Terminal outcome produced by [`run_ai_prefill_pipeline`] (boxed inside
+/// `AiPrefillPipelineEvent::Completed`).
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum AiPrefillPipelineOutcome {
     /// Pre-flight `auth_fetch` detected the user already bid on this project (0 LLM calls).
     AlreadyBid {
         reason: String,
         precheck_short_circuit: bool,
+        auto_submit_audit: Option<Box<ApplyAuditEntry>>,
     },
     /// Draft generation failed or returned empty text; zero draft rows were written.
-    GenerationFailed { reason: String },
+    GenerationFailed {
+        reason: String,
+        auto_submit_audit: Option<Box<ApplyAuditEntry>>,
+    },
     /// Draft generation succeeded, but persisting the draft row failed.
     DraftSaveFailed { reason: String },
     /// Draft was saved safely (`DraftStatus::Draft`), but building `PrefillRequest` failed.
     PrefillBuildFailed {
-        draft: ProposalDraft,
+        draft: Box<ProposalDraft>,
         proposal_text: String,
         job_url: String,
         reason: String,
     },
-    /// Draft was saved and prefill dispatch finished (`Prefilled`, `Partial`, `AlreadyBid`,
-    /// `Disconnected`, `Expired`, or `Rejected`). Failures keep `DraftStatus::Draft`.
+    /// Draft was saved and prefill/auto-submit dispatch finished. Failures keep `DraftStatus::Draft`.
     PrefillCompleted {
-        draft: ProposalDraft,
+        draft: Box<ProposalDraft>,
         request_id: String,
         proposal_text: String,
         job_url: String,
         outcome: AutofillDispatchOutcome,
+        submit_sent: bool,
+        auto_submit_failure_reasons: Vec<String>,
+        auto_submit_audit: Option<Box<ApplyAuditEntry>>,
     },
+}
+
+struct PipelineAuditBuild<'a> {
+    store: Option<&'a DesktopStore>,
+    ctx: &'a AiPrefillAutoSubmitContext,
+    job_key: &'a str,
+    model_name: Option<String>,
+    score: Option<u8>,
+    linter_flags: Vec<String>,
+    action_taken: &'a str,
+    gate_failure_reasons: Vec<String>,
+    error_code: Option<String>,
+    response_excerpt: Option<&'a str>,
+    now: chrono::DateTime<Utc>,
+}
+
+fn record_pipeline_audit(input: PipelineAuditBuild<'_>) -> Box<ApplyAuditEntry> {
+    let entry = ApplyAuditEntry {
+        id: 0,
+        job_key: input.job_key.to_string(),
+        stage_reached: AUTO_SUBMIT_AUDIT_STAGE.to_string(),
+        gate_failure_reasons: input.gate_failure_reasons,
+        client_metrics_snapshot_json: None,
+        profile_version: input.ctx.profile.profile_version,
+        rules_version: input.ctx.policy.rules_version,
+        llm_model: input.model_name,
+        score: input.score,
+        rationale: Some(format_auto_submit_audit_rationale(
+            input.ctx.trigger,
+            AutoSubmitSource::AiGenerated,
+            &input.ctx.resolved,
+        )),
+        prompt_excerpt: None,
+        response_excerpt: input.response_excerpt.map(ToOwned::to_owned),
+        system_prompt_id: None,
+        style_example_ids: Vec::new(),
+        linter_flags: input.linter_flags,
+        action_taken: input.action_taken.to_string(),
+        credit_balance_before: input.ctx.sync_state.as_ref().and_then(|s| s.available_bids),
+        credit_balance_after: None,
+        error_code: input.error_code,
+        occurred_at: input.now,
+    };
+    if let Some(store) = input.store {
+        let _ = store.append_apply_audit_log(&entry);
+    }
+    Box::new(entry)
 }
 
 /// Builds an [`AiPrefillPipelineInput`] directly from `DesktopStore` for tray notification clicks
@@ -421,6 +496,7 @@ pub fn build_ai_prefill_input_from_store(
     ai_http_transport: Option<Arc<dyn HttpTransport>>,
     bridge_server: BridgeServer,
     proposal_sync_trigger: Option<UnboundedSender<ProposalSyncTrigger>>,
+    auto_submit_requested: bool,
 ) -> AiPrefillPipelineInput {
     let ai_settings = store.get_ai_settings().unwrap_or_default();
     let tuning = store.get_tuning().unwrap_or_default();
@@ -511,6 +587,35 @@ pub fn build_ai_prefill_input_from_store(
         .ok()
         .flatten();
     let form_limits_cache = bridge_server.form_limits_cache();
+    let now_for_cap = engine.now_utc();
+    let auto_submit = (auto_submit_requested
+        && apply_policy.auto_submit_mode != AutoSubmitMode::Off
+        && resolved.auto_submit.value)
+        .then(|| {
+            let profile = store.get_freelancer_profile().unwrap_or_default();
+            let platform_auto_submit_enabled = store
+                .is_platform_auto_submit_enabled(job.job.platform)
+                .unwrap_or(false);
+            let cached_score = store
+                .list_latest_apply_decisions()
+                .ok()
+                .and_then(|map| map.get(&job.id).and_then(|d| d.score));
+            let sync_state = store.get_proposal_sync_state(job.job.platform).ok();
+            let cairo_day_actions_count = store
+                .count_cairo_day_actions(job.job.platform, now_for_cap)
+                .unwrap_or(0);
+            AiPrefillAutoSubmitContext {
+                trigger: AutoSubmitTrigger::Notification,
+                resolved: resolved.clone(),
+                is_applied: job.is_applied,
+                policy: apply_policy,
+                profile,
+                platform_auto_submit_enabled,
+                cached_score,
+                sync_state,
+                cairo_day_actions_count,
+            }
+        });
 
     AiPrefillPipelineInput {
         meta,
@@ -540,6 +645,7 @@ pub fn build_ai_prefill_input_from_store(
         auth_fetch_port: Some(Arc::new(bridge_server.clone())),
         bridge_server: Some(bridge_server),
         proposal_sync_trigger,
+        auto_submit,
         now_override: None,
     }
 }
@@ -647,9 +753,35 @@ pub async fn run_ai_prefill_pipeline(
                         delay: std::time::Duration::ZERO,
                     });
                 }
+                let audit_key = job_key
+                    .clone()
+                    .unwrap_or_else(|| format!("{}:{}", platform.as_str(), input.meta.job_id));
+                let auto_submit_audit = input.auto_submit.as_ref().and_then(|ctx| {
+                    (ctx.policy.auto_submit_mode != AutoSubmitMode::Off
+                        && ctx.resolved.auto_submit.value)
+                        .then(|| {
+                            record_pipeline_audit(PipelineAuditBuild {
+                                store: input.store.as_ref(),
+                                ctx,
+                                job_key: &audit_key,
+                                model_name: input.meta.model_name.clone(),
+                                score: ctx.cached_score,
+                                linter_flags: Vec::new(),
+                                action_taken: AUTO_SUBMIT_ACTION_BLOCKED_ABORTED,
+                                gate_failure_reasons: vec![
+                                    "You have already submitted a proposal on this project."
+                                        .to_string(),
+                                ],
+                                error_code: Some("already_bid".to_string()),
+                                response_excerpt: None,
+                                now,
+                            })
+                        })
+                });
                 let outcome = AiPrefillPipelineOutcome::AlreadyBid {
                     reason: "You have already submitted a proposal on this project.".to_string(),
                     precheck_short_circuit: true,
+                    auto_submit_audit,
                 };
                 on_event(AiPrefillPipelineEvent::Completed {
                     seq,
@@ -666,14 +798,42 @@ pub async fn run_ai_prefill_pipeline(
     // 2. Validate pre-flight provider availability before spending any call.
     let mode = input.meta.mode;
     let target = input.drafting_cfg.bridge_target;
+    let abort_audit =
+        |reason: &str, code: &str, flags: Vec<String>| -> Option<Box<ApplyAuditEntry>> {
+            let audit_key = job_key
+                .clone()
+                .unwrap_or_else(|| format!("{}:{}", platform.as_str(), input.meta.job_id));
+            input.auto_submit.as_ref().and_then(|ctx| {
+                (ctx.policy.auto_submit_mode != AutoSubmitMode::Off
+                    && ctx.resolved.auto_submit.value)
+                    .then(|| {
+                        record_pipeline_audit(PipelineAuditBuild {
+                            store: input.store.as_ref(),
+                            ctx,
+                            job_key: &audit_key,
+                            model_name: input.meta.model_name.clone(),
+                            score: ctx.cached_score,
+                            linter_flags: flags,
+                            action_taken: AUTO_SUBMIT_ACTION_BLOCKED_ABORTED,
+                            gate_failure_reasons: vec![reason.to_string()],
+                            error_code: Some(code.to_string()),
+                            response_excerpt: None,
+                            now,
+                        })
+                    })
+            })
+        };
     if mode == ExecutionMode::DirectApi {
         if input
             .gemini_api_key
             .as_deref()
             .is_none_or(|k| k.trim().is_empty())
         {
+            let reason = "Gemini API key is missing. Add it in Settings → Providers.".to_string();
+            let auto_submit_audit = abort_audit(&reason, "generation_failed", Vec::new());
             let outcome = AiPrefillPipelineOutcome::GenerationFailed {
-                reason: "Gemini API key is missing. Add it in Settings → Providers.".to_string(),
+                reason,
+                auto_submit_audit,
             };
             on_event(AiPrefillPipelineEvent::Completed {
                 seq,
@@ -684,8 +844,11 @@ pub async fn run_ai_prefill_pipeline(
             return outcome;
         }
         if input.ai_http_transport.is_none() {
+            let reason = "Direct Gemini transport unavailable.".to_string();
+            let auto_submit_audit = abort_audit(&reason, "generation_failed", Vec::new());
             let outcome = AiPrefillPipelineOutcome::GenerationFailed {
-                reason: "Direct Gemini transport unavailable.".to_string(),
+                reason,
+                auto_submit_audit,
             };
             on_event(AiPrefillPipelineEvent::Completed {
                 seq,
@@ -696,8 +859,11 @@ pub async fn run_ai_prefill_pipeline(
             return outcome;
         }
     } else if !input.bridge_enabled {
+        let reason = "Browser bridge is disabled in Settings → Bridge.".to_string();
+        let auto_submit_audit = abort_audit(&reason, "generation_failed", Vec::new());
         let outcome = AiPrefillPipelineOutcome::GenerationFailed {
-            reason: "Browser bridge is disabled in Settings → Bridge.".to_string(),
+            reason,
+            auto_submit_audit,
         };
         on_event(AiPrefillPipelineEvent::Completed {
             seq,
@@ -707,9 +873,12 @@ pub async fn run_ai_prefill_pipeline(
         });
         return outcome;
     } else if input.bridge_server.is_none() && input.bridge_dispatch.is_none() {
+        let reason =
+            "Radar Companion is offline — connect the extension or open in Composer.".to_string();
+        let auto_submit_audit = abort_audit(&reason, "generation_failed", Vec::new());
         let outcome = AiPrefillPipelineOutcome::GenerationFailed {
-            reason: "Radar Companion is offline — connect the extension or open in Composer."
-                .to_string(),
+            reason,
+            auto_submit_audit,
         };
         on_event(AiPrefillPipelineEvent::Completed {
             seq,
@@ -941,8 +1110,15 @@ pub async fn run_ai_prefill_pipeline(
     let proposal_text = match text_result {
         Ok(txt) if !txt.trim().is_empty() => txt,
         Ok(_) => {
+            let reason = "AI Generate & Prefill failed: generated proposal was empty.".to_string();
+            let auto_submit_audit = abort_audit(
+                "Generated proposal was empty",
+                "empty_body",
+                vec!["empty_body".to_string()],
+            );
             let outcome = AiPrefillPipelineOutcome::GenerationFailed {
-                reason: "AI Generate & Prefill failed: generated proposal was empty.".to_string(),
+                reason,
+                auto_submit_audit,
             };
             on_event(AiPrefillPipelineEvent::Completed {
                 seq,
@@ -953,8 +1129,11 @@ pub async fn run_ai_prefill_pipeline(
             return outcome;
         }
         Err(err) => {
+            let reason = format!("AI Generate & Prefill failed: {err}");
+            let auto_submit_audit = abort_audit(&reason, "generation_failed", Vec::new());
             let outcome = AiPrefillPipelineOutcome::GenerationFailed {
-                reason: format!("AI Generate & Prefill failed: {err}"),
+                reason,
+                auto_submit_audit,
             };
             on_event(AiPrefillPipelineEvent::Completed {
                 seq,
@@ -1060,7 +1239,7 @@ pub async fn run_ai_prefill_pipeline(
         Ok(r) => r,
         Err(err) => {
             let outcome = AiPrefillPipelineOutcome::PrefillBuildFailed {
-                draft: saved_draft,
+                draft: Box::new(saved_draft),
                 proposal_text,
                 job_url: input.job.url.clone(),
                 reason: format!("Draft saved, but prefill failed: {err}"),
@@ -1075,7 +1254,47 @@ pub async fn run_ai_prefill_pipeline(
         }
     };
 
-    // 6. Emit Prefilling stage and dispatch autofill strictly off-UI.
+    // 6. Evaluate optional `#166` auto-submit guardrails strictly before dispatch.
+    let auto_submit_verdict = input.auto_submit.as_ref().and_then(|ctx| {
+        (ctx.policy.auto_submit_mode != AutoSubmitMode::Off && ctx.resolved.auto_submit.value).then(
+            || {
+                evaluate_auto_submit_guardrails(&AutoSubmitGuardrailInput {
+                    job: &input.job,
+                    is_applied: ctx.is_applied,
+                    policy: &ctx.policy,
+                    profile: &ctx.profile,
+                    resolved: &ctx.resolved,
+                    platform_auto_submit_enabled: ctx.platform_auto_submit_enabled,
+                    source: AutoSubmitSource::AiGenerated,
+                    proposal_text: &proposal_text,
+                    generation_error: None,
+                    bid_usd: req.amount,
+                    delivery_days: req.delivery_days,
+                    form_limits: final_limits,
+                    recurring_form: precheck_opt.as_ref().is_some_and(|p| p.recurring_form),
+                    cached_score: ctx.cached_score,
+                    sync_state: ctx.sync_state.as_ref(),
+                    cairo_day_actions_count: ctx.cairo_day_actions_count,
+                    linter_min_chars: input.proposal_linter_min_chars,
+                    pricing: input.meta.pricing,
+                    historical_stats: input.historical_stats.as_ref(),
+                    precheck_already_bid: precheck_opt.as_ref().is_some_and(|p| p.already_bid),
+                    precheck_login_required: precheck_opt
+                        .as_ref()
+                        .is_some_and(|p| p.login_required),
+                    precheck_challenge_detected: false,
+                    now: now_done,
+                })
+            },
+        )
+    });
+    let submit_sent = auto_submit_verdict.as_ref().is_some_and(|v| v.allow_submit);
+    let auto_submit_failure_reasons = auto_submit_verdict
+        .as_ref()
+        .map(|v| v.failure_reasons())
+        .unwrap_or_default();
+
+    // 7. Emit Prefilling stage and dispatch autofill strictly off-UI.
     on_event(AiPrefillPipelineEvent::StageChanged {
         seq,
         job_id,
@@ -1094,7 +1313,7 @@ pub async fn run_ai_prefill_pipeline(
         let limits_cache = input.form_limits_cache.clone();
         let job_key_c = job_key.clone();
         tokio::task::spawn_blocking(move || {
-            let out = port.dispatch_autofill(&req);
+            let out = port.dispatch_autofill(&req, submit_sent);
             if let Some(limits) = out.form_limits() {
                 limits_cache.record(platform, job_key_c.as_deref(), limits);
             }
@@ -1112,7 +1331,13 @@ pub async fn run_ai_prefill_pipeline(
         }
     };
 
-    // 7. Apply outcome to saved draft with preserve_draft_on_failure = true semantics.
+    // 8. Apply outcome to saved draft with preserve_draft_on_failure = true semantics.
+    let is_submitted = matches!(autofill_outcome, AutofillDispatchOutcome::Submitted { .. });
+    let is_ambiguous_submit = submit_sent
+        && matches!(
+            autofill_outcome,
+            AutofillDispatchOutcome::Disconnected { .. } | AutofillDispatchOutcome::Expired { .. }
+        );
     let is_already_bid = matches!(
         autofill_outcome,
         AutofillDispatchOutcome::AlreadyBid { .. }
@@ -1122,14 +1347,25 @@ pub async fn run_ai_prefill_pipeline(
             }
     );
     let (target_status, err_reason) = match &autofill_outcome {
-        AutofillDispatchOutcome::Prefilled { .. } | AutofillDispatchOutcome::Partial { .. } => {
-            (DraftStatus::Prefilled, None)
-        }
+        AutofillDispatchOutcome::Submitted { .. }
+        | AutofillDispatchOutcome::SubmitBlocked { .. }
+        | AutofillDispatchOutcome::Prefilled { .. }
+        | AutofillDispatchOutcome::Partial { .. } => (DraftStatus::Prefilled, None),
         AutofillDispatchOutcome::AlreadyBid { .. } => (DraftStatus::Draft, None),
         AutofillDispatchOutcome::Rejected {
             status: radar_core::AutofillStatus::AlreadyBid,
             ..
         } => (DraftStatus::Draft, None),
+        AutofillDispatchOutcome::Disconnected { .. } | AutofillDispatchOutcome::Expired { .. }
+            if is_ambiguous_submit =>
+        {
+            (
+                DraftStatus::Draft,
+                Some(
+                    "Auto-submit outcome unknown — check the open tab before retrying.".to_string(),
+                ),
+            )
+        }
         AutofillDispatchOutcome::Disconnected { reason, .. }
         | AutofillDispatchOutcome::Expired { reason, .. }
         | AutofillDispatchOutcome::Rejected { reason, .. } => {
@@ -1137,19 +1373,98 @@ pub async fn run_ai_prefill_pipeline(
         }
     };
 
+    let finish_now = input
+        .now_override
+        .or_else(|| input.engine.as_ref().map(|e| e.now_utc()))
+        .unwrap_or_else(Utc::now);
     saved_draft.status = target_status;
     saved_draft.error_reason = err_reason;
-    saved_draft.updated_at = truncate_utc_secs(
-        input
-            .now_override
-            .or_else(|| input.engine.as_ref().map(|e| e.now_utc()))
-            .unwrap_or_else(Utc::now),
-    );
+    saved_draft.updated_at = truncate_utc_secs(finish_now);
     if let Some(ref store) = input.store {
         let _ = store.update_draft(&saved_draft);
     }
 
-    if is_already_bid {
+    let auto_submit_audit = match (input.auto_submit.as_ref(), auto_submit_verdict.as_ref()) {
+        (Some(ctx), Some(v)) => {
+            let audit_key = job_key
+                .clone()
+                .unwrap_or_else(|| format!("{}:{}", platform.as_str(), input.meta.job_id));
+            let (action_taken, gate_reasons, error_code) = match &autofill_outcome {
+                AutofillDispatchOutcome::Submitted { .. } => {
+                    (AUTO_SUBMIT_ACTION_SUBMITTED, Vec::new(), None)
+                }
+                AutofillDispatchOutcome::SubmitBlocked {
+                    reason, message, ..
+                } => (
+                    AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED,
+                    vec![message.clone()],
+                    Some(reason.as_str().to_string()),
+                ),
+                AutofillDispatchOutcome::Prefilled { .. }
+                | AutofillDispatchOutcome::Partial { .. }
+                    if !submit_sent =>
+                {
+                    (
+                        AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED,
+                        v.failure_reasons(),
+                        v.primary_error_code().map(ToOwned::to_owned),
+                    )
+                }
+                _ if is_ambiguous_submit => (
+                    AUTO_SUBMIT_ACTION_AMBIGUOUS,
+                    vec!["Auto-submit outcome unknown after disconnect or timeout.".to_string()],
+                    Some("submit_ambiguous".to_string()),
+                ),
+                AutofillDispatchOutcome::AlreadyBid { reason, .. } => (
+                    AUTO_SUBMIT_ACTION_BLOCKED_ABORTED,
+                    vec![reason.clone()],
+                    Some("already_bid".to_string()),
+                ),
+                AutofillDispatchOutcome::Rejected { status, reason, .. } => (
+                    if submit_sent {
+                        AUTO_SUBMIT_ACTION_FAILED
+                    } else {
+                        AUTO_SUBMIT_ACTION_BLOCKED_ABORTED
+                    },
+                    vec![reason.clone()],
+                    Some(format!("{status:?}").to_ascii_lowercase()),
+                ),
+                _ => (
+                    AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED,
+                    v.failure_reasons(),
+                    v.primary_error_code().map(ToOwned::to_owned),
+                ),
+            };
+            Some(record_pipeline_audit(PipelineAuditBuild {
+                store: input.store.as_ref(),
+                ctx,
+                job_key: &audit_key,
+                model_name: input.meta.model_name.clone(),
+                score: v.effective_score,
+                linter_flags: v.linter_flags.clone(),
+                action_taken,
+                gate_failure_reasons: gate_reasons,
+                error_code,
+                response_excerpt: Some(&proposal_text),
+                now: finish_now,
+            }))
+        }
+        _ => None,
+    };
+
+    if is_submitted || is_ambiguous_submit {
+        if is_submitted && let Some(ref store) = input.store {
+            let _ = store.set_job_applied(job_id, true);
+        }
+        if input.bridge_enabled
+            && let Some(tx) = &input.proposal_sync_trigger
+        {
+            let _ = tx.send(ProposalSyncTrigger::DelayedPlatform {
+                platform,
+                delay: std::time::Duration::from_secs(5),
+            });
+        }
+    } else if is_already_bid {
         if let Some(ref store) = input.store {
             let _ = store.set_job_applied(job_id, true);
         }
@@ -1165,7 +1480,9 @@ pub async fn run_ai_prefill_pipeline(
         && input.proposal_auto_sync_enabled
         && matches!(
             autofill_outcome,
-            AutofillDispatchOutcome::Prefilled { .. } | AutofillDispatchOutcome::Partial { .. }
+            AutofillDispatchOutcome::Prefilled { .. }
+                | AutofillDispatchOutcome::Partial { .. }
+                | AutofillDispatchOutcome::SubmitBlocked { .. }
         )
         && let Some(tx) = &input.proposal_sync_trigger
     {
@@ -1178,11 +1495,14 @@ pub async fn run_ai_prefill_pipeline(
     }
 
     let outcome = AiPrefillPipelineOutcome::PrefillCompleted {
-        draft: saved_draft,
+        draft: Box::new(saved_draft),
         request_id,
         proposal_text,
         job_url,
         outcome: autofill_outcome,
+        submit_sent,
+        auto_submit_failure_reasons,
+        auto_submit_audit,
     };
     on_event(AiPrefillPipelineEvent::Completed {
         seq,

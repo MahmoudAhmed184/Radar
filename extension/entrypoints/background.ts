@@ -183,10 +183,11 @@ const autofillDispatcher = createAutofillDispatcher({
     });
   },
   sendAutofillTask: async (tabId, task) => {
-    await browser.tabs.sendMessage(tabId, {
+    const resp = (await browser.tabs.sendMessage(tabId, {
       type: 'radar:run_autofill_task',
       task,
-    });
+    })) as { outcome?: AutofillTaskOutcome } | undefined;
+    return resp?.outcome;
   },
   sendBridgeResult: async (outcome) => {
     const msg: Extract<BridgeMessage, { kind: 'autofill_proposal_result' }> = {
@@ -196,6 +197,9 @@ const autofillDispatcher = createAutofillDispatcher({
       status: outcome.status,
       ...(outcome.fields.length > 0 ? { fields: outcome.fields } : {}),
       ...(outcome.formLimits ? { form_limits: outcome.formLimits } : {}),
+      ...(outcome.submitBlockReason !== undefined
+        ? { submit_block_reason: outcome.submitBlockReason }
+        : {}),
       ...(outcome.tabUrl !== undefined ? { tab_url: outcome.tabUrl } : {}),
       ...(outcome.error !== undefined ? { error: outcome.error } : {}),
     };
@@ -654,10 +658,15 @@ export default defineBackground(() => {
     });
     client.connect();
 
-    // Never replay sent_generate after MV3 service worker restart: drop orphaned entries on boot.
+    // Never replay sent_generate or `submit: true` autofill after MV3 service worker restart.
     const orphaned = await loadInFlight();
     if (orphaned.length > 0) {
       await saveInFlight([]);
+    }
+    const pendingOnBoot = await loadPendingAutofill();
+    const nonSubmitPending = pendingOnBoot.filter((item) => !item.payload.submit);
+    if (nonSubmitPending.length !== pendingOnBoot.length) {
+      await savePendingAutofill(nonSubmitPending);
     }
     await pruneAndExpireAutofill();
 
@@ -693,7 +702,10 @@ export default defineBackground(() => {
         void (async () => {
           const pending = await pruneAndExpireAutofill();
           for (const entry of pending) {
-            if (isSameProjectPage(tabUrl, entry.payload.project_url)) {
+            if (
+              !entry.payload.submit &&
+              isSameProjectPage(tabUrl, entry.payload.project_url)
+            ) {
               await injectAndDispatchAutofill(entry, tabId);
             }
           }

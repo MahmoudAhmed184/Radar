@@ -671,6 +671,30 @@ impl DesktopStore {
         get_apply_policy_conn(&conn)
     }
 
+    /// Updates global auto-submit mode and optional minimum score threshold without bumping
+    /// `rules_version`, preserving Stage 2a decision caches (`#166`).
+    pub fn set_auto_submit_settings(
+        &self,
+        mode: radar_core::AutoSubmitMode,
+        min_score: Option<u8>,
+        now: DateTime<Utc>,
+    ) -> Result<ApplyPolicy, StorageError> {
+        if let Some(sc) = min_score
+            && sc > 100
+        {
+            return Err(StorageError::Validation(
+                "Auto-submit minimum score must be between 0 and 100.".into(),
+            ));
+        }
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let ts_str = format_utc_secs(truncate_utc_secs(now));
+        conn.execute(
+            "UPDATE apply_policies SET auto_submit_mode = ?1, auto_submit_min_score = ?2, updated_at = ?3 WHERE id = 1",
+            params![mode.as_str(), min_score.map(i64::from), ts_str],
+        )?;
+        get_apply_policy_conn(&conn)
+    }
+
     // --- Reuse `#13` `proposal_sync_state` for manual / DOM-readback account quota ---
 
     pub fn update_account_quota_readback(
@@ -743,8 +767,9 @@ impl DesktopStore {
         crate::proposal_store::get_proposal_sync_state_conn(&conn, platform)
     }
 
-    /// Counts submitted proposals and prefilled drafts for `platform` in `now`'s `Africa/Cairo`
-    /// calendar day (DST-safe via `cairo_day_bounds_utc`).
+    /// Counts unique submitted proposals and prefilled drafts for `platform` in `now`'s
+    /// `Africa/Cairo` calendar day (DST-safe via `cairo_day_bounds_utc`), deduplicating by job
+    /// so an auto-submitted draft and its synced `proposals` row count as `1`, not `2` (`#166`).
     pub fn count_cairo_day_actions(
         &self,
         platform: Platform,
@@ -758,13 +783,25 @@ impl DesktopStore {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         let total: i64 = conn
             .prepare_cached(
-                "SELECT
-                    (SELECT COUNT(*) FROM proposals
-                     WHERE platform = ?1 AND submitted_at IS NOT NULL
-                       AND submitted_at >= ?2 AND submitted_at < ?3)
-                  + (SELECT COUNT(*) FROM drafts
-                     WHERE platform = ?1 AND status = 'prefilled'
-                       AND updated_at >= ?2 AND updated_at < ?3)",
+                "SELECT COUNT(*) FROM (
+                    SELECT COALESCE(
+                        NULLIF(TRIM(external_job_id), ''),
+                        (SELECT external_id FROM jobs WHERE id = proposals.job_id),
+                        'p:' || id
+                    ) AS action_key
+                    FROM proposals
+                    WHERE platform = ?1 AND submitted_at IS NOT NULL
+                      AND submitted_at >= ?2 AND submitted_at < ?3
+                    UNION
+                    SELECT COALESCE(
+                        NULLIF(TRIM(external_job_id), ''),
+                        (SELECT external_id FROM jobs WHERE id = drafts.job_id),
+                        'd:' || id
+                    ) AS action_key
+                    FROM drafts
+                    WHERE platform = ?1 AND status = 'prefilled'
+                      AND updated_at >= ?2 AND updated_at < ?3
+                )",
             )?
             .query_row(params![platform.as_str(), start_s, end_s], |r| r.get(0))?;
         Ok(total.max(0) as u32)
@@ -1225,6 +1262,33 @@ impl DesktopStore {
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StorageError::from)
     }
+
+    /// Lists recent auto-submit audit entries (`stage_reached = 'auto_submit'`) newest-first (`#166`).
+    pub fn list_auto_submit_audit_log(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<ApplyAuditEntry>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let cap = limit.clamp(1, 200) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT id, job_key, stage_reached, gate_failure_reasons_json,
+                    client_metrics_snapshot_json, profile_version, rules_version,
+                    llm_model, score, rationale, prompt_excerpt, response_excerpt,
+                    system_prompt_id, style_example_ids_json, linter_flags_json,
+                    action_taken, credit_balance_before, credit_balance_after,
+                    error_code, occurred_at
+             FROM apply_audit_log
+             WHERE stage_reached = ?1
+             ORDER BY occurred_at DESC, id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![radar_core::AUTO_SUBMIT_AUDIT_STAGE, cap],
+            row_to_audit_entry,
+        )?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StorageError::from)
+    }
 }
 
 fn get_freelancer_profile_conn(conn: &Connection) -> Result<FreelancerProfile, StorageError> {
@@ -1273,7 +1337,7 @@ pub(crate) fn get_apply_policy_conn(conn: &Connection) -> Result<ApplyPolicy, St
                 max_offers, allow_new_client_metrics, allow_missing_client_metrics,
                 allow_missing_budget, system_prompt_id, style_example_limit,
                 max_example_chars, quota_stale_hours, enforce_account_guardrails,
-                global_paused, pause_reason, updated_at
+                global_paused, pause_reason, auto_submit_mode, auto_submit_min_score, updated_at
          FROM apply_policies WHERE id = 1",
         [],
         |r| {
@@ -1296,7 +1360,9 @@ pub(crate) fn get_apply_policy_conn(conn: &Connection) -> Result<ApplyPolicy, St
             let ex_limit: i64 = r.get(22)?;
             let ex_chars: i64 = r.get(23)?;
             let stale_h: i64 = r.get(24)?;
-            let updated_raw: String = r.get(28)?;
+            let auto_submit_mode_raw: String = r.get(28)?;
+            let auto_submit_min_score_raw: Option<i64> = r.get(29)?;
+            let updated_raw: String = r.get(30)?;
             let high_u8 =
                 u8::try_from(high_thr.clamp(0, 100)).unwrap_or(DEFAULT_HIGH_SCORE_THRESHOLD);
             let mid_u8 = u8::try_from(mid_thr.clamp(0, i64::from(high_u8)))
@@ -1332,6 +1398,10 @@ pub(crate) fn get_apply_policy_conn(conn: &Connection) -> Result<ApplyPolicy, St
                 enforce_account_guardrails: r.get::<_, i64>(25)? != 0,
                 global_paused: r.get::<_, i64>(26)? != 0,
                 pause_reason: r.get(27)?,
+                auto_submit_mode: radar_core::AutoSubmitMode::from_str(&auto_submit_mode_raw)
+                    .unwrap_or_default(),
+                auto_submit_min_score: auto_submit_min_score_raw
+                    .and_then(|v| u8::try_from(v.clamp(0, 100)).ok()),
                 updated_at: parse_dt(Some(updated_raw)).unwrap_or_else(Utc::now),
             })
         },

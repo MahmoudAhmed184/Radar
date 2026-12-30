@@ -32,7 +32,7 @@ impl PrefillTransportPort for RecordingPrefillTransport {
         true
     }
 
-    fn dispatch_autofill(&self, req: &PrefillRequest) -> AutofillDispatchOutcome {
+    fn dispatch_autofill(&self, req: &PrefillRequest, _submit: bool) -> AutofillDispatchOutcome {
         self.calls.lock().unwrap().push(req.clone());
         AutofillDispatchOutcome::Prefilled {
             request_id: req.request_id.clone(),
@@ -251,6 +251,7 @@ fn preview_edit_in_composer_rule_summary_and_scoped_one_time_overrides() {
         min_score: None,
         filter_profile_id: None,
         apply_action: Some(ApplyAction::PrefillTemplate),
+        auto_submit: None,
         default_template_id: Some(20),
         persona_id: Some(en_persona_id.clone()),
         system_prompt_id: Some(1),
@@ -569,4 +570,92 @@ fn open_from_notification_to_composer_loads_job_and_resolves_rules_without_ai_ca
     assert_eq!(comp.bid_input.text, "600"); // 50% of $400-$800
     assert_eq!(comp.days_input.text, "12"); // 10 + 2
     assert!(comp.rule_summary.contains("Mostaql Rust Composer"));
+}
+
+#[test]
+fn auto_submit_settings_confirm_dialog_kill_switch_khamsat_lock_indicator_and_audit_log() {
+    use radar_core::AutoSubmitMode;
+
+    let mut s = demo_state();
+    s.all_drafts.clear();
+    s.apply_policy.global_paused = false;
+    s.apply_policy.auto_submit_mode = AutoSubmitMode::Off;
+    s.seed_demo_auto_submit_audit_log();
+    for p in &mut s.platform_preferences {
+        p.auto_submit_enabled = false;
+    }
+    let mostaql_job_id = s
+        .jobs
+        .iter()
+        .find(|j| j.job.platform == Platform::Mostaql && !j.is_applied)
+        .unwrap()
+        .id;
+    s.selected_job_id = Some(mostaql_job_id);
+    s.default_apply_action = ApplyAction::PrefillTemplate;
+
+    let mut rt = Runtime::new(s, view, (1280.0, 900.0), Env::default());
+    rt.poll = Some(poll);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    // 1. Off by default -> no armed indicator on Apply button.
+    assert!(!has_elem(&rt, "apply-auto-submit-indicator"));
+
+    // 2. Open Settings -> Apply Rules: verify card, risk warning, audit log list, and Khamsat locked.
+    rt.update(|st, _| st.open_settings(SettingsTab::ApplyRules));
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(has_elem(&rt, "settings-auto-submit-card"));
+    assert!(has_elem(&rt, "auto-submit-risk-warning"));
+    assert!(has_elem(&rt, "auto-submit-audit-log-list"));
+
+    // Leaving Off requires confirmation dialog.
+    rt.update(|st, _| st.request_auto_submit_mode(AutoSubmitMode::DefaultOn));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(has_elem(&rt, "auto-submit-confirm-cancel"));
+    assert!(has_elem(&rt, "auto-submit-confirm-accept"));
+    assert_eq!(rt.state.apply_policy.auto_submit_mode, AutoSubmitMode::Off);
+
+    // Cancel keeps it Off.
+    tap(&mut rt, "auto-submit-confirm-cancel");
+    assert_eq!(rt.state.apply_policy.auto_submit_mode, AutoSubmitMode::Off);
+
+    // Confirm enables DefaultOn.
+    rt.update(|st, _| st.request_auto_submit_mode(AutoSubmitMode::DefaultOn));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    tap(&mut rt, "auto-submit-confirm-accept");
+    assert_eq!(
+        rt.state.apply_policy.auto_submit_mode,
+        AutoSubmitMode::DefaultOn
+    );
+
+    // Khamsat toggle refuses enabling; Mostaql toggle enables.
+    rt.update(|st, _| {
+        st.toggle_platform_auto_submit_enabled(Platform::Khamsat);
+        st.toggle_platform_auto_submit_enabled(Platform::Mostaql);
+    });
+    assert!(!rt.state.is_platform_auto_submit_enabled(Platform::Khamsat));
+    assert!(rt.state.is_platform_auto_submit_enabled(Platform::Mostaql));
+
+    // Return to main view: indicator now appears when armed!
+    rt.update(|st, _| st.settings_open = false);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(has_elem(&rt, "apply-auto-submit-indicator"));
+
+    // Instant 1-click kill switch back to Off needs NO confirmation dialog and hides indicator.
+    rt.update(|st, _| st.request_auto_submit_mode(AutoSubmitMode::Off));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.state.pending_auto_submit_mode_confirm.is_none());
+    assert_eq!(rt.state.apply_policy.auto_submit_mode, AutoSubmitMode::Off);
+    assert!(!has_elem(&rt, "apply-auto-submit-indicator"));
 }

@@ -2917,57 +2917,70 @@ fn settings_server_browser_fallback_card_visibility_controls_validation_and_env_
         radar_core::BrowserFallbackStatus::Disabled
     );
     assert!(!has_elem(&rt, "moli-install-instructions"));
+    drop(rt);
 
     // Active environment overrides display the notice and take precedence.
-    let mut overridden = init_demo();
-    overridden.set_monitoring_mode(radar_core::MonitoringMode::Local);
-    overridden.moli_env_overrides = radar_core::BrowserFallbackEnvOverrides {
-        enabled: Some(false),
-        moli_path: Some(std::path::PathBuf::from("/opt/env/moli")),
-    };
-    overridden.moli_path_input = TextEdit::new("/opt/env/moli");
-    overridden.refresh_browser_fallback_status();
-    overridden.open_settings(SettingsTab::Network);
-    let mut rt_override = Runtime::new(overridden, view, (1280.0, 800.0), env);
-    rt_override.poll = Some(poll);
-    rt_override.frame(0.0);
-    assert!(has_elem(&rt_override, "moli-env-override-notice"));
-    let notice = text_inside(&rt_override, "moli-env-override-notice");
-    assert!(notice.contains("RADAR_BROWSER_FALLBACK"), "{notice}");
-    assert!(notice.contains("RADAR_MOLI_PATH"), "{notice}");
-    assert_eq!(
-        rt_override.state.browser_fallback_status,
-        radar_core::BrowserFallbackStatus::DisabledByEnv
-    );
+    #[inline(never)]
+    fn check_env_override(env: Env) {
+        let mut overridden = init_demo();
+        overridden.set_monitoring_mode(radar_core::MonitoringMode::Local);
+        overridden.moli_env_overrides = radar_core::BrowserFallbackEnvOverrides {
+            enabled: Some(false),
+            moli_path: Some(std::path::PathBuf::from("/opt/env/moli")),
+        };
+        overridden.moli_path_input = TextEdit::new("/opt/env/moli");
+        overridden.refresh_browser_fallback_status();
+        overridden.open_settings(SettingsTab::Network);
+        let mut rt_override = Runtime::new(overridden, view, (1280.0, 800.0), env);
+        rt_override.poll = Some(poll);
+        rt_override.frame(0.0);
+        assert!(has_elem(&rt_override, "moli-env-override-notice"));
+        let notice = text_inside(&rt_override, "moli-env-override-notice");
+        assert!(notice.contains("RADAR_BROWSER_FALLBACK"), "{notice}");
+        assert!(notice.contains("RADAR_MOLI_PATH"), "{notice}");
+        assert_eq!(
+            rt_override.state.browser_fallback_status,
+            radar_core::BrowserFallbackStatus::DisabledByEnv
+        );
+    }
+    check_env_override(env);
 
     // Settings search matches "moli" to the Network tab.
-    let mut searched = init_demo();
-    searched.open_settings(SettingsTab::Network);
-    searched.settings_search_input = TextEdit::new("moli");
-    let mut rt_search = Runtime::new(searched, view, (1280.0, 800.0), env);
-    rt_search.poll = Some(poll);
-    rt_search.frame(0.0);
-    assert!(has_elem(&rt_search, "settings-tab-network"));
+    #[inline(never)]
+    fn check_search(env: Env) {
+        let mut searched = init_demo();
+        searched.open_settings(SettingsTab::Network);
+        searched.settings_search_input = TextEdit::new("moli");
+        let mut rt_search = Runtime::new(searched, view, (1280.0, 800.0), env);
+        rt_search.poll = Some(poll);
+        rt_search.frame(0.0);
+        assert!(has_elem(&rt_search, "settings-tab-network"));
+    }
+    check_search(env);
 
     // Layout remains valid at compact 960x620 viewport (including install instructions).
-    let mut compact = init_demo();
-    compact.set_monitoring_mode(radar_core::MonitoringMode::Local);
-    compact.moli_path_input = TextEdit::new("/nonexistent/radar-test-moli");
-    compact.save_moli_settings();
-    compact.open_settings(SettingsTab::Network);
-    let mut rt_compact = Runtime::new(compact, view, (960.0, 620.0), env);
-    rt_compact.poll = Some(poll);
-    rt_compact.frame(0.0);
-    assert!(has_elem(&rt_compact, "browser-fallback-card"));
-    assert!(has_elem(&rt_compact, "moli-install-instructions"));
-    let card_rect = rect_of(&rt_compact, "browser-fallback-card");
-    assert!(
-        card_rect[2] > 0.0
-            && card_rect[3] > 0.0
-            && card_rect[0] >= 0.0
-            && card_rect[0] + card_rect[2] <= 960.0,
-        "browser-fallback-card overflowed 960x620 viewport: {card_rect:?}"
-    );
+    #[inline(never)]
+    fn check_compact(env: Env) {
+        let mut compact = init_demo();
+        compact.set_monitoring_mode(radar_core::MonitoringMode::Local);
+        compact.moli_path_input = TextEdit::new("/nonexistent/radar-test-moli");
+        compact.save_moli_settings();
+        compact.open_settings(SettingsTab::Network);
+        let mut rt_compact = Runtime::new(compact, view, (960.0, 620.0), env);
+        rt_compact.poll = Some(poll);
+        rt_compact.frame(0.0);
+        assert!(has_elem(&rt_compact, "browser-fallback-card"));
+        assert!(has_elem(&rt_compact, "moli-install-instructions"));
+        let card_rect = rect_of(&rt_compact, "browser-fallback-card");
+        assert!(
+            card_rect[2] > 0.0
+                && card_rect[3] > 0.0
+                && card_rect[0] >= 0.0
+                && card_rect[0] + card_rect[2] <= 960.0,
+            "browser-fallback-card overflowed 960x620 viewport: {card_rect:?}"
+        );
+    }
+    check_compact(env);
 }
 
 #[test]

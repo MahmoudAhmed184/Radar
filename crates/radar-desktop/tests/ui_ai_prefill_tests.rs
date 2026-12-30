@@ -154,7 +154,7 @@ impl BridgeDispatchPort for ScriptedBridge {
 }
 
 struct ScriptedPrefillTransport {
-    calls: Mutex<Vec<PrefillRequest>>,
+    calls: Mutex<Vec<(PrefillRequest, bool)>>,
     outcome_fn: Box<dyn Fn(&PrefillRequest) -> AutofillDispatchOutcome + Send + Sync>,
 }
 
@@ -177,7 +177,16 @@ impl ScriptedPrefillTransport {
     }
 
     fn calls(&self) -> Vec<PrefillRequest> {
-        self.calls.lock().unwrap().clone()
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(r, _)| r.clone())
+            .collect()
+    }
+
+    fn submit_flags(&self) -> Vec<bool> {
+        self.calls.lock().unwrap().iter().map(|(_, s)| *s).collect()
     }
 }
 
@@ -186,8 +195,8 @@ impl PrefillTransportPort for ScriptedPrefillTransport {
         true
     }
 
-    fn dispatch_autofill(&self, req: &PrefillRequest) -> AutofillDispatchOutcome {
-        self.calls.lock().unwrap().push(req.clone());
+    fn dispatch_autofill(&self, req: &PrefillRequest, submit: bool) -> AutofillDispatchOutcome {
+        self.calls.lock().unwrap().push((req.clone(), submit));
         (self.outcome_fn)(req)
     }
 }
@@ -917,6 +926,7 @@ fn off_ui_pipeline_saves_draft_prefills_without_window_and_opens_composer_view()
         prefill_transport: Some(prefill.clone()),
         auth_fetch_port: None,
         proposal_sync_trigger: None,
+        auto_submit: None,
         now_override: None,
     };
 
@@ -1104,6 +1114,7 @@ fn precheck_already_bid_short_circuits_llm_and_marks_applied() {
         prefill_transport: None,
         auth_fetch_port: Some(Arc::new(AlreadyBidAuthFetch)),
         proposal_sync_trigger: None,
+        auto_submit: None,
         now_override: None,
     };
 
@@ -1192,7 +1203,7 @@ impl PrefillTransportPort for ExpiredPrefillTransport {
         true
     }
 
-    fn dispatch_autofill(&self, req: &PrefillRequest) -> AutofillDispatchOutcome {
+    fn dispatch_autofill(&self, req: &PrefillRequest, _submit: bool) -> AutofillDispatchOutcome {
         AutofillDispatchOutcome::Expired {
             request_id: req.request_id.clone(),
             reason: "Prefill request expired.".into(),
@@ -1256,7 +1267,7 @@ fn recurring_contract_skips_ai_offer_estimate_and_url_validates_before_privacy()
     s.ai_settings.drafting.mode = ExecutionMode::DirectApi;
     s.ai_settings.gemini_privacy_confirmed = false;
     s.jobs.iter_mut().find(|j| j.id == 2).unwrap().job.url = "https://evil.example/bad".into();
-    s.start_ai_generate_and_prefill(2, false);
+    s.start_ai_generate_and_prefill(2, false, None);
     assert!(!s.gemini_privacy_dialog_open);
     assert!(s.pending_gemini_privacy_action.is_none());
     assert!(
@@ -1323,4 +1334,143 @@ fn composer_direct_api_gates_on_gemini_privacy_and_scoring_prefill_preserves_dra
         s.all_drafts.iter().find(|d| d.id == 42).unwrap().status,
         DraftStatus::Draft
     );
+}
+
+#[test]
+fn ai_prefill_auto_submit_passes_clean_blocks_preamble_and_aborts_on_generation_error() {
+    use radar_core::{
+        AUTO_SUBMIT_ACTION_BLOCKED_ABORTED, AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED,
+        AUTO_SUBMIT_ACTION_SUBMITTED, AutoSubmitMode, ProposalSyncState,
+    };
+
+    let make_state = |output: Result<&'static str, &'static str>, submit_ok: bool| {
+        let mut s = demo_state();
+        s.all_drafts.clear();
+        s.apply_policy.global_paused = false;
+        s.apply_policy.auto_submit_mode = AutoSubmitMode::DefaultOn;
+        s.apply_policy.auto_submit_min_score = None;
+        s.apply_policy.credit_floor = 0;
+        s.apply_policy.quota_stale_hours = 0;
+        s.platform_preferences
+            .iter_mut()
+            .find(|p| p.platform == Platform::Mostaql)
+            .unwrap()
+            .auto_submit_enabled = true;
+        let now = chrono::Utc::now();
+        s.proposal_sync_states.insert(
+            Platform::Mostaql,
+            ProposalSyncState {
+                platform: Platform::Mostaql,
+                auth_status: radar_core::ProposalSyncAuthStatus::Ok,
+                last_attempted_at: Some(now),
+                last_synced_at: Some(now),
+                last_error: None,
+                available_bids: Some(12),
+                active_projects_count: None,
+                total_bids_count: None,
+                waiting_bids_count: None,
+                max_bids_limit: None,
+                active_projects_is_manual: false,
+                quota_fetched_at: Some(now),
+                quota_warning: None,
+            },
+        );
+        s.default_apply_action = ApplyAction::AiGenerateAndPrefill;
+        s.ai_settings.drafting.mode = ExecutionMode::WebBridge;
+        let job_id = s
+            .jobs
+            .iter()
+            .find(|j| j.job.platform == Platform::Mostaql && !j.is_applied)
+            .unwrap()
+            .id;
+        s.selected_job_id = Some(job_id);
+        let output_owned = output.map(str::to_string).map_err(str::to_string);
+        let bridge = ScriptedBridge::new(Duration::ZERO, move |_, _| match &output_owned {
+            Ok(txt) => BridgeDispatchResult::Completed {
+                request_id: "ai-as".into(),
+                output: txt.clone(),
+                tab_url: None,
+            },
+            Err(err) => BridgeDispatchResult::Failed {
+                status: radar_core::AiGenerateStatus::ExtractionFailed,
+                reason: err.clone(),
+                tab_url: None,
+            },
+        });
+        let prefill = ScriptedPrefillTransport::with_fn(move |req| {
+            if submit_ok {
+                AutofillDispatchOutcome::Submitted {
+                    request_id: req.request_id.clone(),
+                    tab_url: Some(req.job_url.clone()),
+                    form_limits: None,
+                }
+            } else {
+                AutofillDispatchOutcome::Prefilled {
+                    request_id: req.request_id.clone(),
+                    tab_url: Some(req.job_url.clone()),
+                    form_limits: None,
+                }
+            }
+        });
+        s.bridge_dispatch = Some(bridge);
+        s.prefill_transport = Some(prefill.clone());
+        (s, job_id, prefill)
+    };
+
+    // 1. Clean AI proposal -> submit=true, job marked applied, audited submitted.
+    {
+        let (mut s, job_id, prefill) = make_state(
+            Ok(
+                "I built multiple production Rust APIs with SQLite and Tokio. I can deliver this milestone cleanly with tests.",
+            ),
+            true,
+        );
+        s.trigger_apply(job_id);
+        assert_eq!(prefill.submit_flags(), vec![true]);
+        assert!(s.jobs.iter().find(|j| j.id == job_id).unwrap().is_applied);
+        assert_eq!(
+            s.auto_submit_audit_log[0].action_taken,
+            AUTO_SUBMIT_ACTION_SUBMITTED
+        );
+    }
+
+    // 2. Preamble leak / code fence -> submit=false (prefilled), NOT applied, audited blocked_prefilled.
+    {
+        let (mut s, job_id, prefill) = make_state(
+            Ok(
+                "Sure, here is your proposal:\n```md\nI can build this Rust API cleanly with full tests.\n```",
+            ),
+            false,
+        );
+        s.trigger_apply(job_id);
+        assert_eq!(prefill.submit_flags(), vec![false]);
+        assert!(!s.jobs.iter().find(|j| j.id == job_id).unwrap().is_applied);
+        assert_eq!(
+            s.auto_submit_audit_log[0].action_taken,
+            AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED
+        );
+    }
+
+    // 3. Generation error -> no dispatch, audited blocked_aborted.
+    {
+        let (mut s, job_id, prefill) = make_state(Err("rate limit"), false);
+        s.trigger_apply(job_id);
+        assert!(prefill.calls().is_empty());
+        assert_eq!(
+            s.auto_submit_audit_log[0].action_taken,
+            AUTO_SUBMIT_ACTION_BLOCKED_ABORTED
+        );
+    }
+
+    // 4. Manual menu `trigger_ai_prefill` stays prefill-only (submit=false).
+    {
+        let (mut s, job_id, prefill) = make_state(
+            Ok(
+                "I built multiple production Rust APIs with SQLite and Tokio. I can deliver this milestone cleanly with tests.",
+            ),
+            false,
+        );
+        s.trigger_ai_prefill(job_id);
+        assert_eq!(prefill.submit_flags(), vec![false]);
+    }
 }

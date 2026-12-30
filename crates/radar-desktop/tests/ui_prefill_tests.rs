@@ -34,11 +34,13 @@ impl PrefillTransportPort for FakePrefillTransport {
         true
     }
 
-    fn dispatch_autofill(&self, req: &PrefillRequest) -> AutofillDispatchOutcome {
+    fn dispatch_autofill(&self, req: &PrefillRequest, _submit: bool) -> AutofillDispatchOutcome {
         self.seen.lock().unwrap().push(req.clone());
         let mut out = self.next.lock().unwrap().clone();
         match &mut out {
             AutofillDispatchOutcome::Prefilled { request_id, .. }
+            | AutofillDispatchOutcome::Submitted { request_id, .. }
+            | AutofillDispatchOutcome::SubmitBlocked { request_id, .. }
             | AutofillDispatchOutcome::Partial { request_id, .. }
             | AutofillDispatchOutcome::AlreadyBid { request_id, .. }
             | AutofillDispatchOutcome::Disconnected { request_id, .. }
@@ -364,6 +366,7 @@ fn preview_shows_computed_bid_delivery_and_skip_reasons() {
             }],
             form_limits: None,
             tab_url: None,
+            submit_block_reason: None,
             error: None,
         },
     );
@@ -1046,6 +1049,7 @@ fn already_bid_marks_applied_triggers_immediate_sync_preserves_draft_and_shows_i
             fields: Vec::new(),
             form_limits: None,
             tab_url: Some("https://mostaql.com/project/1".into()),
+            submit_block_reason: None,
             error: None,
         },
     );

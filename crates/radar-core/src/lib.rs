@@ -1,4 +1,5 @@
 pub mod apply_rules;
+pub mod auto_submit;
 pub mod bridge_protocol;
 pub mod browser_fallback;
 pub mod data_transfer;
@@ -25,6 +26,7 @@ pub mod tuning;
 pub(crate) const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 pub use apply_rules::*;
+pub use auto_submit::*;
 pub use bridge_protocol::*;
 pub use browser_fallback::{
     BrowserFallback, BrowserFallbackConfig, BrowserFallbackEnvOverrides, BrowserFallbackError,
