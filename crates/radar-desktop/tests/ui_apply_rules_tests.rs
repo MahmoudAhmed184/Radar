@@ -130,10 +130,11 @@ fn unified_apply_split_button_menu_items_shortcuts_and_draft_reuse() {
     assert!(!has_elem(&rt, "prefill-btn"));
     assert!(!has_elem(&rt, "prefill-split"));
 
-    // 2. Opening ▾ menu on Job 1 (has saved draft) shows all 5 items including Prefill saved draft.
+    // 2. Opening ▾ menu on Job 1 (has saved draft) shows all 6 items including Prefill saved draft and AI Prefill.
     tap(&mut rt, "apply-menu-btn");
     assert!(rt.state.apply_menu_open);
     assert!(has_elem(&rt, "apply-menu-prefill-draft"));
+    assert!(has_elem(&rt, "apply-menu-ai-prefill"));
     assert!(has_elem(&rt, "apply-menu-prefill-template"));
     assert!(has_elem(&rt, "apply-menu-preview-template"));
     assert!(has_elem(&rt, "apply-menu-open-composer"));
@@ -162,6 +163,7 @@ fn unified_apply_split_button_menu_items_shortcuts_and_draft_reuse() {
     }
     tap(&mut rt, "apply-menu-btn");
     assert!(!has_elem(&rt, "apply-menu-prefill-draft"));
+    assert!(has_elem(&rt, "apply-menu-ai-prefill"));
     assert!(has_elem(&rt, "apply-menu-prefill-template"));
     assert!(has_elem(&rt, "apply-menu-preview-template"));
     assert!(has_elem(&rt, "apply-menu-open-composer"));

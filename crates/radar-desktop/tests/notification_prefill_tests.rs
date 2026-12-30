@@ -1231,3 +1231,68 @@ fn notification_prefill_follows_apply_rules_open_propose_and_reuses_saved_drafts
     assert_eq!(calls[1].amount, Some(275.0));
     assert_eq!(calls[1].delivery_days, Some(8));
 }
+
+#[test]
+fn notification_prefill_returns_ai_generate_and_prefill_when_no_saved_draft_exists() {
+    use radar_core::{ApplyAction, ApplyRule};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let clock = FixedClock(Utc.with_ymd_and_hms(2026, 12, 30, 12, 0, 0).unwrap());
+    let sink = RecordingSink::default();
+    let clipboard = MemoryClipboard::default();
+    let launcher = RecordingUrlLauncher::default();
+    let transport = ScriptedTransport::new(AutofillDispatchOutcome::Prefilled {
+        request_id: "ok-165".into(),
+        tab_url: Some("https://mostaql.com/project/16501".into()),
+        form_limits: None,
+    });
+
+    let job_id = insert_job(
+        &store,
+        1,
+        sample_job(
+            Platform::Mostaql,
+            "16501",
+            "https://mostaql.com/project/16501",
+        ),
+    );
+    store
+        .create_default_template("Default", None, "Fallback template body", true)
+        .unwrap();
+    store
+        .create_apply_rule(&ApplyRule {
+            name: "AI Rule".into(),
+            enabled: true,
+            platforms: vec![Platform::Mostaql],
+            apply_action: Some(ApplyAction::AiGenerateAndPrefill),
+            ..ApplyRule::default()
+        })
+        .unwrap();
+
+    let deps = NotificationPrefillDeps {
+        store: &store,
+        clock: &clock,
+        sink: &sink,
+        transport: &transport,
+        clipboard: &clipboard,
+        launcher: &launcher,
+        bridge_enabled: true,
+        proposal_sync_trigger: None,
+        form_limits_cache: None,
+        auth_fetch: None,
+    };
+
+    let outcome = handle_notification_prefill(&deps, "mostaql:16501", None);
+    assert_eq!(
+        outcome,
+        NotificationPrefillOutcome::AiGenerateAndPrefill {
+            job_id,
+            job_key: "mostaql:16501".to_string(),
+        }
+    );
+    assert!(
+        transport.calls.lock().unwrap().is_empty(),
+        "AiGenerateAndPrefill must hand off instead of falling back to static template"
+    );
+}

@@ -429,6 +429,8 @@ jobs:
             settings-estimates settings-estimates-api settings-estimates-bridge
             settings-scoring settings-apply-rules settings-apply-rules-light
             apply-rule-editor apply-rule-editor-light
+            apply-menu-ai-prefill ai-prefill-progress ai-prefill-progress-light
+            ai-prefill-fallback-toast
             settings-prefill settings-applications
             settings-sources settings-server settings-updates-downloading
             settings-updates-ready settings-updates-ready-light settings-network
