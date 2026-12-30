@@ -1,3 +1,4 @@
+use crate::ui::analytics_applications::view_applications_tab;
 use crate::ui::state::{AnalyticsTab, AppState};
 use crate::ui::theme::{
     empty_state, filter_menu_trigger, filter_platform_tile_grid, filter_popover_shell,
@@ -23,11 +24,11 @@ const HOUR_LABELS: [&str; 24] = [
     "16", "17", "18", "19", "20", "21", "22", "23",
 ];
 
-fn fmt_count(v: f32) -> String {
+pub(crate) fn fmt_count(v: f32) -> String {
     format!("{v:.0}")
 }
 
-fn fmt_usd(v: f64) -> String {
+pub(crate) fn fmt_usd(v: f64) -> String {
     if v >= 1_000.0 {
         format!("${v:.0}")
             .chars()
@@ -50,14 +51,14 @@ fn fmt_usd(v: f64) -> String {
     }
 }
 
-fn fmt_pct(v: Option<f64>) -> String {
+pub(crate) fn fmt_pct(v: Option<f64>) -> String {
     match v {
         Some(pct) => format!("{pct:.1}%"),
         None => "—".to_string(),
     }
 }
 
-fn panel_card(key: &'static str, k: &Kit, content: El) -> El {
+pub(crate) fn panel_card(key: &'static str, k: &Kit, content: El) -> El {
     col()
         .key(key)
         .w_full()
@@ -70,7 +71,12 @@ fn panel_card(key: &'static str, k: &Kit, content: El) -> El {
         .child(content)
 }
 
-fn card_header(title: &'static str, subtitle: Option<String>, trailing: Option<El>, k: &Kit) -> El {
+pub(crate) fn card_header(
+    title: &'static str,
+    subtitle: Option<String>,
+    trailing: Option<El>,
+    k: &Kit,
+) -> El {
     let mut left = col().gap(2.0).min_w(0.0).child(
         text(title)
             .font(k.ty.ui_medium)
@@ -92,7 +98,7 @@ fn card_header(title: &'static str, subtitle: Option<String>, trailing: Option<E
     header
 }
 
-fn panel_empty(
+pub(crate) fn panel_empty(
     key: &'static str,
     glyph: &'static rune::Icon,
     title: &'static str,
@@ -424,6 +430,7 @@ fn build_top_bar(
     layer: &mut Vec<El>,
 ) -> El {
     let profile_count = report.map(|r| r.profiles.len().to_string());
+    let apps_count = report.map(|r| r.applications.kpi.total_proposals.to_string());
     let tabs = row()
         .gap(6.0)
         .center_y()
@@ -450,12 +457,20 @@ fn build_top_bar(
             s.analytics.tab == AnalyticsTab::Profiles,
             k,
             |st: &mut AppState| st.set_analytics_tab(AnalyticsTab::Profiles),
+        ))
+        .child(tab_pill(
+            "analytics-tab-applications",
+            "Applications",
+            apps_count,
+            s.analytics.tab == AnalyticsTab::Applications,
+            k,
+            |st: &mut AppState| st.set_analytics_tab(AnalyticsTab::Applications),
         ));
 
     let filter_btn = build_filter_menu(s, k, layer);
 
     let updated_label = match report {
-        Some(r) => format!("{} {}", r.updated_hm_utc2, r.query.timezone.short_label()),
+        Some(r) => format!("{} {}", r.updated_hm, r.query.timezone.short_label()),
         None if s.analytics.loading => "Updating…".to_string(),
         None => "—".to_string(),
     };
@@ -544,7 +559,14 @@ fn build_overview_kpis(report: &AnalyticsReport, compact: bool, k: &Kit) -> El {
             kpi_cell(
                 "Proposals",
                 kpi.proposals_count.to_string(),
-                sub_text("Applied".to_string()),
+                sub_text(if kpi.proposals_count > 0 {
+                    format!(
+                        "{} won · {} pending",
+                        kpi.proposals_won, kpi.proposals_pending
+                    )
+                } else {
+                    "No bids".to_string()
+                }),
                 compact,
                 k,
             ),
@@ -1174,7 +1196,7 @@ fn build_profiles_table_panel(s: &AppState, report: &AnalyticsReport, k: &Kit) -
     )
 }
 
-fn two_up(left: El, right: El, compact: bool) -> El {
+pub(crate) fn two_up(left: El, right: El, compact: bool) -> El {
     if compact {
         col().w_full().min_w(0.0).gap(14.0).child(left).child(right)
     } else {
@@ -1182,6 +1204,7 @@ fn two_up(left: El, right: El, compact: bool) -> El {
             .w_full()
             .min_w(0.0)
             .gap(14.0)
+            .items_start()
             .child(el().grow(1.0).flex_basis(0.0).min_w(0.0).child(left))
             .child(el().grow(1.0).flex_basis(0.0).min_w(0.0).child(right))
     }
@@ -1224,25 +1247,29 @@ pub fn view(s: &AppState, k: &Kit, compact: bool, layer: &mut Vec<El>) -> El {
             .min_w(0.0)
             .px(if compact { 14.0 } else { 20.0 })
             .py(16.0)
-            .gap(14.0)
-            .child(build_overview_kpis(r, compact, k));
+            .gap(14.0);
 
         page = match s.analytics.tab {
             AnalyticsTab::Overview => page
+                .child(build_overview_kpis(r, compact, k))
                 .child(build_volume_trend_panel(s, r, compact, k))
                 .child(two_up(
-                    build_platform_share_panel(r, k).h_full(),
-                    build_posting_time_panel(s, r, k).h_full(),
+                    build_platform_share_panel(r, k),
+                    build_posting_time_panel(s, r, k),
                     compact,
                 )),
             AnalyticsTab::Market => page
+                .child(build_overview_kpis(r, compact, k))
                 .child(build_budget_panel(s, r, compact, k))
                 .child(two_up(
-                    build_categories_panel(s, r, k).h_full(),
-                    build_skills_panel(s, r, k).h_full(),
+                    build_categories_panel(s, r, k),
+                    build_skills_panel(s, r, k),
                     compact,
                 )),
-            AnalyticsTab::Profiles => page.child(build_profiles_table_panel(s, r, k)),
+            AnalyticsTab::Profiles => page
+                .child(build_overview_kpis(r, compact, k))
+                .child(build_profiles_table_panel(s, r, k)),
+            AnalyticsTab::Applications => page.child(view_applications_tab(s, r, compact, k)),
         };
         page
     } else {

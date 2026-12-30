@@ -68,6 +68,22 @@ fn analytics_navigation_sidebar_and_command_palette() {
     tap(&mut rt, "analytics-tab-profiles");
     assert!(has_elem(&rt, "analytics-panel-profiles"));
 
+    // Applications tab renders real outcome, funnel, breakdowns, speed, and platform-scoped panels.
+    tap(&mut rt, "analytics-tab-applications");
+    for panel_key in [
+        "analytics-apps-tab-body",
+        "analytics-apps-panel-kpis",
+        "analytics-apps-panel-outcomes",
+        "analytics-apps-panel-funnel-quota",
+        "analytics-apps-panel-breakdowns",
+        "analytics-apps-panel-response-speed",
+        "analytics-apps-panel-avg-offer",
+        "analytics-apps-panel-kafiil-agreed",
+        "analytics-apps-panel-mostaql-comms",
+    ] {
+        assert!(has_elem(&rt, panel_key), "missing panel '{panel_key}'");
+    }
+
     // Command palette G A navigates to Analytics on the same Runtime.
     rt.update(|st, _| {
         st.sidebar_view = SidebarView::Inbox;
@@ -200,29 +216,24 @@ fn analytics_trend_modes_empty_states_and_khamsat_skills_note() {
 fn analytics_discards_stale_async_query_results() {
     let mut state = init_analytics_demo();
     state.analytics.generation_id = 5;
-    let initial_updated = state
-        .analytics
-        .report
-        .as_ref()
-        .unwrap()
-        .updated_hm_utc2
-        .clone();
+    let initial_updated = state.analytics.report.as_ref().unwrap().updated_hm.clone();
 
     let stale_now = Utc::now() - Duration::hours(5);
     let stale_report = build_analytics_report_in_memory(
         &state.jobs,
         &state.profiles,
+        None,
         &AnalyticsQuery::new(stale_now),
     )
     .unwrap();
-    let stale_hm = stale_report.updated_hm_utc2.clone();
+    let stale_hm = stale_report.updated_hm.clone();
     assert_ne!(initial_updated, stale_hm);
 
     // Inject stale generation 4 result -> must be discarded!
     *state.analytics.async_result.lock().unwrap() = Some((4, Ok(stale_report)));
     assert!(!state.drain_analytics_async_result());
     assert_eq!(
-        state.analytics.report.as_ref().unwrap().updated_hm_utc2,
+        state.analytics.report.as_ref().unwrap().updated_hm,
         initial_updated
     );
 
@@ -231,14 +242,75 @@ fn analytics_discards_stale_async_query_results() {
     let fresh_report = build_analytics_report_in_memory(
         &state.jobs,
         &state.profiles,
+        None,
         &AnalyticsQuery::new(fresh_now),
     )
     .unwrap();
-    let fresh_hm = fresh_report.updated_hm_utc2.clone();
+    let fresh_hm = fresh_report.updated_hm.clone();
     *state.analytics.async_result.lock().unwrap() = Some((5, Ok(fresh_report)));
     assert!(state.drain_analytics_async_result());
     assert_eq!(
-        state.analytics.report.as_ref().unwrap().updated_hm_utc2,
+        state.analytics.report.as_ref().unwrap().updated_hm,
         fresh_hm
     );
+}
+
+#[test]
+fn analytics_applications_breakdowns_and_platform_limited_labels() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let state = init_analytics_demo();
+    let mut rt = Runtime::new(state, view, (1280.0, 800.0), env);
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+
+    tap(&mut rt, "analytics-tab-applications");
+    assert!(has_elem(&rt, "analytics-apps-panel-outcomes"));
+    assert!(has_elem(&rt, "analytics-apps-avg-offer-chart"));
+    assert!(has_elem(&rt, "analytics-apps-kafiil-price-chart"));
+    assert!(has_elem(&rt, "analytics-apps-comms-chart"));
+
+    // Walk every breakdown dimension pill; Rule shows explicit pending #8 notice.
+    for dim in radar_storage::BreakdownDimension::ALL {
+        rt.update(|st, _| st.set_analytics_breakdown_dimension(dim));
+        for _ in 0..2 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+    assert!(has_elem(&rt, "analytics-apps-rule-pending"));
+    assert!(has_elem(&rt, "analytics-apps-panel-breakdowns"));
+    rt.update(|st, _| {
+        st.set_analytics_breakdown_dimension(radar_storage::BreakdownDimension::Platform)
+    });
+    for _ in 0..2 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    // Filtering strictly to Khamsat hides misleading zeros and displays platform-limited notices.
+    tap(&mut rt, "analytics-filter-trigger");
+    tap(&mut rt, "analytics-platform-khamsat");
+    tap(&mut rt, "analytics-filter-trigger");
+    assert!(has_elem(&rt, "analytics-apps-avg-offer-unsupported"));
+    assert!(has_elem(&rt, "analytics-apps-kafiil-unsupported"));
+    assert!(has_elem(&rt, "analytics-apps-comms-unsupported"));
+
+    // Filtering strictly to Kafiil enables avg_offer + agreed price/duration, disables comms.
+    tap(&mut rt, "analytics-filter-trigger");
+    tap(&mut rt, "analytics-platform-khamsat");
+    tap(&mut rt, "analytics-platform-kafiil");
+    tap(&mut rt, "analytics-filter-trigger");
+    assert!(has_elem(&rt, "analytics-apps-avg-offer-chart"));
+    assert!(has_elem(&rt, "analytics-apps-kafiil-price-chart"));
+    assert!(has_elem(&rt, "analytics-apps-comms-unsupported"));
+
+    // Filtering strictly to Mostaql enables avg_offer + comms, disables Kafiil agreed.
+    tap(&mut rt, "analytics-filter-trigger");
+    tap(&mut rt, "analytics-platform-kafiil");
+    tap(&mut rt, "analytics-platform-mostaql");
+    tap(&mut rt, "analytics-filter-trigger");
+    assert!(has_elem(&rt, "analytics-apps-avg-offer-chart"));
+    assert!(has_elem(&rt, "analytics-apps-kafiil-unsupported"));
+    assert!(has_elem(&rt, "analytics-apps-comms-chart"));
 }
