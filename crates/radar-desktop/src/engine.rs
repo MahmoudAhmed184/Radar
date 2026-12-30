@@ -2394,12 +2394,6 @@ impl DesktopEngine {
         Ok(())
     }
 
-    /// Backwards-compatible wrapper running one local IP fallback cycle in `MonitoringMode::Radar`.
-    pub async fn poll_local_fallback_once(&self, platform: Platform) -> Result<usize, String> {
-        self.poll_local_scraper_once(MonitoringMode::Radar, platform)
-            .await
-    }
-
     /// Runs the single active monitoring mode coordinator.
     /// Switching modes cancels all running tasks, closes SSE sockets, stops poll timers,
     /// and awaits teardown (dropping any active `moli` child with `kill_on_drop(true)`) before
