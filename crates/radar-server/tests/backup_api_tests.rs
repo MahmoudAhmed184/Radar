@@ -55,6 +55,16 @@ fn count_temp_files(dir: &std::path::Path) -> usize {
         .count()
 }
 
+async fn assert_temp_files_cleaned(dir: &std::path::Path, context: &str) {
+    for _ in 0..50 {
+        if count_temp_files(dir) == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(count_temp_files(dir), 0, "{context}");
+}
+
 #[tokio::test]
 async fn backup_export_streams_valid_sqlite_cleans_temp_file_and_enforces_single_flight() {
     let dir = tempdir().unwrap();
@@ -128,7 +138,11 @@ async fn backup_export_streams_valid_sqlite_cleans_temp_file_and_enforces_single
     fs::write(&out_path, &bytes).unwrap();
     let restored = ServerStore::open(&out_path).unwrap();
     assert!(restored.exists(Platform::Mostaql, "srv-wal-1").unwrap());
-    assert_eq!(count_temp_files(dir.path()), 0);
+    assert_temp_files_cleaned(
+        dir.path(),
+        "temp snapshot file was not cleaned up after successful download",
+    )
+    .await;
 
     // Early client drop must clean up the temp snapshot and release the lock.
     let early = client
@@ -138,18 +152,11 @@ async fn backup_export_streams_valid_sqlite_cleans_temp_file_and_enforces_single
         .unwrap();
     assert_eq!(early.status().as_u16(), 200);
     drop(early);
-    let mut cleaned = false;
-    for _ in 0..50 {
-        if count_temp_files(dir.path()) == 0 {
-            cleaned = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert!(
-        cleaned,
-        "temp snapshot file was not cleaned up after early client drop"
-    );
+    assert_temp_files_cleaned(
+        dir.path(),
+        "temp snapshot file was not cleaned up after early client drop",
+    )
+    .await;
 
     // Concurrent lock contention returns 409 Conflict, and succeeds once released.
     let permit = state.backup_lock.clone().lock_owned().await;
@@ -168,5 +175,9 @@ async fn backup_export_streams_valid_sqlite_cleans_temp_file_and_enforces_single
         .unwrap();
     assert_eq!(after_release.status().as_u16(), 200);
     let _ = after_release.bytes().await.unwrap();
-    assert_eq!(count_temp_files(dir.path()), 0);
+    assert_temp_files_cleaned(
+        dir.path(),
+        "temp snapshot file was not cleaned up after successful download",
+    )
+    .await;
 }
