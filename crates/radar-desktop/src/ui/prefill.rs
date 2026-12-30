@@ -68,6 +68,43 @@ pub struct PrefillOverwriteDialog {
     pub override_template_id: Option<i64>,
 }
 
+pub(crate) struct AutoSubmitAppEvalInput<'a> {
+    pub job: &'a DesktopJob,
+    pub resolved: &'a ResolvedApplySettings,
+    pub trigger: radar_core::AutoSubmitTrigger,
+    pub source: radar_core::AutoSubmitSource,
+    pub proposal_text: &'a str,
+    pub bid_usd: Option<f64>,
+    pub delivery_days: Option<u32>,
+    pub llm_model: Option<String>,
+    pub now: chrono::DateTime<Utc>,
+}
+
+pub(crate) struct AutoSubmitAuditInput<'a> {
+    pub job_key: &'a str,
+    pub action_taken: &'a str,
+    pub meta: &'a AutoSubmitDispatchMeta,
+    pub gate_failure_reasons: Vec<String>,
+    pub error_code: Option<String>,
+    pub response_excerpt: Option<&'a str>,
+    pub now: chrono::DateTime<Utc>,
+}
+
+/// Optional auto-submit guardrail and audit metadata carried through prefill dispatch (`#166`).
+#[derive(Debug, Clone)]
+pub(crate) struct AutoSubmitDispatchMeta {
+    pub resolved_summary: String,
+    pub score: Option<u8>,
+    pub llm_model: Option<String>,
+    pub profile_version: i64,
+    pub rules_version: i64,
+    pub credit_balance_before: Option<u32>,
+    pub linter_flags: Vec<String>,
+    pub failure_reasons: Vec<String>,
+    pub error_code: Option<String>,
+    pub submit_sent: bool,
+}
+
 /// Background completion event delivered from the `#14` bridge transport.
 pub(crate) struct PrefillAsyncResult {
     pub request_id: String,
@@ -78,6 +115,7 @@ pub(crate) struct PrefillAsyncResult {
     pub proposal_text: String,
     pub draft_id: Option<i64>,
     pub preserve_draft_on_failure: bool,
+    pub auto_submit: Option<AutoSubmitDispatchMeta>,
     pub outcome: AutofillDispatchOutcome,
 }
 
@@ -142,6 +180,15 @@ pub fn split_button(s: &AppState, job: &DesktopJob, k: &Kit, layer: &mut Vec<El>
     let in_flight = s.ai_prefill_in_flight.get(&job_id);
     let resolved = s.resolve_apply_settings_for_job(job);
     let resolved_action = resolved.apply_action.value;
+    let auto_submit_armed = !has_saved_draft
+        && in_flight.is_none()
+        && !job.is_applied
+        && resolved.is_auto_submit_armed(
+            s.apply_policy.auto_submit_mode,
+            job.job.platform,
+            s.is_platform_auto_submit_enabled(job.job.platform),
+            s.apply_policy.global_paused,
+        );
 
     let palette = SplitButtonPalette::success(k, true);
     let (main_label, main_icon, main_help) = if let Some(stage) = in_flight {
@@ -149,12 +196,24 @@ pub fn split_button(s: &AppState, job: &DesktopJob, k: &Kit, layer: &mut Vec<El>
     } else if has_saved_draft {
         ("Apply", &ic::CIRCLE_CHECK, "Apply: Prefill saved draft (A)")
     } else {
-        match resolved_action {
-            ApplyAction::OpenPropose => ("Apply", &ic::PENCIL_LINE, "Apply: Open Composer (A)"),
-            ApplyAction::AiGenerateAndPrefill => {
+        match (resolved_action, auto_submit_armed) {
+            (ApplyAction::OpenPropose, _) => {
+                ("Apply", &ic::PENCIL_LINE, "Apply: Open Composer (A)")
+            }
+            (ApplyAction::AiGenerateAndPrefill, true) => (
+                "Apply",
+                &ic::PROMPT,
+                "Apply (Auto-submit armed): AI Generate & Prefill (A)",
+            ),
+            (ApplyAction::AiGenerateAndPrefill, false) => {
                 ("Apply", &ic::PROMPT, "Apply: AI Generate & Prefill (A)")
             }
-            ApplyAction::PrefillTemplate => (
+            (ApplyAction::PrefillTemplate, true) => (
+                "Apply",
+                &ic::CIRCLE_CHECK,
+                "Apply (Auto-submit armed): Prefill with template (A)",
+            ),
+            (ApplyAction::PrefillTemplate, false) => (
                 "Apply",
                 &ic::CIRCLE_CHECK,
                 "Apply: Prefill with template (A)",
@@ -162,7 +221,7 @@ pub fn split_button(s: &AppState, job: &DesktopJob, k: &Kit, layer: &mut Vec<El>
         }
     };
 
-    let main_el = Button::new(main_label)
+    let main_btn = Button::new(main_label)
         .icon(main_icon)
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Regular)
@@ -174,6 +233,21 @@ pub fn split_button(s: &AppState, job: &DesktopJob, k: &Kit, layer: &mut Vec<El>
         .key("apply-btn")
         .label(main_label)
         .radius(0.0);
+
+    let main_el = if auto_submit_armed {
+        row().center_y().gap(0.0).child(main_btn).child(
+            el().pr(7.0).center().child(
+                el().key("apply-auto-submit-indicator")
+                    .label("Auto-submit armed")
+                    .w(6.0)
+                    .h(6.0)
+                    .radius(3.0)
+                    .fill(crate::ui::theme::warning_color(k)),
+            ),
+        )
+    } else {
+        main_btn
+    };
 
     let menu_open = s.apply_menu_open;
     let chev_el = Button::new("")
@@ -583,7 +657,7 @@ pub fn build_preview_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .variant(ButtonVariant::Contrast)
                 .on_press(move |st: &mut AppState| {
                     st.prefill_preview = None;
-                    st.execute_prefill_template(job_id, false, false, Some(selected_tpl_id));
+                    st.execute_prefill_template(job_id, false, false, Some(selected_tpl_id), false);
                 })
                 .build(k)
                 .key("prefill-preview-apply-btn"),
@@ -624,7 +698,7 @@ pub fn build_already_applied_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) 
         )
         .child(
             el().child(
-                text("Prefill never submits automatically and leaves Applications unchanged.")
+                text("Auto-submit is disabled for already-applied jobs; prefill leaves Applications unchanged.")
                     .font(k.ty.small)
                     .color(k.c.text_faint)
                     .wrap(),
@@ -654,10 +728,16 @@ pub fn build_already_applied_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) 
                         ApplyAlreadyAppliedMode::Template {
                             override_template_id,
                         } => {
-                            st.execute_prefill_template(job_id, false, true, override_template_id);
+                            st.execute_prefill_template(
+                                job_id,
+                                false,
+                                true,
+                                override_template_id,
+                                false,
+                            );
                         }
                         ApplyAlreadyAppliedMode::AiGenerateAndPrefill => {
-                            st.start_ai_generate_and_prefill(job_id, true);
+                            st.start_ai_generate_and_prefill(job_id, true, None);
                         }
                     }
                 })
@@ -709,7 +789,7 @@ pub fn build_overwrite_user_edited_dialog(s: &AppState, k: &Kit, layer: &mut Vec
                 .variant(ButtonVariant::Danger)
                 .on_press(move |st: &mut AppState| {
                     st.prefill_overwrite_confirm = None;
-                    st.execute_prefill_template(job_id, true, true, override_template_id);
+                    st.execute_prefill_template(job_id, true, true, override_template_id, false);
                 })
                 .build(k)
                 .key("prefill-overwrite-confirm"),
@@ -1394,9 +1474,13 @@ impl AppState {
         match resolved.apply_action.value {
             ApplyAction::OpenPropose => self.open_composer_for_job(job_id),
             ApplyAction::PrefillTemplate => {
-                self.execute_prefill_template(job_id, false, false, None)
+                self.execute_prefill_template(job_id, false, false, None, true)
             }
-            ApplyAction::AiGenerateAndPrefill => self.start_ai_generate_and_prefill(job_id, false),
+            ApplyAction::AiGenerateAndPrefill => self.start_ai_generate_and_prefill(
+                job_id,
+                false,
+                Some(radar_core::AutoSubmitTrigger::App),
+            ),
         }
     }
 
@@ -1414,8 +1498,9 @@ impl AppState {
 
     /// Explicitly prefills `job_id` with its resolved static template (`▾ -> Prefill with template`),
     /// even when a saved draft exists or a rule defaults to `open_propose`.
+    /// Manual menu invocation always stays prefill-only (`from_armed_apply = false`).
     pub fn trigger_prefill_template(&mut self, job_id: i64) {
-        self.execute_prefill_template(job_id, false, false, None);
+        self.execute_prefill_template(job_id, false, false, None, false);
     }
 
     pub(crate) fn execute_prefill_saved_draft(
@@ -1489,7 +1574,135 @@ impl AppState {
         } else {
             "Waiting for Radar Companion…"
         };
-        self.dispatch_prefill_request(req, Some(job.id), Some(draft.id), true, pending_toast);
+        self.dispatch_prefill_request(req, Some(job.id), Some(draft.id), true, pending_toast, None);
+    }
+
+    pub(crate) fn evaluate_auto_submit_for_app(
+        &self,
+        input: AutoSubmitAppEvalInput<'_>,
+    ) -> Option<AutoSubmitDispatchMeta> {
+        let AutoSubmitAppEvalInput {
+            job,
+            resolved,
+            trigger,
+            source,
+            proposal_text,
+            bid_usd,
+            delivery_days,
+            llm_model,
+            now,
+        } = input;
+        if self.apply_policy.auto_submit_mode == radar_core::AutoSubmitMode::Off
+            || !resolved.auto_submit.value
+        {
+            return None;
+        }
+        let sync_state = self.proposal_sync_states.get(&job.job.platform);
+        let cached_score = self.apply_decisions.get(&job.id).and_then(|d| d.score);
+        let cairo_day_actions_count = self
+            .engine
+            .as_ref()
+            .and_then(|e| e.store.count_cairo_day_actions(job.job.platform, now).ok())
+            .unwrap_or(0);
+        let historical_stats = self.historical_duration_stats_for_job(&job.job);
+        let form_limits = self.form_limits_for_job(&job.job);
+        let pricing = resolved.pricing_config();
+        let verdict =
+            radar_core::evaluate_auto_submit_guardrails(&radar_core::AutoSubmitGuardrailInput {
+                job: &job.job,
+                is_applied: job.is_applied,
+                policy: &self.apply_policy,
+                profile: &self.freelancer_profile,
+                resolved,
+                platform_auto_submit_enabled: self
+                    .is_platform_auto_submit_enabled(job.job.platform),
+                source,
+                proposal_text,
+                generation_error: None,
+                bid_usd,
+                delivery_days,
+                form_limits,
+                recurring_form: false,
+                cached_score,
+                sync_state,
+                cairo_day_actions_count,
+                linter_min_chars: self.tuning.proposal_linter_min_chars as usize,
+                pricing,
+                historical_stats: historical_stats.as_ref(),
+                precheck_already_bid: false,
+                precheck_login_required: false,
+                precheck_challenge_detected: false,
+                now,
+            });
+        Some(AutoSubmitDispatchMeta {
+            resolved_summary: radar_core::format_auto_submit_audit_rationale(
+                trigger, source, resolved,
+            ),
+            score: verdict.effective_score,
+            llm_model,
+            profile_version: self.freelancer_profile.profile_version,
+            rules_version: self.apply_policy.rules_version,
+            credit_balance_before: sync_state.and_then(|s| s.available_bids),
+            linter_flags: verdict.linter_flags.clone(),
+            failure_reasons: verdict.failure_reasons(),
+            error_code: verdict.primary_error_code().map(ToOwned::to_owned),
+            submit_sent: verdict.allow_submit,
+        })
+    }
+
+    pub(crate) fn record_auto_submit_audit_entry(&mut self, input: AutoSubmitAuditInput<'_>) {
+        let AutoSubmitAuditInput {
+            job_key,
+            action_taken,
+            meta,
+            gate_failure_reasons,
+            error_code,
+            response_excerpt,
+            now,
+        } = input;
+        let entry = radar_core::ApplyAuditEntry {
+            id: 0,
+            job_key: job_key.to_string(),
+            stage_reached: radar_core::AUTO_SUBMIT_AUDIT_STAGE.to_string(),
+            gate_failure_reasons,
+            client_metrics_snapshot_json: None,
+            profile_version: meta.profile_version,
+            rules_version: meta.rules_version,
+            llm_model: meta.llm_model.clone(),
+            score: meta.score,
+            rationale: Some(meta.resolved_summary.clone()),
+            prompt_excerpt: None,
+            response_excerpt: response_excerpt.map(ToOwned::to_owned),
+            system_prompt_id: None,
+            style_example_ids: Vec::new(),
+            linter_flags: meta.linter_flags.clone(),
+            action_taken: action_taken.to_string(),
+            credit_balance_before: meta.credit_balance_before,
+            credit_balance_after: None,
+            error_code,
+            occurred_at: now,
+        };
+        if let Some(engine) = &self.engine {
+            let _ = engine.store.append_apply_audit_log(&entry);
+            if let Ok(log) = engine.store.list_apply_audit_log(50) {
+                self.apply_audit_log = log;
+            }
+            if let Ok(as_log) = engine.store.list_auto_submit_audit_log(15) {
+                self.auto_submit_audit_log = as_log;
+            }
+        } else {
+            let mut local = entry;
+            local.id = self
+                .auto_submit_audit_log
+                .iter()
+                .map(|e| e.id)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            self.apply_audit_log.insert(0, local.clone());
+            self.auto_submit_audit_log.insert(0, local);
+            self.auto_submit_audit_log.truncate(15);
+        }
     }
 
     pub(crate) fn execute_prefill_template(
@@ -1498,6 +1711,7 @@ impl AppState {
         allow_overwrite_user_edited: bool,
         skip_already_applied_confirm: bool,
         override_template_id: Option<i64>,
+        from_armed_apply: bool,
     ) {
         let Some(job) = self.resolve_full_job(job_id) else {
             return;
@@ -1651,8 +1865,27 @@ impl AppState {
         self.sync_local_job_read(job.id, true);
         self.refresh_unread_count();
 
-        // 4. Dispatch via the shared `#14` prefill transport helper.
-        let pending_toast = if self
+        // 4. Evaluate optional `#166` auto-submit guardrails strictly before dispatch.
+        let auto_submit_meta = if from_armed_apply && override_template_id.is_none() {
+            self.evaluate_auto_submit_for_app(AutoSubmitAppEvalInput {
+                job: &job,
+                resolved: &resolved,
+                trigger: radar_core::AutoSubmitTrigger::App,
+                source: radar_core::AutoSubmitSource::Template,
+                proposal_text: &req.proposal_text,
+                bid_usd: req.amount,
+                delivery_days: req.delivery_days,
+                llm_model: None,
+                now,
+            })
+        } else {
+            None
+        };
+
+        // 5. Dispatch via the shared `#14`/`#19`/`#166` prefill transport helper.
+        let pending_toast = if auto_submit_meta.as_ref().is_some_and(|m| m.submit_sent) {
+            "Prefilling & auto-submitting proposal…"
+        } else if self
             .prefill_transport
             .as_ref()
             .is_some_and(|t| t.is_connected())
@@ -1661,11 +1894,18 @@ impl AppState {
         } else {
             "Waiting for Radar Companion…"
         };
-        self.dispatch_prefill_request(req, Some(job.id), None, false, pending_toast);
+        self.dispatch_prefill_request(
+            req,
+            Some(job.id),
+            None,
+            false,
+            pending_toast,
+            auto_submit_meta,
+        );
     }
 
-    /// Single shared `#14`/`#19` prefill dispatch helper reused by `#19` template Prefill,
-    /// `#23` Drafts handoff, and the unified Propose modal.
+    /// Single shared `#14`/`#19`/`#166` prefill/auto-submit dispatch helper reused by template
+    /// Prefill, AI Generate & Prefill, Drafts handoff, and the unified Propose modal.
     ///
     /// When the companion extension's `auth_fetch` port is connected, performs an optional
     /// read-only pre-check on the authenticated project page to detect `already_bid` and
@@ -1677,6 +1917,7 @@ impl AppState {
         draft_id: Option<i64>,
         preserve_draft_on_failure: bool,
         pending_toast: &str,
+        auto_submit: Option<AutoSubmitDispatchMeta>,
     ) {
         let platform = req
             .platform
@@ -1697,6 +1938,7 @@ impl AppState {
                 },
                 draft_id,
                 preserve_draft_on_failure,
+                auto_submit,
             );
             return;
         }
@@ -1714,16 +1956,23 @@ impl AppState {
                 },
                 draft_id,
                 preserve_draft_on_failure,
+                auto_submit,
             );
             return;
         };
 
         let auth_fetch = self.auth_fetch_port.clone();
         let limits_cache = self.form_limits_cache.clone();
+        let initial_submit = auto_submit.as_ref().is_some_and(|m| m.submit_sent);
+        let mut auto_submit_for_exec = auto_submit.clone();
 
-        let execute_with_precheck = move |mut req: PrefillRequest| -> AutofillDispatchOutcome {
+        let execute_with_precheck = move |mut req: PrefillRequest| -> (
+            AutofillDispatchOutcome,
+            Option<AutoSubmitDispatchMeta>,
+        ) {
             let job_key = (!req.external_job_id.trim().is_empty())
                 .then(|| format!("{}:{}", platform.as_str(), req.external_job_id.trim()));
+            let mut submit_now = initial_submit;
             if let Some(port) = auth_fetch.as_deref()
                 && port.is_connected()
                 && let Some(precheck) = run_precheck_blocking(port, platform, &req.job_url)
@@ -1732,20 +1981,32 @@ impl AppState {
                     limits_cache.record(platform, job_key.as_deref(), precheck.form_limits);
                 }
                 if precheck.already_bid {
-                    return AutofillDispatchOutcome::AlreadyBid {
-                        request_id: req.request_id.clone(),
-                        reason: "You have already submitted a proposal on this project."
-                            .to_string(),
-                        tab_url: None,
-                    };
+                    return (
+                        AutofillDispatchOutcome::AlreadyBid {
+                            request_id: req.request_id.clone(),
+                            reason: "You have already submitted a proposal on this project."
+                                .to_string(),
+                            tab_url: None,
+                        },
+                        auto_submit_for_exec,
+                    );
+                }
+                if precheck.login_required && submit_now {
+                    submit_now = false;
+                    if let Some(meta) = auto_submit_for_exec.as_mut() {
+                        meta.submit_sent = false;
+                        meta.failure_reasons
+                            .push("Marketplace sign-in required".to_string());
+                        meta.error_code = Some("login_required".to_string());
+                    }
                 }
                 apply_precheck_to_prefill_request(&mut req, platform, &precheck);
             }
-            let outcome = transport.dispatch_autofill(&req);
+            let outcome = transport.dispatch_autofill(&req, submit_now);
             if let Some(limits) = outcome.form_limits() {
                 limits_cache.record(platform, job_key.as_deref(), limits);
             }
-            outcome
+            (outcome, auto_submit_for_exec)
         };
 
         if let Some(handle) = self.tokio_handle.clone() {
@@ -1756,7 +2017,7 @@ impl AppState {
             let req_id = req.request_id.clone();
             self.push_toast(pending_toast, None);
             handle.spawn_blocking(move || {
-                let outcome = execute_with_precheck(req);
+                let (outcome, final_meta) = execute_with_precheck(req);
                 if let Ok(mut q) = slot.lock() {
                     q.push(PrefillAsyncResult {
                         request_id: req_id,
@@ -1767,6 +2028,7 @@ impl AppState {
                         proposal_text,
                         draft_id,
                         preserve_draft_on_failure,
+                        auto_submit: final_meta,
                         outcome,
                     });
                 }
@@ -1778,7 +2040,7 @@ impl AppState {
             let job_url = req.job_url.clone();
             let proposal_text = req.proposal_text.clone();
             let req_id = req.request_id.clone();
-            let outcome = execute_with_precheck(req);
+            let (outcome, final_meta) = execute_with_precheck(req);
             self.handle_prefill_outcome(
                 &req_id,
                 job_id,
@@ -1789,6 +2051,7 @@ impl AppState {
                 outcome,
                 draft_id,
                 preserve_draft_on_failure,
+                final_meta,
             );
         }
     }
@@ -1814,6 +2077,7 @@ impl AppState {
                 item.outcome,
                 item.draft_id,
                 item.preserve_draft_on_failure,
+                item.auto_submit,
             );
         }
         true
@@ -1821,7 +2085,8 @@ impl AppState {
 
     /// Applies an extension callback/dispatch outcome, honoring terminal-state protection
     /// (`WHERE request_id = ? AND status = 'queued'`), preserving saved drafts on failure,
-    /// caching observed live form limits, and handling `AlreadyBid` cleanly (`#88`).
+    /// caching observed live form limits, handling `AlreadyBid` cleanly (`#88`), and recording
+    /// `#166` auto-submit audit entries & ambiguity handling.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn handle_prefill_outcome(
         &mut self,
@@ -1834,6 +2099,7 @@ impl AppState {
         outcome: AutofillDispatchOutcome,
         draft_id: Option<i64>,
         preserve_draft_on_failure: bool,
+        auto_submit: Option<AutoSubmitDispatchMeta>,
     ) {
         if let Some(limits) = outcome.form_limits() {
             let job_key = (!external_job_id.trim().is_empty())
@@ -1849,12 +2115,26 @@ impl AppState {
             .unwrap_or_else(Utc::now);
         let is_success = matches!(
             &outcome,
-            AutofillDispatchOutcome::Prefilled { .. } | AutofillDispatchOutcome::Partial { .. }
+            AutofillDispatchOutcome::Prefilled { .. }
+                | AutofillDispatchOutcome::Partial { .. }
+                | AutofillDispatchOutcome::Submitted { .. }
+                | AutofillDispatchOutcome::SubmitBlocked { .. }
         );
+        let is_submitted = matches!(&outcome, AutofillDispatchOutcome::Submitted { .. });
         let is_already_bid = matches!(&outcome, AutofillDispatchOutcome::AlreadyBid { .. });
+        let submit_sent = auto_submit.as_ref().is_some_and(|m| m.submit_sent);
+        let is_ambiguous_submit = submit_sent
+            && matches!(
+                &outcome,
+                AutofillDispatchOutcome::Disconnected { .. }
+                    | AutofillDispatchOutcome::Expired { .. }
+            );
         let (target_status, err_reason) = match &outcome {
-            AutofillDispatchOutcome::Prefilled { .. } | AutofillDispatchOutcome::Partial { .. } => {
-                (DraftStatus::Prefilled, None)
+            AutofillDispatchOutcome::Prefilled { .. }
+            | AutofillDispatchOutcome::Partial { .. }
+            | AutofillDispatchOutcome::Submitted { .. } => (DraftStatus::Prefilled, None),
+            AutofillDispatchOutcome::SubmitBlocked { message, .. } => {
+                (DraftStatus::Prefilled, Some(message.as_str()))
             }
             AutofillDispatchOutcome::AlreadyBid { .. } => (DraftStatus::Draft, None),
             AutofillDispatchOutcome::Disconnected { reason, .. } => {
@@ -1938,6 +2218,7 @@ impl AppState {
 
         let target_platform = matched_draft_meta.map(|(_, p)| p).unwrap_or(platform);
         let target_job_id = job_id.or_else(|| matched_draft_meta.and_then(|(jid, _)| jid));
+        let audit_job_key = format!("{}:{}", target_platform.as_str(), external_job_id.trim());
         let from_ai_prefill = target_job_id.is_some_and(|jid| {
             let matches = matches!(
                 self.ai_prefill_in_flight.get(&jid),
@@ -1953,7 +2234,90 @@ impl AppState {
             .then(|| target_job_id.map(|jid| (jid, draft_id)))
             .flatten();
 
-        if is_already_bid {
+        if let Some(ref meta) = auto_submit {
+            let (action_taken, gate_reasons, error_code) = match &outcome {
+                AutofillDispatchOutcome::Submitted { .. } => {
+                    (radar_core::AUTO_SUBMIT_ACTION_SUBMITTED, Vec::new(), None)
+                }
+                AutofillDispatchOutcome::SubmitBlocked {
+                    reason, message, ..
+                } => (
+                    radar_core::AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED,
+                    vec![message.clone()],
+                    Some(reason.as_str().to_string()),
+                ),
+                AutofillDispatchOutcome::Prefilled { .. }
+                | AutofillDispatchOutcome::Partial { .. }
+                    if !meta.submit_sent =>
+                {
+                    (
+                        radar_core::AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED,
+                        meta.failure_reasons.clone(),
+                        meta.error_code.clone(),
+                    )
+                }
+                _ if is_ambiguous_submit => (
+                    radar_core::AUTO_SUBMIT_ACTION_AMBIGUOUS,
+                    vec!["Auto-submit outcome unknown after disconnect or timeout.".to_string()],
+                    Some("submit_ambiguous".to_string()),
+                ),
+                AutofillDispatchOutcome::AlreadyBid { reason, .. } => (
+                    radar_core::AUTO_SUBMIT_ACTION_BLOCKED_ABORTED,
+                    vec![reason.clone()],
+                    Some("already_bid".to_string()),
+                ),
+                AutofillDispatchOutcome::Rejected { status, reason, .. } => (
+                    if meta.submit_sent {
+                        radar_core::AUTO_SUBMIT_ACTION_FAILED
+                    } else {
+                        radar_core::AUTO_SUBMIT_ACTION_BLOCKED_ABORTED
+                    },
+                    vec![reason.clone()],
+                    Some(format!("{status:?}").to_ascii_lowercase()),
+                ),
+                _ => (
+                    radar_core::AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED,
+                    meta.failure_reasons.clone(),
+                    meta.error_code.clone(),
+                ),
+            };
+            self.record_auto_submit_audit_entry(AutoSubmitAuditInput {
+                job_key: &audit_job_key,
+                action_taken,
+                meta,
+                gate_failure_reasons: gate_reasons,
+                error_code,
+                response_excerpt: Some(proposal_text),
+                now,
+            });
+        }
+
+        if is_submitted {
+            if let Some(jid) = target_job_id {
+                self.sync_local_job_applied(jid, true);
+                if let Some(engine) = &self.engine {
+                    let _ = engine.store.set_job_applied(jid, true);
+                }
+            }
+            if self.ai_settings.bridge_enabled
+                && let Some(tx) = &self.proposal_sync_trigger
+            {
+                let _ = tx.send(crate::proposal_sync::ProposalSyncTrigger::DelayedPlatform {
+                    platform: target_platform,
+                    delay: std::time::Duration::from_secs(5),
+                });
+            }
+        } else if is_ambiguous_submit {
+            // Reconcile without marking applied or retrying.
+            if self.ai_settings.bridge_enabled
+                && let Some(tx) = &self.proposal_sync_trigger
+            {
+                let _ = tx.send(crate::proposal_sync::ProposalSyncTrigger::DelayedPlatform {
+                    platform: target_platform,
+                    delay: std::time::Duration::from_secs(5),
+                });
+            }
+        } else if is_already_bid {
             if let Some(jid) = target_job_id {
                 self.sync_local_job_applied(jid, true);
                 if let Some(engine) = &self.engine {
@@ -1972,7 +2336,9 @@ impl AppState {
             && self.ai_settings.proposal_auto_sync_enabled
             && matches!(
                 outcome,
-                AutofillDispatchOutcome::Prefilled { .. } | AutofillDispatchOutcome::Partial { .. }
+                AutofillDispatchOutcome::Prefilled { .. }
+                    | AutofillDispatchOutcome::Partial { .. }
+                    | AutofillDispatchOutcome::SubmitBlocked { .. }
             )
             && let Some(tx) = &self.proposal_sync_trigger
         {
@@ -1986,8 +2352,42 @@ impl AppState {
         }
 
         match outcome {
+            AutofillDispatchOutcome::Submitted { .. } => {
+                self.push_toast("Proposal submitted via guarded auto-submit", None);
+            }
+            AutofillDispatchOutcome::SubmitBlocked { message, .. } => {
+                self.push_toast_item(ToastItem {
+                    message: format!("Auto-submit stopped (form prefilled): {message}"),
+                    undo_job_id: None,
+                    undo_proposal_id: None,
+                    persistent: true,
+                    copy_and_open: None,
+                    open_templates_tab: false,
+                    coverage_warning_platform: None,
+                    open_composer_for_job: composer_fallback,
+                });
+            }
             AutofillDispatchOutcome::Prefilled { .. } => {
-                self.push_toast("Proposal form prefilled — review and submit manually", None);
+                if let Some(ref meta) = auto_submit
+                    && !meta.submit_sent
+                    && !meta.failure_reasons.is_empty()
+                {
+                    self.push_toast_item(ToastItem {
+                        message: format!(
+                            "Auto-submit stopped (form prefilled): {}",
+                            meta.failure_reasons.join("; ")
+                        ),
+                        undo_job_id: None,
+                        undo_proposal_id: None,
+                        persistent: true,
+                        copy_and_open: None,
+                        open_templates_tab: false,
+                        coverage_warning_platform: None,
+                        open_composer_for_job: composer_fallback,
+                    });
+                } else {
+                    self.push_toast("Proposal form prefilled — review and submit manually", None);
+                }
             }
             AutofillDispatchOutcome::Partial { summary, .. } => {
                 self.push_toast(format!("Prefilled with warnings: {summary}"), None);
@@ -1996,20 +2396,48 @@ impl AppState {
                 self.push_toast(reason, None);
             }
             AutofillDispatchOutcome::Disconnected { reason, .. } => {
-                self.push_toast_item(ToastItem {
-                    message: reason,
-                    undo_job_id: None,
-                    undo_proposal_id: None,
-                    persistent: true,
-                    copy_and_open: (!from_ai_prefill)
-                        .then(|| (proposal_text.to_string(), job_url.to_string())),
-                    open_templates_tab: false,
-                    coverage_warning_platform: None,
-                    open_composer_for_job: composer_fallback,
-                });
+                if is_ambiguous_submit {
+                    self.push_toast_item(ToastItem {
+                        message:
+                            "Auto-submit outcome unknown — check the open tab before retrying."
+                                .to_string(),
+                        undo_job_id: None,
+                        undo_proposal_id: None,
+                        persistent: true,
+                        copy_and_open: None,
+                        open_templates_tab: false,
+                        coverage_warning_platform: None,
+                        open_composer_for_job: composer_fallback,
+                    });
+                } else {
+                    self.push_toast_item(ToastItem {
+                        message: reason,
+                        undo_job_id: None,
+                        undo_proposal_id: None,
+                        persistent: true,
+                        copy_and_open: (!from_ai_prefill)
+                            .then(|| (proposal_text.to_string(), job_url.to_string())),
+                        open_templates_tab: false,
+                        coverage_warning_platform: None,
+                        open_composer_for_job: composer_fallback,
+                    });
+                }
             }
             AutofillDispatchOutcome::Expired { reason, .. } => {
-                if from_ai_prefill {
+                if is_ambiguous_submit {
+                    self.push_toast_item(ToastItem {
+                        message:
+                            "Auto-submit outcome unknown — check the open tab before retrying."
+                                .to_string(),
+                        undo_job_id: None,
+                        undo_proposal_id: None,
+                        persistent: true,
+                        copy_and_open: None,
+                        open_templates_tab: false,
+                        coverage_warning_platform: None,
+                        open_composer_for_job: composer_fallback,
+                    });
+                } else if from_ai_prefill {
                     self.push_toast_item(ToastItem {
                         message: reason,
                         undo_job_id: None,
@@ -2030,7 +2458,7 @@ impl AppState {
                     undo_job_id: None,
                     undo_proposal_id: None,
                     persistent: true,
-                    copy_and_open: (!from_ai_prefill)
+                    copy_and_open: (!from_ai_prefill && !submit_sent)
                         .then(|| (proposal_text.to_string(), job_url.to_string())),
                     open_templates_tab: false,
                     coverage_warning_platform: None,

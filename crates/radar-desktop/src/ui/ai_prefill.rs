@@ -52,6 +52,8 @@ pub(crate) struct AiPrefillDraftMeta {
     pub persona_id: Option<String>,
     pub persona_name: Option<String>,
     pub pricing: PrefillPricingConfig,
+    pub auto_submit_trigger: Option<radar_core::AutoSubmitTrigger>,
+    pub resolved: radar_core::ResolvedApplySettings,
 }
 
 /// Completed background result for 1-click **AI Generate & Prefill** (`#165`).
@@ -152,16 +154,17 @@ impl AppState {
     /// the job's winning Apply Rules stack and saves it as a **new** draft without silently
     /// overwriting any pre-existing or user-edited draft.
     pub fn trigger_ai_prefill(&mut self, job_id: i64) {
-        self.start_ai_generate_and_prefill(job_id, false);
+        self.start_ai_generate_and_prefill(job_id, false, None);
     }
 
     /// Launches non-blocking background AI generation + pricing/delivery estimation for `job_id`,
-    /// saves the generated draft, and prefills the marketplace proposal form without clicking
-    /// Submit (`#165`).
+    /// saves the generated draft, and prefills (or guardedly auto-submits when
+    /// `auto_submit_trigger` is `Some` and every `#166` check passes) the marketplace form.
     pub fn start_ai_generate_and_prefill(
         &mut self,
         job_id: i64,
         skip_already_applied_confirm: bool,
+        auto_submit_trigger: Option<radar_core::AutoSubmitTrigger>,
     ) {
         if self.ai_prefill_in_flight.contains_key(&job_id) {
             return;
@@ -290,6 +293,8 @@ impl AppState {
             persona_id,
             persona_name,
             pricing,
+            auto_submit_trigger,
+            resolved,
         };
 
         // Plan optional AI offer estimation only when no saved AI estimate exists and deterministic
@@ -636,7 +641,11 @@ impl AppState {
     /// Invoked from OS notification **Prefill** when the resolved Apply Rule is
     /// `ai_generate_and_prefill`. Returns `true` when the Gemini privacy dialog needs the main
     /// window raised; otherwise runs silently in the background.
-    pub fn open_from_notification_to_ai_prefill(&mut self, job_key: &str) -> bool {
+    pub fn open_from_notification_to_ai_prefill(
+        &mut self,
+        job_key: &str,
+        auto_submit_requested: bool,
+    ) -> bool {
         self.reload_from_store_immediate();
         let job_id = if let Some(job) = self.jobs.iter().find(|j| j.job.composite_key() == job_key)
         {
@@ -657,7 +666,8 @@ impl AppState {
         let Some(job_id) = job_id else {
             return false;
         };
-        self.start_ai_generate_and_prefill(job_id, false);
+        let trigger = auto_submit_requested.then_some(radar_core::AutoSubmitTrigger::Notification);
+        self.start_ai_generate_and_prefill(job_id, false, trigger);
         self.gemini_privacy_dialog_open
     }
 
@@ -714,6 +724,39 @@ impl AppState {
                 if matches_active {
                     self.ai_prefill_in_flight.remove(&job_id);
                 }
+                if let Some(trigger) = meta.auto_submit_trigger
+                    && self.apply_policy.auto_submit_mode != radar_core::AutoSubmitMode::Off
+                    && meta.resolved.auto_submit.value
+                {
+                    let audit_meta = crate::ui::prefill::AutoSubmitDispatchMeta {
+                        resolved_summary: radar_core::format_auto_submit_audit_rationale(
+                            trigger,
+                            radar_core::AutoSubmitSource::AiGenerated,
+                            &meta.resolved,
+                        ),
+                        score: self.apply_decisions.get(&job_id).and_then(|d| d.score),
+                        llm_model: meta.model_name.clone(),
+                        profile_version: self.freelancer_profile.profile_version,
+                        rules_version: self.apply_policy.rules_version,
+                        credit_balance_before: self
+                            .proposal_sync_states
+                            .get(&meta.platform)
+                            .and_then(|s| s.available_bids),
+                        linter_flags: vec!["empty_body".to_string()],
+                        failure_reasons: vec!["Generated proposal was empty".to_string()],
+                        error_code: Some("empty_body".to_string()),
+                        submit_sent: false,
+                    };
+                    self.record_auto_submit_audit_entry(crate::ui::prefill::AutoSubmitAuditInput {
+                        job_key: &format!("{}:{}", meta.platform.as_str(), meta.external_job_id),
+                        action_taken: radar_core::AUTO_SUBMIT_ACTION_BLOCKED_ABORTED,
+                        meta: &audit_meta,
+                        gate_failure_reasons: audit_meta.failure_reasons.clone(),
+                        error_code: audit_meta.error_code.clone(),
+                        response_excerpt: None,
+                        now: Utc::now(),
+                    });
+                }
                 push_open_composer_failure_toast(
                     self,
                     "AI Generate & Prefill failed: generated proposal was empty.".to_string(),
@@ -725,6 +768,39 @@ impl AppState {
             Err(err) => {
                 if matches_active {
                     self.ai_prefill_in_flight.remove(&job_id);
+                }
+                if let Some(trigger) = meta.auto_submit_trigger
+                    && self.apply_policy.auto_submit_mode != radar_core::AutoSubmitMode::Off
+                    && meta.resolved.auto_submit.value
+                {
+                    let audit_meta = crate::ui::prefill::AutoSubmitDispatchMeta {
+                        resolved_summary: radar_core::format_auto_submit_audit_rationale(
+                            trigger,
+                            radar_core::AutoSubmitSource::AiGenerated,
+                            &meta.resolved,
+                        ),
+                        score: self.apply_decisions.get(&job_id).and_then(|d| d.score),
+                        llm_model: meta.model_name.clone(),
+                        profile_version: self.freelancer_profile.profile_version,
+                        rules_version: self.apply_policy.rules_version,
+                        credit_balance_before: self
+                            .proposal_sync_states
+                            .get(&meta.platform)
+                            .and_then(|s| s.available_bids),
+                        linter_flags: Vec::new(),
+                        failure_reasons: vec![format!("AI generation failed: {err}")],
+                        error_code: Some("generation_failed".to_string()),
+                        submit_sent: false,
+                    };
+                    self.record_auto_submit_audit_entry(crate::ui::prefill::AutoSubmitAuditInput {
+                        job_key: &format!("{}:{}", meta.platform.as_str(), meta.external_job_id),
+                        action_taken: radar_core::AUTO_SUBMIT_ACTION_BLOCKED_ABORTED,
+                        meta: &audit_meta,
+                        gate_failure_reasons: audit_meta.failure_reasons.clone(),
+                        error_code: audit_meta.error_code.clone(),
+                        response_excerpt: None,
+                        now: Utc::now(),
+                    });
                 }
                 push_open_composer_failure_toast(
                     self,
@@ -798,8 +874,8 @@ impl AppState {
             system_prompt_id: meta.system_prompt_id,
             template_id: None,
             prompt_template_id: meta.prompt_template_id,
-            draft_text: proposal_text,
-            model_name: meta.model_name,
+            draft_text: proposal_text.clone(),
+            model_name: meta.model_name.clone(),
             execution_mode: Some(meta.mode),
             provider: meta.provider,
             prompt_snapshot: Some(meta.prompt_snapshot),
@@ -854,6 +930,25 @@ impl AppState {
         self.sync_local_job_read(job.id, true);
         self.refresh_unread_count();
 
+        let auto_submit_meta = meta.auto_submit_trigger.and_then(|trigger| {
+            self.evaluate_auto_submit_for_app(crate::ui::prefill::AutoSubmitAppEvalInput {
+                job: &job,
+                resolved: &meta.resolved,
+                trigger,
+                source: radar_core::AutoSubmitSource::AiGenerated,
+                proposal_text: &proposal_text,
+                bid_usd: req.amount,
+                delivery_days: req.delivery_days,
+                llm_model: meta.model_name.clone(),
+                now,
+            })
+        });
+        let pending_toast = if auto_submit_meta.as_ref().is_some_and(|m| m.submit_sent) {
+            "Draft saved — auto-submitting proposal…"
+        } else {
+            "Draft saved — prefilling browser…"
+        };
+
         self.ai_prefill_in_flight
             .insert(job_id, AiPrefillStage::Prefilling { request_id });
         self.dispatch_prefill_request(
@@ -861,7 +956,8 @@ impl AppState {
             Some(job.id),
             Some(saved.id),
             true,
-            "Draft saved — prefilling browser…",
+            pending_toast,
+            auto_submit_meta,
         );
     }
 }

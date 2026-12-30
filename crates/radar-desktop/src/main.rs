@@ -443,12 +443,16 @@ fn start_background_services(
                         }
                         radar_desktop::NotificationPrefillOutcome::AiGenerateAndPrefill {
                             job_key: open_key,
+                            auto_submit_requested,
                             ..
                         } => {
                             let open_window = Arc::new(std::sync::atomic::AtomicBool::new(false));
                             let open_window_cb = Arc::clone(&open_window);
                             ui_handle.update(move |s: &mut AppState, _: &mut Tx| {
-                                if s.open_from_notification_to_ai_prefill(&open_key) {
+                                if s.open_from_notification_to_ai_prefill(
+                                    &open_key,
+                                    auto_submit_requested,
+                                ) {
                                     s.on_window_opened();
                                     open_window_cb.store(true, std::sync::atomic::Ordering::SeqCst);
                                 }
@@ -1743,6 +1747,41 @@ fn main() {
             ("settings-apply-rules", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.seed_demo_apply_rules();
+                s.seed_demo_auto_submit_audit_log();
+                s.apply_policy.auto_submit_mode = radar_core::AutoSubmitMode::RulesOnly;
+                s.apply_policy.auto_submit_min_score = Some(80);
+                s.auto_submit_min_score_input = rune::TextEdit::new("80");
+                if let Some(p) = s
+                    .platform_preferences
+                    .iter_mut()
+                    .find(|p| p.platform == radar_core::Platform::Mostaql)
+                {
+                    p.auto_submit_enabled = true;
+                }
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::ApplyRules);
+            }),
+            ("apply-auto-submit-armed", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.all_drafts.clear();
+                s.apply_rules.clear();
+                s.default_apply_action = radar_core::ApplyAction::PrefillTemplate;
+                s.apply_policy.global_paused = false;
+                s.apply_policy.auto_submit_mode = radar_core::AutoSubmitMode::DefaultOn;
+                if let Some(p) = s
+                    .platform_preferences
+                    .iter_mut()
+                    .find(|p| p.platform == radar_core::Platform::Mostaql)
+                {
+                    p.auto_submit_enabled = true;
+                }
+                s.selected_job_id = Some(1);
+                s.dismiss_all_toasts();
+            }),
+            ("auto-submit-risk-confirm", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.seed_demo_apply_rules();
+                s.pending_auto_submit_mode_confirm = Some(radar_core::AutoSubmitMode::RulesOnly);
                 s.dismiss_all_toasts();
                 s.open_settings(SettingsTab::ApplyRules);
             }),

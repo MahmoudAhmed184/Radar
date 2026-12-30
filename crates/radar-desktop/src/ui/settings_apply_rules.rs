@@ -4,8 +4,8 @@ use crate::ui::theme::{
     ARROW_DOWN, danger_color, empty_state_card, filter_section_label, filter_segmented, pill_kit,
 };
 use radar_core::{
-    ApplyAction, ApplyRule, ApplySettingSource, DesktopJob, EXTRA_DAYS_MAX, JobCategory,
-    KeywordMode, PRICE_POSITION_PCT_MAX, PersonaLanguage, Platform, ProjectType,
+    ApplyAction, ApplyRule, ApplySettingSource, AutoSubmitMode, DesktopJob, EXTRA_DAYS_MAX,
+    JobCategory, KeywordMode, PRICE_POSITION_PCT_MAX, PersonaLanguage, Platform, ProjectType,
     validate_apply_rule,
 };
 use rune::{
@@ -46,6 +46,7 @@ pub struct ApplyRuleEditorState {
     pub include_style_examples: Option<bool>,
     pub price_position_pct: TextEdit,
     pub extra_days: TextEdit,
+    pub auto_submit: Option<bool>,
     pub error: Option<String>,
 }
 
@@ -104,6 +105,7 @@ impl ApplyRuleEditorState {
                     .unwrap_or_default(),
             ),
             extra_days: TextEdit::new(rule.extra_days.map(|v| v.to_string()).unwrap_or_default()),
+            auto_submit: rule.auto_submit,
             error: None,
         }
     }
@@ -187,6 +189,7 @@ impl ApplyRuleEditorState {
                 PRICE_POSITION_PCT_MAX,
             )?,
             extra_days: parse_opt_u16(&self.extra_days.text, "Extra days", EXTRA_DAYS_MAX)?,
+            auto_submit: self.auto_submit,
         };
         validate_apply_rule(&candidate)
     }
@@ -326,6 +329,13 @@ fn summarize_overrides(rule: &ApplyRule, s: &AppState) -> String {
     }
     if let Some(days) = rule.extra_days {
         parts.push(format!("+{days}d"));
+    }
+    if let Some(sub) = rule.auto_submit {
+        parts.push(if sub {
+            "Auto-submit: On".to_string()
+        } else {
+            "Auto-submit: Off".to_string()
+        });
     }
     if parts.is_empty() {
         "No overrides (inherits defaults)".to_string()
@@ -743,6 +753,155 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         )
     };
 
+    let auto_submit_mode_seg = SegmentedControl::new(
+        &["Off", "Rules only", "Default on"],
+        Some(s.apply_policy.auto_submit_mode.index()),
+    )
+    .key("settings-auto-submit-mode-seg")
+    .label("Auto-submit mode")
+    .segment_key(0, "auto-submit-mode-off")
+    .segment_key(1, "auto-submit-mode-rules-only")
+    .segment_key(2, "auto-submit-mode-default-on")
+    .fit()
+    .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
+        st.request_auto_submit_mode(AutoSubmitMode::from_index(i));
+    })
+    .build(seg_k);
+
+    let mut auto_submit_rows: Vec<El> = vec![
+        row()
+            .key("auto-submit-risk-warning")
+            .w_full()
+            .px(16.0)
+            .py(11.0)
+            .gap(8.0)
+            .center_y()
+            .fill(k.alpha(crate::ui::theme::warning_color(k), if k.dark { 0.14 } else { 0.10 }))
+            .child(
+                text("At your own risk: auto-submit clicks Submit irreversibly on marketplaces when guardrails pass. Account suspension or ToS flags are possible. Off by default — use Rules only to scope it narrowly.")
+                    .font(k.ty.small)
+                    .color(k.c.text_base)
+                    .w_full()
+                    .wrap(),
+            ),
+        setting_row(
+            "Global auto-submit mode",
+            Some(
+                "Off acts as an instant kill switch overriding every rule. Rules only requires a rule with Auto-submit: On.",
+            ),
+            auto_submit_mode_seg,
+            k,
+        ),
+        setting_row(
+            "Minimum score for auto-submit",
+            Some(
+                "Optional 0–100 threshold required before clicking Submit (blank = no minimum). Computes static score inline if missing.",
+            ),
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    TextInput::new(&s.auto_submit_min_score_input)
+                        .label("Auto-submit minimum score")
+                        .placeholder("Any")
+                        .width(Some(88.0))
+                        .on_edit(|st: &mut AppState| &mut st.auto_submit_min_score_input)
+                        .on_change(|st: &mut AppState, _| st.save_auto_submit_min_score(false))
+                        .on_submit(|st: &mut AppState, _| st.save_auto_submit_min_score(true))
+                        .build(k)
+                        .key("auto-submit-min-score-input"),
+                )
+                .child(
+                    text("/ 100")
+                        .font(k.ty.small.mono())
+                        .color(k.c.text_faint),
+                ),
+            k,
+        ),
+    ];
+
+    if let Some(ref err) = s.auto_submit_min_score_error {
+        auto_submit_rows.push(
+            el().px(16.0).py(6.0).child(
+                text(err.clone())
+                    .font(k.ty.small)
+                    .color(danger_color(k))
+                    .key("auto-submit-min-score-error"),
+            ),
+        );
+    }
+
+    for plat in Platform::ALL {
+        let supported = plat.supports_auto_submit();
+        let enabled = supported && s.is_platform_auto_submit_enabled(plat);
+        let desc = if supported {
+            "Allow guarded auto-submit on verified proposal forms for this platform."
+        } else {
+            "Unavailable until Khamsat live form and submit selectors are verified (#48)."
+        };
+        auto_submit_rows.push(setting_row(
+            plat.display_name(),
+            Some(desc),
+            Switch::new(enabled)
+                .key(format!("auto-submit-plat-{}", plat.as_str()))
+                .label(format!("Enable auto-submit for {}", plat.display_name()))
+                .hide_label()
+                .disabled(!supported)
+                .on_toggle(move |st: &mut AppState| st.toggle_platform_auto_submit_enabled(plat))
+                .build(k),
+            k,
+        ));
+    }
+
+    let auto_submit_card = group_card(k, auto_submit_rows).key("settings-auto-submit-card");
+
+    let auto_submit_audit_card = if s.auto_submit_audit_log.is_empty() {
+        group_card(
+            k,
+            vec![empty_state_card(
+                "auto-submit-audit-empty",
+                &ic::FILE_DOCUMENT,
+                "No auto-submit activity yet",
+                "Every armed attempt, guardrail block, ambiguity warning, and submitted bid is logged here.",
+                k,
+            )],
+        )
+        .key("auto-submit-audit-log-empty")
+    } else {
+        let rows: Vec<El> = s
+            .auto_submit_audit_log
+            .iter()
+            .take(15)
+            .map(|entry| {
+                let title = format!("{} · {}", entry.job_key, entry.action_taken);
+                let mut parts = Vec::new();
+                if let Some(sc) = entry.score {
+                    parts.push(format!("score {sc}"));
+                }
+                if let Some(ref code) = entry.error_code {
+                    parts.push(format!("reason: {code}"));
+                }
+                if let Some(first_reason) = entry.gate_failure_reasons.first() {
+                    parts.push(first_reason.clone());
+                } else if let Some(rat) = entry.rationale.as_ref() {
+                    parts.push(rat.clone());
+                }
+                let desc = parts.join(" · ");
+                let ts_label = entry.occurred_at.format("%m-%d %H:%M").to_string();
+                setting_row(
+                    title,
+                    Some(&desc),
+                    text(ts_label)
+                        .font(k.ty.small.mono())
+                        .color(k.c.text_faint)
+                        .single_line(),
+                    k,
+                )
+            })
+            .collect();
+        group_card(k, rows).key("auto-submit-audit-log-list")
+    };
+
     col()
         .w_full()
         .min_w(0.0)
@@ -789,6 +948,36 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .gap(8.0)
                 .child(section_header("Quick preview", None, k))
                 .child(preview_card),
+        )
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(section_header(
+                    "Auto-submit (at your own risk)",
+                    Some(
+                        Badge::new(s.apply_policy.auto_submit_mode.short_label())
+                            .variant(match s.apply_policy.auto_submit_mode {
+                                AutoSubmitMode::Off => BadgeVariant::Subtle,
+                                AutoSubmitMode::RulesOnly | AutoSubmitMode::DefaultOn => {
+                                    BadgeVariant::Warning
+                                }
+                            })
+                            .build(k)
+                            .key("auto-submit-mode-badge"),
+                    ),
+                    k,
+                ))
+                .child(auto_submit_card),
+        )
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(section_header("Recent auto-submit activity", None, k))
+                .child(auto_submit_audit_card),
         )
 }
 
@@ -1165,6 +1354,28 @@ pub fn build_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         },
     );
 
+    let auto_sub_idx = match ed.auto_submit {
+        None => 0,
+        Some(true) => 1,
+        Some(false) => 2,
+    };
+    let auto_sub_seg = filter_segmented(
+        "ar-auto-submit",
+        &["Inherit", "On", "Off"],
+        &["ar-auto-sub-inherit", "ar-auto-sub-on", "ar-auto-sub-off"],
+        auto_sub_idx,
+        k,
+        |st: &mut AppState, i| {
+            if let Some(e) = st.apply_rule_editor.as_mut() {
+                e.auto_submit = match i {
+                    1 => Some(true),
+                    2 => Some(false),
+                    _ => None,
+                };
+            }
+        },
+    );
+
     let style_idx = match ed.include_style_examples {
         None => 0,
         Some(true) => 1,
@@ -1465,6 +1676,12 @@ pub fn build_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         )
         .child(
             Field::new()
+                .label("Auto-submit override (requires global & per-platform toggle)")
+                .control(auto_sub_seg)
+                .build(k),
+        )
+        .child(
+            Field::new()
                 .label("Style examples")
                 .control(style_seg)
                 .build(k),
@@ -1566,7 +1783,216 @@ pub fn build_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .build(k, layer);
 }
 
+/// Confirmation dialog shown when leaving `AutoSubmitMode::Off` (`#166`).
+/// Default focus stays on Cancel so accidental Enter never arms auto-submit.
+pub fn build_auto_submit_confirm_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    let Some(target_mode) = s.pending_auto_submit_mode_confirm else {
+        return;
+    };
+    let mode_name = target_mode.display_name();
+    let body = col()
+        .w_full()
+        .gap(8.0)
+        .child(
+            text(format!(
+                "Switch global auto-submit mode to \"{mode_name}\"?"
+            ))
+            .font(k.ty.ui_medium)
+            .color(k.c.text_base)
+            .w_full()
+            .wrap(),
+        )
+        .child(
+            text("Automated submission is irreversible and may violate marketplace Terms of Service or trigger account restrictions. You remain responsible for every bid sent. Enable per-platform toggles individually (Khamsat stays locked until #48). Switching back to Off disables all auto-submit immediately.")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap(),
+        );
+
+    let footer = row()
+        .w_full()
+        .gap(8.0)
+        .child(spacer())
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Contrast)
+                .on_press(|st: &mut AppState| st.pending_auto_submit_mode_confirm = None)
+                .build(k)
+                .key("auto-submit-confirm-cancel"),
+        )
+        .child(
+            Button::new("Enable at my own risk")
+                .variant(ButtonVariant::Danger)
+                .on_press(move |st: &mut AppState| {
+                    st.pending_auto_submit_mode_confirm = None;
+                    st.set_auto_submit_mode_now(target_mode);
+                })
+                .build(k)
+                .key("auto-submit-confirm-accept"),
+        );
+
+    Dialog::alert("auto-submit-risk-confirm", "Enable Auto-submit?")
+        .open(true)
+        .width(460.0)
+        .fit()
+        .body_padded(true)
+        .on_close(|st: &mut AppState| st.pending_auto_submit_mode_confirm = None)
+        .child(body)
+        .footer(footer)
+        .build(k, layer);
+}
+
 impl AppState {
+    pub(crate) fn sync_auto_submit_inputs_from_policy(&mut self, pol: &radar_core::ApplyPolicy) {
+        if !self.auto_submit_min_score_input.focused && self.auto_submit_min_score_error.is_none() {
+            let next = pol
+                .auto_submit_min_score
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            if self.auto_submit_min_score_input.text != next {
+                self.auto_submit_min_score_input = TextEdit::new(next);
+            }
+        }
+    }
+
+    pub fn request_auto_submit_mode(&mut self, mode: AutoSubmitMode) {
+        if mode == self.apply_policy.auto_submit_mode {
+            return;
+        }
+        // Switching back to Off is always an instant 1-click kill switch.
+        if mode == AutoSubmitMode::Off {
+            self.pending_auto_submit_mode_confirm = None;
+            self.set_auto_submit_mode_now(AutoSubmitMode::Off);
+            return;
+        }
+        if self.apply_policy.auto_submit_mode == AutoSubmitMode::Off {
+            self.pending_auto_submit_mode_confirm = Some(mode);
+            return;
+        }
+        self.set_auto_submit_mode_now(mode);
+    }
+
+    pub fn set_auto_submit_mode_now(&mut self, mode: AutoSubmitMode) {
+        let min_score = self.apply_policy.auto_submit_min_score;
+        let now = self
+            .engine
+            .as_ref()
+            .map(|e| e.now_utc())
+            .unwrap_or_else(chrono::Utc::now);
+        if let Some(engine) = &self.engine {
+            match engine.store.set_auto_submit_settings(mode, min_score, now) {
+                Ok(pol) => {
+                    self.apply_policy = pol;
+                }
+                Err(err) => {
+                    self.push_toast(format!("Failed to save auto-submit mode: {err}"), None);
+                    return;
+                }
+            }
+        } else {
+            self.apply_policy.auto_submit_mode = mode;
+        }
+        self.push_toast(format!("Auto-submit mode: {}", mode.short_label()), None);
+    }
+
+    pub fn save_auto_submit_min_score(&mut self, show_toast: bool) {
+        let trimmed = self.auto_submit_min_score_input.text.trim();
+        let parsed = if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            match trimmed.parse::<u8>() {
+                Ok(v) if v <= 100 => Ok(Some(v)),
+                _ => Err("Enter a whole number between 0 and 100, or leave blank.".to_string()),
+            }
+        };
+        let min_score = match parsed {
+            Ok(v) => v,
+            Err(err) => {
+                self.auto_submit_min_score_error = Some(err);
+                return;
+            }
+        };
+        self.auto_submit_min_score_error = None;
+        let mode = self.apply_policy.auto_submit_mode;
+        let now = self
+            .engine
+            .as_ref()
+            .map(|e| e.now_utc())
+            .unwrap_or_else(chrono::Utc::now);
+        if let Some(engine) = &self.engine {
+            match engine.store.set_auto_submit_settings(mode, min_score, now) {
+                Ok(pol) => {
+                    self.apply_policy = pol;
+                }
+                Err(err) => {
+                    self.auto_submit_min_score_error = Some(err.to_string());
+                    return;
+                }
+            }
+        } else {
+            self.apply_policy.auto_submit_min_score = min_score;
+        }
+        if show_toast {
+            self.push_toast("Auto-submit minimum score saved", None);
+        }
+    }
+
+    pub fn seed_demo_auto_submit_audit_log(&mut self) {
+        if !self.auto_submit_audit_log.is_empty() {
+            return;
+        }
+        let now = chrono::Utc::now();
+        self.auto_submit_audit_log = vec![
+            radar_core::ApplyAuditEntry {
+                id: 101,
+                job_key: "mostaql:1301637".into(),
+                stage_reached: radar_core::AUTO_SUBMIT_AUDIT_STAGE.into(),
+                gate_failure_reasons: Vec::new(),
+                client_metrics_snapshot_json: None,
+                profile_version: 1,
+                rules_version: 1,
+                llm_model: Some("gemini-helium".into()),
+                score: Some(88),
+                rationale: Some(
+                    "trigger=app · source=ai_generated · Rule: High-budget Rust".into(),
+                ),
+                prompt_excerpt: None,
+                response_excerpt: None,
+                system_prompt_id: None,
+                style_example_ids: Vec::new(),
+                linter_flags: Vec::new(),
+                action_taken: radar_core::AUTO_SUBMIT_ACTION_SUBMITTED.into(),
+                credit_balance_before: Some(12),
+                credit_balance_after: None,
+                error_code: None,
+                occurred_at: now - chrono::Duration::minutes(12),
+            },
+            radar_core::ApplyAuditEntry {
+                id: 102,
+                job_key: "nafezly:60814".into(),
+                stage_reached: radar_core::AUTO_SUBMIT_AUDIT_STAGE.into(),
+                gate_failure_reasons: vec!["CAPTCHA or challenge detected".into()],
+                client_metrics_snapshot_json: None,
+                profile_version: 1,
+                rules_version: 1,
+                llm_model: None,
+                score: Some(81),
+                rationale: Some("trigger=notification · source=template · Default on".into()),
+                prompt_excerpt: None,
+                response_excerpt: None,
+                system_prompt_id: None,
+                style_example_ids: Vec::new(),
+                linter_flags: Vec::new(),
+                action_taken: radar_core::AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED.into(),
+                credit_balance_before: None,
+                credit_balance_after: None,
+                error_code: Some("captcha_detected".into()),
+                occurred_at: now - chrono::Duration::minutes(47),
+            },
+        ];
+    }
+
     /// Persists the global default Apply action (`prefill_template` | `open_propose` | `ai_generate_and_prefill`) (`#63`, `#165`).
     pub fn set_default_apply_action_now(&mut self, action: ApplyAction) {
         if let Some(engine) = &self.engine
@@ -1812,6 +2238,7 @@ impl AppState {
                 include_style_examples: Some(true),
                 price_position_pct: Some(75),
                 extra_days: Some(2),
+                auto_submit: Some(true),
             },
             ApplyRule {
                 id: 2,
@@ -1838,6 +2265,7 @@ impl AppState {
                 include_style_examples: Some(false),
                 price_position_pct: Some(35),
                 extra_days: Some(1),
+                auto_submit: None,
             },
             ApplyRule {
                 id: 3,
@@ -1864,6 +2292,7 @@ impl AppState {
                 include_style_examples: None,
                 price_position_pct: Some(60),
                 extra_days: Some(0),
+                auto_submit: Some(false),
             },
         ];
         if self.apply_rule_preview_job_id.is_none() {

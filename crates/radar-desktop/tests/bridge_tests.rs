@@ -365,6 +365,7 @@ async fn bridge_enforces_loopback_origin_auth_pinning_displacement_rotation_and_
                     bid_usd: Some(150.5),
                     delivery_days: Some(4),
                     force_overwrite: false,
+                    submit: false,
                 },
             )
             .await
@@ -412,6 +413,7 @@ async fn bridge_enforces_loopback_origin_auth_pinning_displacement_rotation_and_
                 body_max_length: Some(4000),
             }),
             tab_url: Some("https://mostaql.com/project/99".into()),
+            submit_block_reason: None,
             error: None,
         })
         .unwrap(),
@@ -442,6 +444,7 @@ async fn bridge_enforces_loopback_origin_auth_pinning_displacement_rotation_and_
                 body_max_length: Some(4000),
             }),
             tab_url: Some("https://mostaql.com/project/99".into()),
+            submit_block_reason: None,
             error: None,
         }
     );
@@ -823,6 +826,7 @@ async fn spawn_all_three_in_flight(
                     bid_usd: Some(120.0),
                     delivery_days: Some(3),
                     force_overwrite: false,
+                    submit: false,
                 },
             )
             .await
@@ -1167,4 +1171,166 @@ async fn bridge_supervisor_reloads_port_toggles_enabled_and_reports_bind_errors_
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn bridge_rejects_v1_handshake_and_round_trips_auto_submit_outcomes() {
+    use radar_core::SubmitBlockReason;
+
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let secrets = SecretStore::in_memory();
+    let token = secrets.get_or_create_bridge_token().unwrap();
+    let server = BridgeServer::new(store, secrets).with_timeouts(
+        Duration::from_millis(500),
+        Duration::from_secs(20),
+        Duration::from_secs(5),
+    );
+    let listener = BridgeServer::bind_loopback(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let serve_handle = tokio::spawn({
+        let s = server.clone();
+        async move { s.serve(listener, shutdown_rx).await }
+    });
+
+    // 1. Stale v1 extension is rejected fail-closed at handshake.
+    let (mut ws_v1, _) = ws_connect(addr, "chrome-extension://test-id").await;
+    ws_send_text(
+        &mut ws_v1,
+        &serde_json::to_string(&BridgeMessage::Auth {
+            protocol_version: 1,
+            token: token.clone(),
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(read_close_code(&mut ws_v1).await, BRIDGE_CLOSE_AUTH_FAILED);
+
+    // 2. v2 handshake succeeds and forwards submit=true + Submitted / SubmitBlocked outcomes.
+    let (mut ws, _) = ws_connect(addr, "chrome-extension://test-id").await;
+    ws_send_text(
+        &mut ws,
+        &serde_json::to_string(&BridgeMessage::Auth {
+            protocol_version: BRIDGE_PROTOCOL_VERSION,
+            token,
+        })
+        .unwrap(),
+    )
+    .await;
+    let (_, auth_ok_bytes) = ws_read_frame(&mut ws).await;
+    let auth_ok: BridgeMessage = serde_json::from_slice(&auth_ok_bytes).unwrap();
+    assert_eq!(
+        auth_ok,
+        BridgeMessage::AuthOk {
+            protocol_version: BRIDGE_PROTOCOL_VERSION
+        }
+    );
+
+    let submit_task = {
+        let s = server.clone();
+        tokio::spawn(async move {
+            s.dispatch_autofill_proposal_async(
+                "sub-ok",
+                AutofillProposalPayload {
+                    platform: Platform::Mostaql,
+                    project_url: "https://mostaql.com/project/1301637".into(),
+                    body: "Clean proposal".into(),
+                    bid_usd: Some(200.0),
+                    delivery_days: Some(5),
+                    force_overwrite: true,
+                    submit: true,
+                },
+            )
+            .await
+        })
+    };
+    let (_, cmd_bytes) = ws_read_frame(&mut ws).await;
+    let cmd: BridgeMessage = serde_json::from_slice(&cmd_bytes).unwrap();
+    assert!(matches!(
+        cmd,
+        BridgeMessage::Command {
+            ref id,
+            command: BridgeCommandKind::AutofillProposal,
+            autofill_proposal: Some(ref p),
+            ..
+        } if id == "sub-ok" && p.submit
+    ));
+    ws_send_text(
+        &mut ws,
+        &serde_json::to_string(&BridgeMessage::AutofillProposalResult {
+            id: "sub-ok".into(),
+            protocol_version: BRIDGE_PROTOCOL_VERSION,
+            status: AutofillStatus::Submitted,
+            fields: vec![AutofillFieldResult {
+                field: "body".into(),
+                outcome: AutofillFieldOutcome::Filled,
+            }],
+            form_limits: None,
+            tab_url: Some("https://mostaql.com/project/1301637".into()),
+            submit_block_reason: None,
+            error: None,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert!(matches!(
+        submit_task.await.unwrap(),
+        AutofillDispatchResult::Result {
+            status: AutofillStatus::Submitted,
+            submit_block_reason: None,
+            ..
+        }
+    ));
+
+    let blocked_task = {
+        let s = server.clone();
+        tokio::spawn(async move {
+            s.dispatch_autofill_proposal_async(
+                "sub-blk",
+                AutofillProposalPayload {
+                    platform: Platform::Mostaql,
+                    project_url: "https://mostaql.com/project/1301637".into(),
+                    body: "Blocked proposal".into(),
+                    bid_usd: Some(200.0),
+                    delivery_days: Some(5),
+                    force_overwrite: true,
+                    submit: true,
+                },
+            )
+            .await
+        })
+    };
+    let _ = ws_read_frame(&mut ws).await;
+    ws_send_text(
+        &mut ws,
+        &serde_json::to_string(&BridgeMessage::AutofillProposalResult {
+            id: "sub-blk".into(),
+            protocol_version: BRIDGE_PROTOCOL_VERSION,
+            status: AutofillStatus::SubmitBlocked,
+            fields: vec![AutofillFieldResult {
+                field: "body".into(),
+                outcome: AutofillFieldOutcome::Filled,
+            }],
+            form_limits: None,
+            tab_url: Some("https://mostaql.com/project/1301637".into()),
+            submit_block_reason: Some(SubmitBlockReason::CaptchaDetected),
+            error: Some("CAPTCHA detected".into()),
+        })
+        .unwrap(),
+    )
+    .await;
+    assert!(matches!(
+        blocked_task.await.unwrap(),
+        AutofillDispatchResult::Result {
+            status: AutofillStatus::SubmitBlocked,
+            submit_block_reason: Some(SubmitBlockReason::CaptchaDetected),
+            ..
+        }
+    ));
+
+    let _ = shutdown_tx.send(true);
+    let _ = serve_handle.await;
 }

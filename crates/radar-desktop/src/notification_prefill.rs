@@ -60,8 +60,12 @@ pub enum NotificationPrefillOutcome {
     OpenComposer { job_id: i64, job_key: String },
     /// No saved draft existed and the resolved Apply Rule / default action is
     /// `ai_generate_and_prefill`. Caller runs non-blocking AI generation + prefill with the
-    /// resolved Apply Rules stack (`#165`).
-    AiGenerateAndPrefill { job_id: i64, job_key: String },
+    /// resolved Apply Rules stack (`#165`, `#166`).
+    AiGenerateAndPrefill {
+        job_id: i64,
+        job_key: String,
+        auto_submit_requested: bool,
+    },
     /// No draft or default template existed; marked read, refreshed badge, opened job URL directly.
     NoProposalOpenedBrowser { job_id: i64, job_url: String },
     /// Dispatched to the `#14` bridge and completed (`Prefilled`, `Partial`, or `AlreadyBid`).
@@ -194,6 +198,14 @@ fn format_prefill_failure_guidance(
             format!(
                 "{reason} Confirm Radar Companion is connected in Settings → Bridge.{fallback_suffix}"
             ),
+        ),
+        AutofillDispatchOutcome::Submitted { .. } => (
+            "Proposal submitted".to_string(),
+            "Guarded auto-submit succeeded after all checks passed.".to_string(),
+        ),
+        AutofillDispatchOutcome::SubmitBlocked { message, .. } => (
+            "Auto-submit stopped — form prefilled".to_string(),
+            format!("{message} Review and submit manually."),
         ),
         AutofillDispatchOutcome::Rejected {
             status: AutofillStatus::PermissionRequired,
@@ -386,14 +398,19 @@ pub fn handle_notification_prefill(
             job_key: job.job.composite_key(),
         };
     } else if resolved.apply_action.value == ApplyAction::AiGenerateAndPrefill {
+        let policy = deps.store.get_apply_policy().unwrap_or_default();
+        let auto_submit_requested = policy.auto_submit_mode != radar_core::AutoSubmitMode::Off
+            && resolved.auto_submit.value;
         tracing::info!(
             job_key = %job_key,
             summary = %resolved.summary_all(),
+            auto_submit_requested,
             "notification Prefill resolved to ai_generate_and_prefill; launching background AI generation & prefill"
         );
         return NotificationPrefillOutcome::AiGenerateAndPrefill {
             job_id: job.id,
             job_key: job.job.composite_key(),
+            auto_submit_requested,
         };
     } else if let Some(tpl) = resolved.default_template.as_ref() {
         ("template", tpl.value.body.trim().to_string(), None, None)
@@ -508,6 +525,69 @@ pub fn handle_notification_prefill(
         apply_precheck_to_prefill_request(&mut req, job.job.platform, pre);
     }
 
+    let auto_submit_intent = proposal_source == "template"
+        && deps
+            .store
+            .get_apply_policy()
+            .is_ok_and(|p| p.auto_submit_mode != radar_core::AutoSubmitMode::Off)
+        && resolved.auto_submit.value;
+    let apply_policy = deps.store.get_apply_policy().unwrap_or_default();
+    let freelancer_profile = deps.store.get_freelancer_profile().unwrap_or_default();
+    let sync_state = deps.store.get_proposal_sync_state(job.job.platform).ok();
+    let cached_score = deps
+        .store
+        .list_latest_apply_decisions()
+        .ok()
+        .and_then(|m| m.get(&job.id).and_then(|d| d.score));
+    let cairo_day_actions_count = deps
+        .store
+        .count_cairo_day_actions(job.job.platform, now)
+        .unwrap_or(0);
+    let platform_auto_submit_enabled = deps
+        .store
+        .is_platform_auto_submit_enabled(job.job.platform)
+        .unwrap_or(false);
+    let linter_min_chars = deps
+        .store
+        .get_sync_state()
+        .map(|s| s.tuning.proposal_linter_min_chars as usize)
+        .unwrap_or(radar_core::MIN_PROPOSAL_BODY_CHARS);
+    let audit_rationale = radar_core::format_auto_submit_audit_rationale(
+        radar_core::AutoSubmitTrigger::Notification,
+        radar_core::AutoSubmitSource::Template,
+        &resolved,
+    );
+
+    let verdict = auto_submit_intent.then(|| {
+        radar_core::evaluate_auto_submit_guardrails(&radar_core::AutoSubmitGuardrailInput {
+            job: &job.job,
+            is_applied: job.is_applied,
+            policy: &apply_policy,
+            profile: &freelancer_profile,
+            resolved: &resolved,
+            platform_auto_submit_enabled,
+            source: radar_core::AutoSubmitSource::Template,
+            proposal_text: &req.proposal_text,
+            generation_error: None,
+            bid_usd: req.amount,
+            delivery_days: req.delivery_days,
+            form_limits,
+            recurring_form: precheck.as_ref().is_some_and(|p| p.recurring_form),
+            cached_score,
+            sync_state: sync_state.as_ref(),
+            cairo_day_actions_count,
+            linter_min_chars,
+            pricing,
+            historical_stats: historical_stats.as_ref(),
+            precheck_already_bid: precheck.as_ref().is_some_and(|p| p.already_bid),
+            precheck_login_required: precheck.as_ref().is_some_and(|p| p.login_required),
+            precheck_challenge_detected: false,
+            now,
+        })
+    });
+    let should_submit = verdict.as_ref().is_some_and(|v| v.allow_submit);
+    let credit_before = sync_state.as_ref().and_then(|s| s.available_bids);
+
     let outcome = if !deps.bridge_enabled {
         AutofillDispatchOutcome::Disconnected {
             request_id: req.request_id.clone(),
@@ -520,7 +600,7 @@ pub fn handle_notification_prefill(
             tab_url: None,
         }
     } else {
-        deps.transport.dispatch_autofill(&req)
+        deps.transport.dispatch_autofill(&req, should_submit)
     };
 
     if let Some(limits) = outcome.form_limits()
@@ -529,9 +609,138 @@ pub fn handle_notification_prefill(
         cache.record_for_job(&job.job, limits);
     }
 
+    if let Some(ref v) = verdict {
+        let (action_taken, gate_reasons, error_code) = match &outcome {
+            AutofillDispatchOutcome::Submitted { .. } => {
+                (radar_core::AUTO_SUBMIT_ACTION_SUBMITTED, Vec::new(), None)
+            }
+            AutofillDispatchOutcome::SubmitBlocked {
+                reason, message, ..
+            } => (
+                radar_core::AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED,
+                vec![message.clone()],
+                Some(reason.as_str().to_string()),
+            ),
+            AutofillDispatchOutcome::Prefilled { .. } | AutofillDispatchOutcome::Partial { .. }
+                if !v.allow_submit =>
+            {
+                (
+                    radar_core::AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED,
+                    v.failure_reasons(),
+                    v.primary_error_code().map(ToOwned::to_owned),
+                )
+            }
+            AutofillDispatchOutcome::Disconnected { .. }
+            | AutofillDispatchOutcome::Expired { .. }
+                if should_submit =>
+            {
+                (
+                    radar_core::AUTO_SUBMIT_ACTION_AMBIGUOUS,
+                    vec!["Auto-submit outcome unknown after disconnect or timeout.".to_string()],
+                    Some("submit_ambiguous".to_string()),
+                )
+            }
+            AutofillDispatchOutcome::AlreadyBid { reason, .. } => (
+                radar_core::AUTO_SUBMIT_ACTION_BLOCKED_ABORTED,
+                vec![reason.clone()],
+                Some("already_bid".to_string()),
+            ),
+            AutofillDispatchOutcome::Rejected { status, reason, .. } => (
+                if should_submit {
+                    radar_core::AUTO_SUBMIT_ACTION_FAILED
+                } else {
+                    radar_core::AUTO_SUBMIT_ACTION_BLOCKED_ABORTED
+                },
+                vec![reason.clone()],
+                Some(format!("{status:?}").to_ascii_lowercase()),
+            ),
+            _ => (
+                radar_core::AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED,
+                v.failure_reasons(),
+                v.primary_error_code().map(ToOwned::to_owned),
+            ),
+        };
+        let _ = deps
+            .store
+            .append_apply_audit_log(&radar_core::ApplyAuditEntry {
+                id: 0,
+                job_key: job.job.composite_key(),
+                stage_reached: radar_core::AUTO_SUBMIT_AUDIT_STAGE.to_string(),
+                gate_failure_reasons: gate_reasons,
+                client_metrics_snapshot_json: None,
+                profile_version: freelancer_profile.profile_version,
+                rules_version: apply_policy.rules_version,
+                llm_model: None,
+                score: v.effective_score,
+                rationale: Some(audit_rationale.clone()),
+                prompt_excerpt: None,
+                response_excerpt: Some(req.proposal_text.clone()),
+                system_prompt_id: None,
+                style_example_ids: Vec::new(),
+                linter_flags: v.linter_flags.clone(),
+                action_taken: action_taken.to_string(),
+                credit_balance_before: credit_before,
+                credit_balance_after: None,
+                error_code,
+                occurred_at: now,
+            });
+    }
+
     match &outcome {
+        AutofillDispatchOutcome::Submitted { .. } => {
+            if let Err(err) = deps.store.set_job_applied(job.id, true) {
+                tracing::warn!(
+                    job_id = job.id,
+                    error = %err,
+                    "failed to mark job applied after notification auto-submit"
+                );
+            }
+            if deps.bridge_enabled
+                && let Some(tx) = deps.proposal_sync_trigger
+            {
+                let _ = tx.send(ProposalSyncTrigger::DelayedPlatform {
+                    platform: job.job.platform,
+                    delay: Duration::from_secs(5),
+                });
+            }
+            let (title, message) =
+                format_prefill_failure_guidance(job.job.platform, &outcome, false, false);
+            let _ = deps
+                .sink
+                .notify_prefill_failure(job_key, &title, &message, Some(&valid_url));
+            NotificationPrefillOutcome::Dispatched {
+                job_id: job.id,
+                proposal_source,
+                request_id: req.request_id,
+                outcome,
+            }
+        }
+        AutofillDispatchOutcome::SubmitBlocked { .. } => {
+            schedule_post_prefill_sync(deps, job.job.platform);
+            let (title, message) =
+                format_prefill_failure_guidance(job.job.platform, &outcome, false, false);
+            let _ = deps
+                .sink
+                .notify_prefill_failure(job_key, &title, &message, Some(&valid_url));
+            NotificationPrefillOutcome::Dispatched {
+                job_id: job.id,
+                proposal_source,
+                request_id: req.request_id,
+                outcome,
+            }
+        }
         AutofillDispatchOutcome::Prefilled { .. } => {
             schedule_post_prefill_sync(deps, job.job.platform);
+            if let Some(ref v) = verdict
+                && !v.allow_submit
+            {
+                let _ = deps.sink.notify_prefill_failure(
+                    job_key,
+                    "Auto-submit stopped — form prefilled",
+                    &format!("{} Review and submit manually.", v.summary()),
+                    Some(&valid_url),
+                );
+            }
             tracing::info!(
                 job_key = %job_key,
                 proposal_source,
@@ -596,6 +805,41 @@ pub fn handle_notification_prefill(
         AutofillDispatchOutcome::Disconnected { .. }
         | AutofillDispatchOutcome::Expired { .. }
         | AutofillDispatchOutcome::Rejected { .. } => {
+            // Never retry or Copy & Open a duplicate tab when an auto-submit outcome is ambiguous.
+            if should_submit
+                && matches!(
+                    &outcome,
+                    AutofillDispatchOutcome::Disconnected { .. }
+                        | AutofillDispatchOutcome::Expired { .. }
+                )
+            {
+                if deps.bridge_enabled
+                    && let Some(tx) = deps.proposal_sync_trigger
+                {
+                    let _ = tx.send(ProposalSyncTrigger::DelayedPlatform {
+                        platform: job.job.platform,
+                        delay: Duration::from_secs(5),
+                    });
+                }
+                let title = "Auto-submit outcome unknown".to_string();
+                let message =
+                    "Connection dropped or timed out — check the open tab before retrying."
+                        .to_string();
+                let _ =
+                    deps.sink
+                        .notify_prefill_failure(job_key, &title, &message, Some(&valid_url));
+                return NotificationPrefillOutcome::Failed {
+                    job_id: job.id,
+                    job_url: valid_url,
+                    proposal_text: req.proposal_text,
+                    proposal_source,
+                    request_id: Some(req.request_id),
+                    title,
+                    message,
+                    copied_to_clipboard: false,
+                    opened_browser: false,
+                };
+            }
             let copied = deps.clipboard.copy_text(&req.proposal_text).is_ok();
             // Do not open a duplicate browser tab if the extension already opened one.
             let already_opened_tab = matches!(

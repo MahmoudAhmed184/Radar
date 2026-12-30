@@ -651,6 +651,7 @@ impl AppState {
             Some(saved_id),
             true,
             "Prefilling browser…",
+            None,
         );
     }
 
@@ -1900,7 +1901,7 @@ impl AppState {
             self.start_job_offer_ai_estimate(job_id);
         }
         if let Some(job_id) = self.pending_ai_prefill.take() {
-            self.start_ai_generate_and_prefill(job_id, false);
+            self.start_ai_generate_and_prefill(job_id, false, None);
         }
         if let Some(job_id) = self.pending_scoring_job.take() {
             self.start_score_job_now(job_id);

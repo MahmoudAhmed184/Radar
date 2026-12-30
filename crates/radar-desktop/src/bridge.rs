@@ -9,7 +9,7 @@ use radar_core::{
     AuthFetchStatus, AutofillFieldResult, AutofillProposalPayload, AutofillStatus,
     BRIDGE_AUTH_TIMEOUT_SECS, BRIDGE_CLOSE_AUTH_FAILED, BRIDGE_CLOSE_DISPLACED,
     BRIDGE_KEEPALIVE_SECS, BRIDGE_PROTOCOL_VERSION, BridgeCommandKind, BridgeMessage, BridgeTarget,
-    Platform, PrefillFormLimits, constant_time_eq, is_allowed_auth_fetch,
+    Platform, PrefillFormLimits, SubmitBlockReason, constant_time_eq, is_allowed_auth_fetch,
     is_allowed_extension_origin,
 };
 use radar_storage::DesktopStore;
@@ -90,6 +90,7 @@ pub enum AutofillDispatchResult {
         status: AutofillStatus,
         fields: Vec<AutofillFieldResult>,
         form_limits: Option<PrefillFormLimits>,
+        submit_block_reason: Option<SubmitBlockReason>,
         tab_url: Option<String>,
         error: Option<String>,
     },
@@ -707,6 +708,7 @@ impl BridgeServer {
                 form_limits: None,
                 tab_url: None,
                 error: Some("Failed to encode autofill_proposal command".into()),
+                submit_block_reason: None,
             };
         };
 
@@ -1126,6 +1128,7 @@ impl BridgeServer {
                 status,
                 fields,
                 form_limits,
+                submit_block_reason,
                 tab_url,
                 error,
                 ..
@@ -1148,6 +1151,7 @@ impl BridgeServer {
                         status,
                         fields,
                         form_limits: sanitized_limits,
+                        submit_block_reason,
                         tab_url,
                         error,
                     });
@@ -1211,6 +1215,7 @@ pub fn map_autofill_dispatch_result(
             form_limits,
             tab_url,
             error,
+            ..
         } => {
             let skipped: Vec<&str> = fields
                 .iter()
@@ -1227,6 +1232,38 @@ pub fn map_autofill_dispatch_result(
             AutofillDispatchOutcome::Partial {
                 request_id,
                 summary,
+                tab_url,
+                form_limits,
+            }
+        }
+        AutofillDispatchResult::Result {
+            request_id,
+            status: AutofillStatus::Submitted,
+            form_limits,
+            tab_url,
+            ..
+        } => AutofillDispatchOutcome::Submitted {
+            request_id,
+            tab_url,
+            form_limits,
+        },
+        AutofillDispatchResult::Result {
+            request_id,
+            status: AutofillStatus::SubmitBlocked,
+            form_limits,
+            submit_block_reason,
+            tab_url,
+            error,
+            ..
+        } => {
+            let reason = submit_block_reason.unwrap_or(SubmitBlockReason::FormValidationFailed);
+            let message = error
+                .filter(|e| !e.trim().is_empty())
+                .unwrap_or_else(|| reason.display_label().to_string());
+            AutofillDispatchOutcome::SubmitBlocked {
+                request_id,
+                reason,
+                message,
                 tab_url,
                 form_limits,
             }
@@ -1268,6 +1305,8 @@ pub fn map_autofill_dispatch_result(
                 AutofillStatus::Unsupported => "Autofill is not supported on this page.".to_string(),
                 AutofillStatus::Applied
                 | AutofillStatus::Partial
+                | AutofillStatus::Submitted
+                | AutofillStatus::SubmitBlocked
                 | AutofillStatus::AlreadyBid
                 | AutofillStatus::Expired => unreachable!(),
             });
@@ -1287,8 +1326,12 @@ impl PrefillTransportPort for BridgeServer {
         BridgeServer::is_connected(self)
     }
 
-    fn dispatch_autofill(&self, req: &radar_core::PrefillRequest) -> AutofillDispatchOutcome {
-        let payload = match req.to_autofill_payload(false) {
+    fn dispatch_autofill(
+        &self,
+        req: &radar_core::PrefillRequest,
+        submit: bool,
+    ) -> AutofillDispatchOutcome {
+        let payload = match req.to_autofill_payload(false, submit) {
             Ok(p) => p,
             Err(err) => {
                 return AutofillDispatchOutcome::Rejected {

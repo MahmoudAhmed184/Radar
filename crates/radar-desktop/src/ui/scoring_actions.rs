@@ -111,6 +111,9 @@ impl AppState {
         if let Ok(log) = engine.store.list_apply_audit_log(50) {
             self.apply_audit_log = log;
         }
+        if let Ok(as_log) = engine.store.list_auto_submit_audit_log(15) {
+            self.auto_submit_audit_log = as_log;
+        }
         self.sync_quota_inputs_from_state();
     }
 
@@ -1166,6 +1169,7 @@ impl AppState {
             Some(draft_id),
             false,
             "Sending draft to browser for prefill…",
+            None,
         );
     }
 

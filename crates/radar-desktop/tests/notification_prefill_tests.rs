@@ -68,7 +68,7 @@ impl NotificationTraySink for RecordingSink {
 
 struct ScriptedTransport {
     outcome: AutofillDispatchOutcome,
-    calls: Arc<Mutex<Vec<PrefillRequest>>>,
+    calls: Arc<Mutex<Vec<(PrefillRequest, bool)>>>,
 }
 
 impl ScriptedTransport {
@@ -85,8 +85,8 @@ impl PrefillTransportPort for ScriptedTransport {
         !matches!(self.outcome, AutofillDispatchOutcome::Disconnected { .. })
     }
 
-    fn dispatch_autofill(&self, req: &PrefillRequest) -> AutofillDispatchOutcome {
-        self.calls.lock().unwrap().push(req.clone());
+    fn dispatch_autofill(&self, req: &PrefillRequest, submit: bool) -> AutofillDispatchOutcome {
+        self.calls.lock().unwrap().push((req.clone(), submit));
         self.outcome.clone()
     }
 }
@@ -521,12 +521,12 @@ fn prefill_handler_marks_read_dispatches_pricing_and_preserves_applied_and_hidde
 
     let calls = transport.calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].platform, "kafiil");
-    assert_eq!(calls[0].external_job_id, "26974");
-    assert_eq!(calls[0].proposal_text, "Fallback proposal body");
+    assert_eq!(calls[0].0.platform, "kafiil");
+    assert_eq!(calls[0].0.external_job_id, "26974");
+    assert_eq!(calls[0].0.proposal_text, "Fallback proposal body");
     // #32 math: min=100, max=300, pct=50 -> 200; duration=5 + extra_days=2 -> 7.
-    assert_eq!(calls[0].amount, Some(200.0));
-    assert_eq!(calls[0].delivery_days, Some(7));
+    assert_eq!(calls[0].0.amount, Some(200.0));
+    assert_eq!(calls[0].0.delivery_days, Some(7));
 }
 
 #[test]
@@ -907,8 +907,8 @@ fn prefill_handler_handles_already_bid_and_auth_fetch_precheck_cleanly() {
     ));
     let calls = transport_ok.calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].amount, Some(150.0));
-    assert_eq!(calls[0].delivery_days, None);
+    assert_eq!(calls[0].0.amount, Some(150.0));
+    assert_eq!(calls[0].0.delivery_days, None);
     assert_eq!(
         cache
             .resolve(Platform::Mostaql, Some("mostaql:88002"))
@@ -1177,10 +1177,10 @@ fn notification_prefill_follows_apply_rules_open_propose_and_reuses_saved_drafts
     {
         let calls = transport.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].proposal_text, "Custom Rust template body");
-        assert_ne!(calls[0].proposal_text, default_tpl.body);
-        assert_eq!(calls[0].amount, Some(200.0));
-        assert_eq!(calls[0].delivery_days, Some(9));
+        assert_eq!(calls[0].0.proposal_text, "Custom Rust template body");
+        assert_ne!(calls[0].0.proposal_text, default_tpl.body);
+        assert_eq!(calls[0].0.amount, Some(200.0));
+        assert_eq!(calls[0].0.delivery_days, Some(9));
     }
 
     // 3. Now save a Draft for Job 1 (which still matches the open_propose rule).
@@ -1227,9 +1227,9 @@ fn notification_prefill_follows_apply_rules_open_propose_and_reuses_saved_drafts
     ));
     let calls = transport.calls.lock().unwrap();
     assert_eq!(calls.len(), 2);
-    assert_eq!(calls[1].proposal_text, "My saved tailored Rust draft");
-    assert_eq!(calls[1].amount, Some(275.0));
-    assert_eq!(calls[1].delivery_days, Some(8));
+    assert_eq!(calls[1].0.proposal_text, "My saved tailored Rust draft");
+    assert_eq!(calls[1].0.amount, Some(275.0));
+    assert_eq!(calls[1].0.delivery_days, Some(8));
 }
 
 #[test]
@@ -1289,10 +1289,273 @@ fn notification_prefill_returns_ai_generate_and_prefill_when_no_saved_draft_exis
         NotificationPrefillOutcome::AiGenerateAndPrefill {
             job_id,
             job_key: "mostaql:16501".to_string(),
+            auto_submit_requested: false,
         }
     );
     assert!(
         transport.calls.lock().unwrap().is_empty(),
         "AiGenerateAndPrefill must hand off instead of falling back to static template"
     );
+}
+
+#[test]
+fn notification_auto_submit_passes_blocks_safely_excludes_saved_drafts_and_handles_ambiguity() {
+    use radar_core::{
+        AUTO_SUBMIT_ACTION_AMBIGUOUS, AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED,
+        AUTO_SUBMIT_ACTION_SUBMITTED, AutoSubmitMode, DraftStatus, ExecutionMode, ProposalDraft,
+    };
+
+    let now = Utc.with_ymd_and_hms(2026, 12, 30, 12, 0, 0).unwrap();
+    let clock = FixedClock(now);
+    let clean_body = "Hello, I have built several production Rust backend APIs with SQLite and Tokio and can deliver this cleanly.";
+
+    // 1. Passing armed template auto-submit sends submit=true, marks applied, and audits submitted.
+    {
+        let dir = tempdir().unwrap();
+        let store = DesktopStore::open(dir.path().join("ok.db")).unwrap();
+        let sink = RecordingSink::default();
+        let clipboard = MemoryClipboard::default();
+        let launcher = RecordingUrlLauncher::default();
+        let transport = ScriptedTransport::new(AutofillDispatchOutcome::Submitted {
+            request_id: "sub-1".into(),
+            tab_url: Some("https://mostaql.com/project/16601".into()),
+            form_limits: None,
+        });
+        let job_id = insert_job(
+            &store,
+            1,
+            sample_job(
+                Platform::Mostaql,
+                "16601",
+                "https://mostaql.com/project/16601",
+            ),
+        );
+        store
+            .create_default_template("Default", None, clean_body, true)
+            .unwrap();
+        store
+            .set_auto_submit_settings(AutoSubmitMode::DefaultOn, Some(50), now)
+            .unwrap();
+        store
+            .set_platform_auto_submit_enabled(Platform::Mostaql, true)
+            .unwrap();
+        store
+            .update_account_quota_readback(Platform::Mostaql, Some(10), None, now)
+            .unwrap();
+
+        let deps = NotificationPrefillDeps {
+            store: &store,
+            clock: &clock,
+            sink: &sink,
+            transport: &transport,
+            clipboard: &clipboard,
+            launcher: &launcher,
+            bridge_enabled: true,
+            proposal_sync_trigger: None,
+            form_limits_cache: None,
+            auth_fetch: None,
+        };
+        let _ = handle_notification_prefill(&deps, "mostaql:16601", None);
+        let calls = transport.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].1, "expected submit=true when all guardrails pass");
+        drop(calls);
+        let job = store.get_job_by_id(job_id).unwrap().unwrap();
+        assert!(job.is_applied);
+        let audit = store.list_auto_submit_audit_log(10).unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].action_taken, AUTO_SUBMIT_ACTION_SUBMITTED);
+    }
+
+    // 2. Guardrail block (stale/missing quota or high min_score) sends submit=false, leaves prefilled, notifies & audits.
+    {
+        let dir = tempdir().unwrap();
+        let store = DesktopStore::open(dir.path().join("blk.db")).unwrap();
+        let sink = RecordingSink::default();
+        let clipboard = MemoryClipboard::default();
+        let launcher = RecordingUrlLauncher::default();
+        let transport = ScriptedTransport::new(AutofillDispatchOutcome::Prefilled {
+            request_id: "blk-1".into(),
+            tab_url: Some("https://mostaql.com/project/16602".into()),
+            form_limits: None,
+        });
+        let job_id = insert_job(
+            &store,
+            1,
+            sample_job(
+                Platform::Mostaql,
+                "16602",
+                "https://mostaql.com/project/16602",
+            ),
+        );
+        store
+            .create_default_template("Default", None, clean_body, true)
+            .unwrap();
+        store
+            .set_auto_submit_settings(AutoSubmitMode::DefaultOn, Some(99), now)
+            .unwrap();
+        store
+            .set_platform_auto_submit_enabled(Platform::Mostaql, true)
+            .unwrap();
+        // Also leave quota missing to ensure fail-closed works regardless of enforce_account_guardrails.
+        let deps = NotificationPrefillDeps {
+            store: &store,
+            clock: &clock,
+            sink: &sink,
+            transport: &transport,
+            clipboard: &clipboard,
+            launcher: &launcher,
+            bridge_enabled: true,
+            proposal_sync_trigger: None,
+            form_limits_cache: None,
+            auth_fetch: None,
+        };
+        let _ = handle_notification_prefill(&deps, "mostaql:16602", None);
+        let calls = transport.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(
+            !calls[0].1,
+            "blocked guardrail must downgrade to submit=false"
+        );
+        drop(calls);
+        assert!(!store.get_job_by_id(job_id).unwrap().unwrap().is_applied);
+        assert!(!sink.prefill_failures.lock().unwrap().is_empty());
+        let audit = store.list_auto_submit_audit_log(10).unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].action_taken, AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED);
+    }
+
+    // 3. Timeout/Expired when submit=true is ambiguous: NO Copy & Open, NOT applied, audits submit_ambiguous.
+    {
+        let dir = tempdir().unwrap();
+        let store = DesktopStore::open(dir.path().join("amb.db")).unwrap();
+        let sink = RecordingSink::default();
+        let clipboard = MemoryClipboard::default();
+        let launcher = RecordingUrlLauncher::default();
+        let transport = ScriptedTransport::new(AutofillDispatchOutcome::Expired {
+            request_id: "amb-1".into(),
+            reason: "Timed out waiting for extension".into(),
+        });
+        let job_id = insert_job(
+            &store,
+            1,
+            sample_job(
+                Platform::Mostaql,
+                "16603",
+                "https://mostaql.com/project/16603",
+            ),
+        );
+        store
+            .create_default_template("Default", None, clean_body, true)
+            .unwrap();
+        store
+            .set_auto_submit_settings(AutoSubmitMode::DefaultOn, None, now)
+            .unwrap();
+        store
+            .set_platform_auto_submit_enabled(Platform::Mostaql, true)
+            .unwrap();
+        store
+            .update_account_quota_readback(Platform::Mostaql, Some(10), None, now)
+            .unwrap();
+
+        let deps = NotificationPrefillDeps {
+            store: &store,
+            clock: &clock,
+            sink: &sink,
+            transport: &transport,
+            clipboard: &clipboard,
+            launcher: &launcher,
+            bridge_enabled: true,
+            proposal_sync_trigger: None,
+            form_limits_cache: None,
+            auth_fetch: None,
+        };
+        let _ = handle_notification_prefill(&deps, "mostaql:16603", None);
+        assert!(transport.calls.lock().unwrap()[0].1);
+        assert!(launcher.opened().is_empty(), "must not open duplicate tab");
+        assert!(!store.get_job_by_id(job_id).unwrap().unwrap().is_applied);
+        let audit = store.list_auto_submit_audit_log(10).unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].action_taken, AUTO_SUBMIT_ACTION_AMBIGUOUS);
+    }
+
+    // 4. Saved draft reuse is excluded from auto-submit (always submit=false).
+    {
+        let dir = tempdir().unwrap();
+        let store = DesktopStore::open(dir.path().join("draft.db")).unwrap();
+        let sink = RecordingSink::default();
+        let clipboard = MemoryClipboard::default();
+        let launcher = RecordingUrlLauncher::default();
+        let transport = ScriptedTransport::new(AutofillDispatchOutcome::Prefilled {
+            request_id: "dr-1".into(),
+            tab_url: Some("https://mostaql.com/project/16604".into()),
+            form_limits: None,
+        });
+        let job_id = insert_job(
+            &store,
+            1,
+            sample_job(
+                Platform::Mostaql,
+                "16604",
+                "https://mostaql.com/project/16604",
+            ),
+        );
+        store
+            .create_draft(&ProposalDraft {
+                id: 0,
+                job_id: Some(job_id),
+                platform: Platform::Mostaql,
+                external_job_id: Some("16604".into()),
+                system_prompt_id: None,
+                template_id: None,
+                prompt_template_id: None,
+                draft_text: clean_body.into(),
+                model_name: None,
+                execution_mode: Some(ExecutionMode::DirectApi),
+                provider: None,
+                prompt_snapshot: None,
+                suggested_bid: Some(200.0),
+                suggested_days: Some(5),
+                currency: Some("USD".into()),
+                request_id: None,
+                error_reason: None,
+                expires_at: None,
+                user_edited: true,
+                style_example_ids: Vec::new(),
+                linter_flags: Vec::new(),
+                persona_id: None,
+                persona_name: None,
+                status: DraftStatus::Draft,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        store
+            .set_auto_submit_settings(AutoSubmitMode::DefaultOn, None, now)
+            .unwrap();
+        store
+            .set_platform_auto_submit_enabled(Platform::Mostaql, true)
+            .unwrap();
+        store
+            .update_account_quota_readback(Platform::Mostaql, Some(10), None, now)
+            .unwrap();
+
+        let deps = NotificationPrefillDeps {
+            store: &store,
+            clock: &clock,
+            sink: &sink,
+            transport: &transport,
+            clipboard: &clipboard,
+            launcher: &launcher,
+            bridge_enabled: true,
+            proposal_sync_trigger: None,
+            form_limits_cache: None,
+            auth_fetch: None,
+        };
+        let _ = handle_notification_prefill(&deps, "mostaql:16604", None);
+        assert!(
+            !transport.calls.lock().unwrap()[0].1,
+            "saved draft reuse must stay prefill-only"
+        );
+    }
 }

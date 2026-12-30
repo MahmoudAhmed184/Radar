@@ -80,6 +80,8 @@ fn import_settings_and_cleanup_dialogs_render_counts_and_modes() {
         platform_preferences: Vec::new(),
         filter_profiles: Vec::new(),
         default_apply_action: radar_core::ApplyAction::default(),
+        auto_submit_mode: radar_core::AutoSubmitMode::Off,
+        auto_submit_min_score: None,
         apply_rules: Vec::new(),
         price_position_pct: 0,
         extra_days: 0,

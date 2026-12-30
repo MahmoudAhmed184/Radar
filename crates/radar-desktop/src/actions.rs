@@ -1,5 +1,6 @@
 use radar_core::{
     AiGenerateStatus, AutofillStatus, BridgeTarget, PrefillFormLimits, PrefillRequest,
+    SubmitBlockReason,
 };
 use rune::{ClipboardOffer, FileDialogOptions, FileDialogs};
 use std::future::Future;
@@ -578,6 +579,20 @@ pub enum AutofillDispatchOutcome {
         tab_url: Option<String>,
         form_limits: Option<PrefillFormLimits>,
     },
+    /// Extension verified all DOM guardrails and clicked the verified Submit button (`#166`).
+    Submitted {
+        request_id: String,
+        tab_url: Option<String>,
+        form_limits: Option<PrefillFormLimits>,
+    },
+    /// Extension left the form prefilled (when safe) and refused to click Submit (`#166`).
+    SubmitBlocked {
+        request_id: String,
+        reason: SubmitBlockReason,
+        message: String,
+        tab_url: Option<String>,
+        form_limits: Option<PrefillFormLimits>,
+    },
     /// Extension (or read-only `auth_fetch` pre-check) detected an existing submitted bid (`#88`).
     AlreadyBid {
         request_id: String,
@@ -604,6 +619,8 @@ impl AutofillDispatchOutcome {
         match self {
             AutofillDispatchOutcome::Prefilled { form_limits, .. }
             | AutofillDispatchOutcome::Partial { form_limits, .. }
+            | AutofillDispatchOutcome::Submitted { form_limits, .. }
+            | AutofillDispatchOutcome::SubmitBlocked { form_limits, .. }
             | AutofillDispatchOutcome::Rejected { form_limits, .. } => *form_limits,
             AutofillDispatchOutcome::AlreadyBid { .. }
             | AutofillDispatchOutcome::Disconnected { .. }
@@ -612,10 +629,11 @@ impl AutofillDispatchOutcome {
     }
 }
 
-/// Seam 4d: Companion extension prefill transport boundary for `#19` Prefill.
+/// Seam 4d: Companion extension prefill/auto-submit transport boundary (`#19`, `#166`).
+/// Implementations must never click Submit unless `submit` is explicitly `true`.
 pub trait PrefillTransportPort: Send + Sync {
     fn is_connected(&self) -> bool;
-    fn dispatch_autofill(&self, req: &PrefillRequest) -> AutofillDispatchOutcome;
+    fn dispatch_autofill(&self, req: &PrefillRequest, submit: bool) -> AutofillDispatchOutcome;
 }
 
 /// Seam 4c: Web bridge dispatch port wrapping `#14`'s loopback WebSocket bridge.
