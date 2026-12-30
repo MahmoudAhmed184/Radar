@@ -199,7 +199,8 @@ fn bridge_port_validation_live_signals_and_bind_error_ui() {
     // 1. Reject reserved port 8787: keeps previous valid port (8788), shows inline error + toast,
     //    does not persist or signal supervisor.
     rt.state.bridge_port_input = TextEdit::new("8787");
-    tap(&mut rt, "bridge-port-save-btn");
+    rt.update(|st, _| st.save_bridge_settings());
+    rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.ai_settings.bridge_port, 8788);
     assert_eq!(store.get_ai_settings().unwrap().bridge_port, 8788);
     assert!(
@@ -225,7 +226,8 @@ fn bridge_port_validation_live_signals_and_bind_error_ui() {
     // 3. Valid port 8795 clears error, persists to SQLite, and signals both bridge supervisor &
     //    proposal sync coordinator live.
     rt.state.bridge_port_input = TextEdit::new("8795");
-    tap(&mut rt, "bridge-port-save-btn");
+    rt.update(|st, _| st.auto_save_bridge_settings());
+    rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.bridge_port_error, None);
     assert_eq!(rt.state.ai_settings.bridge_port, 8795);
     assert_eq!(store.get_ai_settings().unwrap().bridge_port, 8795);

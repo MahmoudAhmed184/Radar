@@ -439,6 +439,31 @@ fn all_25_settings_tabs_have_no_ampersand_render_expected_controls_and_route_sea
             for key in *keys {
                 assert!(has_elem(&rt, key), "missing {key} in {tab:?} at {w}x{h}");
             }
+            // No concept-mockup migration badges appear in production Settings headers.
+            for forbidden in ["Moved from Scoring", "Moved from Sources", "6 tabs to 1"] {
+                assert!(
+                    !rt.elements()
+                        .iter()
+                        .any(|e| !e.exiting && e.text.as_deref() == Some(forbidden)),
+                    "unexpected mockup badge '{forbidden}' on {tab:?}"
+                );
+            }
+            if *tab == SettingsTab::Scoring {
+                assert!(
+                    !rt.elements()
+                        .iter()
+                        .any(|e| !e.exiting && e.text.as_deref() == Some("Rules only")),
+                    "unexpected mockup badge 'Rules only' on Scoring"
+                );
+            }
+            // Account detection lives solely on Profile, never crammed into Drafting or Prefill.
+            if *tab == SettingsTab::Profile {
+                assert!(has_elem(&rt, "detect-profile-btn"));
+            } else {
+                assert!(!has_elem(&rt, "detect-profile-btn"));
+                assert!(!has_elem(&rt, "detect-profile-drafting-btn"));
+                assert!(!has_elem(&rt, "detect-profile-prefill-btn"));
+            }
             // Score check is enabled to toggle, off by default, and hides model controls until enabled.
             if *tab == SettingsTab::ScoreCheck {
                 assert!(!elem_of(&rt, "scoring-model-enabled-toggle").disabled);
@@ -465,7 +490,6 @@ fn all_25_settings_tabs_have_no_ampersand_render_expected_controls_and_route_sea
             "auto-apply-plat-mostaql",
             "quota-available-bids-input",
             "quota-active-projects-input",
-            "quota-manual-save-btn",
         ] {
             assert!(
                 has_elem(&rt, key),

@@ -136,91 +136,66 @@ fn all_advanced_sections_start_collapsed_clamp_on_save_and_reset_to_defaults() {
     rt.update(|st, _| st.open_settings(SettingsTab::Server));
     rt.frame(1.0 / 60.0);
 
-    // Every Advanced section is collapsed by default.
-    type AdvEntry = (
-        Option<Platform>,
-        SettingsTab,
-        &'static str,
-        &'static str,
-        &'static str,
-        &'static str,
-    );
+    // Every inline Advanced disclosure is collapsed by default with no separate body/Save/Reset buttons.
+    type AdvEntry = (Option<Platform>, SettingsTab, &'static str, &'static str);
     let tabs_and_keys: &[AdvEntry] = &[
         (
             None,
             SettingsTab::Server,
             "adv-server-toggle",
-            "adv-server-body",
-            "adv-server-save",
-            "adv-server-reset",
+            "adv-server-poll-min",
         ),
         (
             Some(Platform::Mostaql),
             SettingsTab::Platforms,
             "adv-platform-toggle",
-            "adv-platform-body",
-            "adv-platform-save",
-            "adv-platform-reset",
+            "adv-plat-mostaql-pages",
         ),
         (
             None,
             SettingsTab::Providers,
             "adv-providers-toggle",
-            "adv-providers-body",
-            "adv-providers-save",
-            "adv-providers-reset",
+            "adv-providers-gemini-timeout",
         ),
         (
             None,
             SettingsTab::Bridge,
             "adv-bridge-toggle",
-            "adv-bridge-body",
-            "adv-bridge-save",
-            "adv-bridge-reset",
+            "adv-bridge-prompt-cap",
         ),
         (
             None,
             SettingsTab::Drafting,
             "adv-drafting-toggle",
-            "adv-drafting-body",
-            "adv-drafting-save",
-            "adv-drafting-reset",
+            "adv-drafting-linter-min",
         ),
         (
             None,
             SettingsTab::General,
             "adv-general-toggle",
-            "adv-general-body",
-            "adv-general-save",
-            "adv-general-reset",
+            "adv-general-note-debounce",
         ),
         (
             None,
             SettingsTab::Appearance,
             "adv-appearance-toggle",
-            "adv-appearance-body",
-            "adv-appearance-save",
-            "adv-appearance-reset",
+            "adv-appearance-toast-secs",
         ),
         (
             None,
             SettingsTab::Inbox,
             "adv-inbox-toggle",
-            "adv-inbox-body",
-            "adv-inbox-save",
-            "adv-inbox-reset",
+            "adv-inbox-search-limit",
         ),
         (
             None,
             SettingsTab::About,
             "adv-about-toggle",
-            "adv-about-body",
-            "updates-server-url-save-btn",
-            "updates-server-url-clear-btn",
+            "updates-server-url-input",
         ),
     ];
 
-    for (scope, tab, toggle, body, _, _) in tabs_and_keys {
+    for (scope, tab, toggle, field) in tabs_and_keys {
         let (scope, tab) = (*scope, *tab);
         rt.update(move |st, _| {
             if scope.is_some() {
@@ -232,81 +207,110 @@ fn all_advanced_sections_start_collapsed_clamp_on_save_and_reset_to_defaults() {
         rt.frame(1.0 / 60.0);
         assert!(has_elem(&rt, toggle), "missing {toggle} on {tab:?}");
         assert!(
-            !has_elem(&rt, body),
-            "{body} must start collapsed on {tab:?}"
+            !has_elem(&rt, field),
+            "{field} must start collapsed on {tab:?}"
         );
     }
 
-    // Server: expand, enter poll min below 20s floor, save -> clamped to 20s & persisted.
+    // Server: expand, out-of-range value clamps on submit; valid edits auto-save without Save button.
     rt.update(|st, _| st.open_settings(SettingsTab::Server));
     rt.frame(1.0 / 60.0);
     tap(&mut rt, "adv-server-toggle");
-    assert!(has_elem(&rt, "adv-server-body"));
+    assert!(has_elem(&rt, "adv-server-poll-min"));
+    assert!(!has_elem(&rt, "adv-server-body"));
+    assert!(!has_elem(&rt, "adv-server-save"));
+    assert!(!has_elem(&rt, "adv-server-reset"));
     rt.update(|st, _| {
         st.tuning_inputs.discovery_poll_min_secs = TextEdit::new("5");
         st.tuning_inputs.coverage_gap_outage_mins = TextEdit::new("12");
         st.tuning_inputs.coverage_gap_min_listings = TextEdit::new("15");
+        st.save_server_advanced_tuning(true);
     });
-    tap(&mut rt, "adv-server-save");
     let got = store.get_tuning().unwrap();
     assert_eq!(got.server.discovery_poll_min_secs, 20);
     assert_eq!(got.server.discovery_poll_max_secs, 45);
     assert_eq!(got.server.coverage_gap_outage_mins, 12);
     assert_eq!(got.server.coverage_gap_min_listings, 15);
     assert_eq!(rt.state.tuning_inputs.discovery_poll_min_secs.text, "20");
-    tap(&mut rt, "adv-server-reset");
+    rt.update(|st, _| {
+        st.tuning_inputs
+            .sync_server_discovery(&ServerTuning::default());
+        st.save_server_advanced_tuning(false);
+    });
     assert_eq!(store.get_tuning().unwrap().server, ServerTuning::default());
 
-    // Providers: expand, update timeout, reset Gemini privacy confirmation independently.
+    // Providers: expand, auto-save timeout, reset Gemini privacy confirmation independently.
     rt.update(|st, _| st.open_settings(SettingsTab::Providers));
     rt.frame(1.0 / 60.0);
     tap(&mut rt, "adv-providers-toggle");
-    assert!(has_elem(&rt, "adv-providers-body"));
-    rt.update(|st, _| st.tuning_inputs.gemini_http_timeout_secs = TextEdit::new("90"));
-    tap(&mut rt, "adv-providers-save");
+    assert!(has_elem(&rt, "adv-providers-gemini-timeout"));
+    assert!(!has_elem(&rt, "adv-providers-save"));
+    assert!(!has_elem(&rt, "adv-providers-reset"));
+    rt.update(|st, _| {
+        st.tuning_inputs.gemini_http_timeout_secs = TextEdit::new("90");
+        st.save_providers_advanced_tuning(false);
+    });
     assert_eq!(store.get_tuning().unwrap().gemini_http_timeout_secs, 90);
     assert!(rt.state.ai_settings.gemini_privacy_confirmed);
     tap(&mut rt, "adv-providers-reset-privacy");
     assert!(!rt.state.ai_settings.gemini_privacy_confirmed);
     assert!(!store.get_ai_settings().unwrap().gemini_privacy_confirmed);
     assert_eq!(store.get_tuning().unwrap().gemini_http_timeout_secs, 90);
-    tap(&mut rt, "adv-providers-reset");
+    rt.update(|st, _| {
+        st.tuning_inputs.gemini_http_timeout_secs = TextEdit::new("45");
+        st.save_providers_advanced_tuning(false);
+    });
     assert_eq!(store.get_tuning().unwrap().gemini_http_timeout_secs, 45);
 
-    // General / Appearance / Inbox: expand relocated Advanced tuning sections, verify persistence & reset.
+    // General / Appearance / Inbox: expand relocated inline Advanced rows, verify auto-save persistence.
     rt.update(|st, _| st.open_settings(SettingsTab::General));
     rt.frame(1.0 / 60.0);
     tap(&mut rt, "adv-general-toggle");
-    assert!(has_elem(&rt, "adv-general-body"));
+    assert!(has_elem(&rt, "adv-general-note-debounce"));
+    assert!(!has_elem(&rt, "adv-general-save"));
+    assert!(!has_elem(&rt, "adv-general-reset"));
     rt.update(|st, _| {
         st.tuning_inputs.note_autosave_debounce_ms = TextEdit::new("1200");
+        st.save_general_advanced_tuning(false);
     });
-    tap(&mut rt, "adv-general-save");
     assert_eq!(store.get_tuning().unwrap().note_autosave_debounce_ms, 1200);
     assert!((rt.state.note_autosave_debounce_secs() - 1.2).abs() < 1e-9);
-    tap(&mut rt, "adv-general-reset");
+    rt.update(|st, _| {
+        st.tuning_inputs.sync_general(&TuningSettings::default());
+        st.save_general_advanced_tuning(false);
+    });
 
     rt.update(|st, _| st.open_settings(SettingsTab::Appearance));
     rt.frame(1.0 / 60.0);
     tap(&mut rt, "adv-appearance-toggle");
-    assert!(has_elem(&rt, "adv-appearance-body"));
+    assert!(has_elem(&rt, "adv-appearance-toast-secs"));
+    assert!(!has_elem(&rt, "adv-appearance-save"));
+    assert!(!has_elem(&rt, "adv-appearance-reset"));
     rt.update(|st, _| {
         st.tuning_inputs.toast_duration_secs = TextEdit::new("6.5");
+        st.save_appearance_advanced_tuning(false);
     });
-    tap(&mut rt, "adv-appearance-save");
     assert!((store.get_tuning().unwrap().toast_duration_secs - 6.5).abs() < 1e-9);
-    tap(&mut rt, "adv-appearance-reset");
+    rt.update(|st, _| {
+        st.tuning_inputs.sync_appearance(&TuningSettings::default());
+        st.save_appearance_advanced_tuning(false);
+    });
 
     rt.update(|st, _| st.open_settings(SettingsTab::Inbox));
     rt.frame(1.0 / 60.0);
     tap(&mut rt, "adv-inbox-toggle");
-    assert!(has_elem(&rt, "adv-inbox-body"));
+    assert!(has_elem(&rt, "adv-inbox-search-limit"));
+    assert!(!has_elem(&rt, "adv-inbox-save"));
+    assert!(!has_elem(&rt, "adv-inbox-reset"));
     rt.update(|st, _| {
         st.tuning_inputs.search_result_limit = TextEdit::new("150");
+        st.save_inbox_advanced_tuning(false);
     });
-    tap(&mut rt, "adv-inbox-save");
     assert_eq!(store.get_tuning().unwrap().search_result_limit, 150);
-    tap(&mut rt, "adv-inbox-reset");
+    rt.update(|st, _| {
+        st.tuning_inputs.sync_inbox(&TuningSettings::default());
+        st.save_inbox_advanced_tuning(false);
+    });
     assert_eq!(store.get_tuning().unwrap(), TuningSettings::default());
 
     // Search routes tuning terms to their redesigned Settings tabs.
@@ -364,7 +368,7 @@ async fn remote_mode_syncs_server_and_sources_tuning_and_proposal_sync_respects_
     s.tuning_inputs.discovery_poll_max_secs = TextEdit::new("50");
     s.tuning_inputs.coverage_gap_outage_mins = TextEdit::new("9");
     s.tuning_inputs.coverage_gap_min_listings = TextEdit::new("14");
-    s.save_server_advanced_tuning();
+    s.save_server_advanced_tuning(true);
 
     let mut rt = Runtime::new(s, view, (1280.0, 820.0), Env::new(true, 1.0));
     for _ in 0..40 {
@@ -396,7 +400,7 @@ async fn remote_mode_syncs_server_and_sources_tuning_and_proposal_sync_respects_
         st.tuning_inputs.tracked_warning_cap = TextEdit::new("12");
         st.tuning_inputs.tracked_active_cap = TextEdit::new("18");
         st.tuning_inputs.tracked_manual_check_cooldown_secs = TextEdit::new("25");
-        st.save_tracked_tuning();
+        st.save_tracked_tuning(true);
     });
     for _ in 0..40 {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -483,59 +487,59 @@ fn collapsed_advanced_sections_keep_element_count_and_frame_cost_minimal() {
             None,
             SettingsTab::Server,
             "adv-server-toggle",
-            "adv-server-body",
+            "adv-server-poll-min",
         ),
         (
             Some(Platform::Mostaql),
             SettingsTab::Platforms,
             "adv-platform-toggle",
-            "adv-platform-body",
+            "adv-plat-mostaql-pages",
         ),
         (
             None,
             SettingsTab::Providers,
             "adv-providers-toggle",
-            "adv-providers-body",
+            "adv-providers-gemini-timeout",
         ),
         (
             None,
             SettingsTab::Bridge,
             "adv-bridge-toggle",
-            "adv-bridge-body",
+            "adv-bridge-prompt-cap",
         ),
         (
             None,
             SettingsTab::Drafting,
             "adv-drafting-toggle",
-            "adv-drafting-body",
+            "adv-drafting-linter-min",
         ),
         (
             None,
             SettingsTab::General,
             "adv-general-toggle",
-            "adv-general-body",
+            "adv-general-note-debounce",
         ),
         (
             None,
             SettingsTab::Appearance,
             "adv-appearance-toggle",
-            "adv-appearance-body",
+            "adv-appearance-toast-secs",
         ),
         (
             None,
             SettingsTab::Inbox,
             "adv-inbox-toggle",
-            "adv-inbox-body",
+            "adv-inbox-search-limit",
         ),
         (
             None,
             SettingsTab::About,
             "adv-about-toggle",
-            "adv-about-body",
+            "updates-server-url-input",
         ),
     ];
 
-    for (scope, tab, toggle, body) in tabs {
+    for (scope, tab, toggle, field) in tabs {
         let (scope, tab) = (*scope, *tab);
         rt.update(move |st, _| {
             if scope.is_some() {
@@ -553,10 +557,10 @@ fn collapsed_advanced_sections_keep_element_count_and_frame_cost_minimal() {
             rt.frame(1.0 / 60.0);
         }
         let collapsed_us = t0.elapsed().as_micros() / 20;
-        assert!(!has_elem(&rt, body));
+        assert!(!has_elem(&rt, field));
 
         tap(&mut rt, toggle);
-        assert!(has_elem(&rt, body));
+        assert!(has_elem(&rt, field));
         let expanded_count = rt.elements().len();
         let t1 = std::time::Instant::now();
         for _ in 0..20 {
@@ -565,7 +569,7 @@ fn collapsed_advanced_sections_keep_element_count_and_frame_cost_minimal() {
         let expanded_us = t1.elapsed().as_micros() / 20;
         assert!(
             expanded_count > collapsed_count,
-            "expanding {tab:?} should mount its Advanced card"
+            "expanding {tab:?} should mount its Advanced rows"
         );
         eprintln!(
             "ADV_BENCH tab={tab:?} collapsed_nodes={collapsed_count} expanded_nodes={expanded_count} delta_nodes={} collapsed_us={collapsed_us} expanded_us={expanded_us}",
@@ -573,6 +577,6 @@ fn collapsed_advanced_sections_keep_element_count_and_frame_cost_minimal() {
         );
 
         tap(&mut rt, toggle);
-        assert!(!has_elem(&rt, body));
+        assert!(!has_elem(&rt, field));
     }
 }

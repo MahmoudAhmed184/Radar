@@ -539,8 +539,8 @@ fn detect_ui_buttons_confirmation_flow_and_non_overwrite_guards() {
     state.open_settings(SettingsTab::Profile);
 
     assert!(SettingsTab::Profile.matches_search("detect"));
-    assert!(SettingsTab::Drafting.matches_search("detect"));
-    assert!(SettingsTab::Prefill.matches_search("detect"));
+    assert!(!SettingsTab::Drafting.matches_search("detect"));
+    assert!(!SettingsTab::Prefill.matches_search("detect"));
 
     let env = Env {
         system_dark: true,
@@ -550,21 +550,25 @@ fn detect_ui_buttons_confirmation_flow_and_non_overwrite_guards() {
     rt.poll = Some(poll);
     rt.frame(0.0);
 
-    assert!(has_elem(&rt, "detect-profile-scoring-btn"));
+    assert!(has_elem(&rt, "detect-profile-btn"));
     rt.update(|st, _| st.request_switch_settings_tab(SettingsTab::Drafting));
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);
     }
-    assert!(has_elem(&rt, "detect-profile-drafting-btn"));
+    assert!(!has_elem(&rt, "detect-profile-drafting-btn"));
     rt.update(|st, _| st.request_switch_settings_tab(SettingsTab::Prefill));
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);
     }
-    assert!(has_elem(&rt, "detect-profile-prefill-btn"));
+    assert!(!has_elem(&rt, "detect-profile-prefill-btn"));
 
-    // Trigger detection from Prefill button and wait for async completion.
+    // Return to Profile, trigger detection from Connected accounts, and wait for completion.
+    rt.update(|st, _| st.request_switch_settings_tab(SettingsTab::Profile));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
     // Note: `tap` advances 4 frames, so the mocked in-memory fetch may finish before `tap` returns.
-    tap(&mut rt, "detect-profile-prefill-btn");
+    tap(&mut rt, "detect-profile-btn");
     assert!(
         rt.state.profile_detect_in_flight || rt.state.profile_detect_dialog.is_some(),
         "expected detection in flight or dialog open; toasts={:?}",
@@ -627,7 +631,7 @@ fn detect_ui_buttons_confirmation_flow_and_non_overwrite_guards() {
     );
 
     // Re-open by re-triggering, then apply selected and verify non-destructive merge.
-    tap(&mut rt, "detect-profile-prefill-btn");
+    tap(&mut rt, "detect-profile-btn");
     for _ in 0..100 {
         std::thread::sleep(std::time::Duration::from_millis(20));
         rt.frame(0.02);
@@ -637,7 +641,7 @@ fn detect_ui_buttons_confirmation_flow_and_non_overwrite_guards() {
     }
     assert!(
         rt.state.profile_detect_dialog.is_some(),
-        "expected review dialog to reopen after tapping detect-profile-prefill-btn"
+        "expected review dialog to reopen after tapping detect-profile-btn"
     );
     tap(&mut rt, "profile-detect-apply-btn");
     assert!(rt.state.profile_detect_dialog.is_none());

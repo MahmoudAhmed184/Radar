@@ -308,7 +308,6 @@ async fn appearance_inbox_analytics_and_prefill_settings_persist_and_apply_live(
     for key in [
         "settings-start-minimized-toggle",
         "settings-preferred-browser-input",
-        "settings-preferred-browser-save-btn",
     ] {
         assert!(has_key(&gen_els, key), "missing {key} in General tab");
     }

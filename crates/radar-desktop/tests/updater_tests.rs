@@ -1163,19 +1163,17 @@ fn headless_settings_updates_controls_render_validate_persist_and_suppress_backg
     }
     assert!(!has(&rt, "updates-progress-bar"));
     assert!(!has(&rt, "updates-restart-btn"));
-    assert!(!has(&rt, "adv-about-body"));
+    assert!(!has(&rt, "updates-server-url-input"));
 
-    // Expand Advanced to edit the custom update server URL override.
+    // Expand Advanced to edit the custom update server URL override (auto-saved, no Save/Clear buttons).
     rt.click("adv-about-toggle");
     rt.frame(1.0 / 60.0);
-    for key in [
-        "adv-about-body",
-        "updates-server-url-input",
-        "updates-server-url-save-btn",
-        "updates-server-url-clear-btn",
-    ] {
-        assert!(has(&rt, key), "missing advanced update control '{key}'");
-    }
+    assert!(
+        has(&rt, "updates-server-url-input"),
+        "missing advanced update control 'updates-server-url-input'"
+    );
+    assert!(!has(&rt, "updates-server-url-save-btn"));
+    assert!(!has(&rt, "updates-server-url-clear-btn"));
 
     // Toggle channel to Beta and auto-check off -> persists to DesktopStore.
     rt.update(|st, _| {
@@ -1196,10 +1194,10 @@ fn headless_settings_updates_controls_render_validate_persist_and_suppress_backg
     assert!(rt.state.update_server_url_error.is_some());
     assert_eq!(store.get_sync_state().unwrap().update_server_url, "");
 
-    // Valid custom update server URL saves, normalizes trailing slash, and shows Clear button.
+    // Valid custom update server URL auto-saves and normalizes trailing slash.
     rt.update(|st, _| {
         st.update_server_url_input = TextEdit::new("https://updates.radar.dev/");
-        st.save_update_server_url();
+        st.auto_save_update_server_url();
     });
     rt.frame(1.0 / 60.0);
     assert!(rt.state.update_server_url_error.is_none());
@@ -1207,7 +1205,6 @@ fn headless_settings_updates_controls_render_validate_persist_and_suppress_backg
         store.get_sync_state().unwrap().update_server_url,
         "https://updates.radar.dev"
     );
-    assert!(has(&rt, "updates-server-url-clear-btn"));
 
     // Downloading state renders progress bar and release notes preview with non-zero dimensions.
     rt.update(|st, _| {
@@ -1246,8 +1243,11 @@ fn headless_settings_updates_controls_render_validate_persist_and_suppress_backg
     assert!(has(&rt, "updates-restart-btn"));
     assert!(has(&rt, "updates-release-notes"));
 
-    // Clear custom update server URL reverts cleanly to empty string.
-    rt.update(|st, _| st.clear_update_server_url());
+    // Clearing custom update server URL input auto-saves back to empty string.
+    rt.update(|st, _| {
+        st.update_server_url_input = TextEdit::new("");
+        st.auto_save_update_server_url();
+    });
     rt.frame(1.0 / 60.0);
     assert_eq!(store.get_sync_state().unwrap().update_server_url, "");
 

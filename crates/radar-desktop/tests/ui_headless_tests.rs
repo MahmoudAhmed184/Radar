@@ -2912,9 +2912,10 @@ fn settings_server_browser_fallback_card_visibility_controls_validation_and_env_
     assert!(has_elem(&rt, "moli-process-timeout-input"));
     assert!(!has_elem(&rt, "moli-env-override-notice"));
 
-    // Missing binary displays install instructions.
+    // Missing binary displays install instructions (auto-saved without Save button).
     rt.state.moli_path_input = TextEdit::new("/nonexistent/radar-test-moli");
-    tap(&mut rt, "moli-path-save-btn");
+    rt.update(|st, _| st.auto_save_moli_settings());
+    rt.frame(1.0 / 60.0);
     assert!(has_elem(&rt, "moli-install-instructions"));
     assert!(
         text_inside(&rt, "moli-resolved-status").contains("not found"),
@@ -2922,16 +2923,18 @@ fn settings_server_browser_fallback_card_visibility_controls_validation_and_env_
         text_inside(&rt, "moli-resolved-status")
     );
 
-    // Reject invalid timeout bounds / ordering.
+    // Reject invalid timeout bounds / ordering on explicit submit.
     rt.state.moli_readiness_timeout_input = TextEdit::new("50");
     rt.state.moli_process_timeout_input = TextEdit::new("20");
-    tap(&mut rt, "moli-timeouts-save-btn");
+    rt.update(|st, _| st.save_moli_settings());
+    rt.frame(1.0 / 60.0);
     assert!(rt.state.moli_timeout_error.is_some());
 
-    // Valid timeout save clears the error.
+    // Valid timeout auto-saves and clears the error.
     rt.state.moli_readiness_timeout_input = TextEdit::new("15");
     rt.state.moli_process_timeout_input = TextEdit::new("25");
-    tap(&mut rt, "moli-timeouts-save-btn");
+    rt.update(|st, _| st.auto_save_moli_settings());
+    rt.frame(1.0 / 60.0);
     assert!(rt.state.moli_timeout_error.is_none());
 
     // Toggling off disables status and hides install instructions.
@@ -3092,9 +3095,12 @@ fn sources_shows_local_cairo_wait_window_and_settings_sync_tray_menu() {
         sink.tray_syncs.lock().unwrap().last().copied(),
         Some((MonitoringMode::Local, false, false))
     );
-    rt.state.local_start_input = TextEdit::new("09:00");
-    rt.state.local_end_input = TextEdit::new("21:00");
-    tap(&mut rt, "local-window-save");
+    rt.update(|st, _| {
+        st.local_start_input = TextEdit::new("09:00");
+        st.local_end_input = TextEdit::new("21:00");
+        st.auto_save_local_window();
+    });
+    rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.synced_local_window(), ("09:00", "21:00"));
 
     // Navigate to Platforms -> Mostaql while outside the 09:00..21:00 Cairo window -> shows waiting copy.
@@ -3242,20 +3248,20 @@ fn settings_server_proxy_card_controls_validation_and_keyring_auth() {
     assert!(has_elem(&rt, "proxy-row-username"));
     assert!(has_elem(&rt, "proxy-row-password"));
 
-    // Embedded credentials in the URL field are rejected with an inline error.
+    // Embedded credentials in the URL field are rejected with an inline error on submit.
     rt.state.proxy_url_input = TextEdit::new("http://alice:hunter2@proxy.example.com:8080");
+    rt.update(|st, _| st.save_proxy_settings());
     rt.frame(1.0 / 60.0);
-    tap(&mut rt, "proxy-url-save-btn");
     assert!(rt.state.proxy_url_error.is_some());
     assert_eq!(
         store.get_sync_state().unwrap().proxy_mode,
         ProxyMode::System
     );
 
-    // Valid SOCKS5h URL saves cleanly and reloads live transport + moli.
+    // Valid SOCKS5h URL auto-saves cleanly and reloads live transport + moli.
     rt.state.proxy_url_input = TextEdit::new("socks5h://127.0.0.1:1080");
+    rt.update(|st, _| st.auto_save_proxy_url());
     rt.frame(1.0 / 60.0);
-    tap(&mut rt, "proxy-url-save-btn");
     assert!(rt.state.proxy_url_error.is_none());
     assert_eq!(
         store.get_sync_state().unwrap().proxy_mode,

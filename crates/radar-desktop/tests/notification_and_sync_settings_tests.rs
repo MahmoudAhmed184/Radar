@@ -372,7 +372,6 @@ fn settings_notifications_and_connections_ui_controls_validate_persist_and_signa
         "notif-sound-toggle",
         "notif-tray-badge-toggle",
         "notif-batch-threshold-input",
-        "notif-batch-threshold-save-btn",
         "notif-click-action-seg",
         "notif-click-open-window",
         "notif-click-open-url",
@@ -425,9 +424,7 @@ fn settings_notifications_and_connections_ui_controls_validate_persist_and_signa
     for key in [
         "proposal-auto-sync-toggle",
         "proposal-auto-sync-interval-input",
-        "proposal-auto-sync-interval-save-btn",
         "proposal-post-prefill-delay-input",
-        "proposal-post-prefill-delay-save-btn",
     ] {
         assert!(
             rt.elements()
