@@ -4,9 +4,8 @@ use chrono::{Duration, Utc};
 use radar_core::{
     ApplyAuditEntry, ApplyDecisionKind, ApplyDecisionRecord, ApplyPolicy, ClientMetrics,
     DraftStatus, ExecutionMode, FreelancerProfile, GeminiLlmClient, LinterFlag, PREFILL_TTL_SECS,
-    Platform, PrefillRequest, ProposalDraft, ScoreTier, compute_prefill_numbers,
-    compute_weighted_score, generate_uuid_v4, lint_proposal_draft_with_min_chars, score_job_static,
-    truncate_utc_secs,
+    Platform, PrefillRequest, ProposalDraft, ScoreTier, compute_weighted_score, generate_uuid_v4,
+    lint_proposal_draft_with_min_chars, score_job_static, truncate_utc_secs,
 };
 use radar_storage::DraftSaveOutcome;
 use rune::TextEdit;
@@ -934,7 +933,9 @@ impl AppState {
             && self.ai_settings.scoring.mode.uses_gemini_api()
             && !self.ai_settings.gemini_privacy_confirmed
         {
-            self.pending_scoring_job = Some(job_id);
+            self.pending_gemini_privacy_action = Some(
+                crate::ui::state::PendingGeminiPrivacyAction::ScoreJob(job_id),
+            );
             self.gemini_privacy_dialog_open = true;
             return;
         }
@@ -1121,12 +1122,19 @@ impl AppState {
             .map(|e| e.now_utc())
             .unwrap_or_else(Utc::now);
         let request_id = generate_uuid_v4();
-        let form_limits = self.form_limits_for_job(&job.job);
-        let mut req = match PrefillRequest::build(
+        let resolved = self.resolve_apply_settings_for_job(&job);
+        let historical_stats = self.historical_duration_stats_for_job(&job.job);
+        let saved_ai_estimate = self.job_estimates.get(&job.id);
+        let estimate_input = radar_core::DeliveryEstimateInput {
+            pricing: resolved.pricing_config(),
+            form_limits: self.form_limits_for_job(&job.job),
+            historical_stats: historical_stats.as_ref(),
+            saved_ai_estimate,
+        };
+        let mut req = match PrefillRequest::build_with_estimate(
             &job.job,
             &draft.draft_text,
-            self.prefill_settings,
-            form_limits,
+            &estimate_input,
             now,
             request_id.clone(),
         ) {
@@ -1137,16 +1145,13 @@ impl AppState {
             }
         };
 
-        // Respect validated draft-level suggested bid/days if set; else use #32 computed values.
-        let computed = compute_prefill_numbers(&job.job, self.prefill_settings, form_limits);
-        req.amount = draft
-            .suggested_bid
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .or_else(|| computed.bid_usd.map(|v| v as f64));
-        req.delivery_days = draft
-            .suggested_days
-            .filter(|d| *d > 0)
-            .or(computed.delivery_days);
+        // Respect validated draft-level suggested bid/days if set.
+        if let Some(bid) = draft.suggested_bid.filter(|v| v.is_finite() && *v > 0.0) {
+            req.amount = Some(bid);
+        }
+        if let Some(days) = draft.suggested_days.filter(|d| *d > 0) {
+            req.delivery_days = Some(days);
+        }
 
         let expires_at = truncate_utc_secs(now) + Duration::seconds(PREFILL_TTL_SECS);
         if let Some(d) = self.all_drafts.iter_mut().find(|d| d.id == draft_id) {
@@ -1164,7 +1169,7 @@ impl AppState {
             req,
             Some(job.id),
             Some(draft_id),
-            false,
+            true,
             "Sending draft to browser for prefill…",
         );
     }

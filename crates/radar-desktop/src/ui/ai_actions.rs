@@ -1064,6 +1064,12 @@ impl AppState {
         }
 
         // Direct Gemini API mode.
+        if !self.ai_settings.gemini_privacy_confirmed {
+            self.pending_gemini_privacy_action =
+                Some(crate::ui::state::PendingGeminiPrivacyAction::ComposerGenerate);
+            self.gemini_privacy_dialog_open = true;
+            return;
+        }
         let api_key = self.secrets.read_gemini_api_key().ok().flatten();
         let Some(api_key) = api_key.filter(|k| !k.trim().is_empty()) else {
             self.push_toast(
@@ -1880,7 +1886,8 @@ impl AppState {
             return;
         }
         if !self.ai_settings.gemini_privacy_confirmed {
-            self.pending_gemini_key_save = Some(key);
+            self.pending_gemini_privacy_action =
+                Some(crate::ui::state::PendingGeminiPrivacyAction::SaveKey(key));
             self.gemini_privacy_dialog_open = true;
             return;
         }
@@ -1893,26 +1900,30 @@ impl AppState {
         if let Some(engine) = &self.engine {
             let _ = engine.store.update_ai_settings(&self.ai_settings);
         }
-        if let Some(key) = self.pending_gemini_key_save.take() {
-            self.commit_gemini_api_key(&key);
-        }
-        if let Some(job_id) = self.pending_offer_ai_estimate.take() {
-            self.start_job_offer_ai_estimate(job_id);
-        }
-        if let Some(job_id) = self.pending_ai_prefill.take() {
-            self.start_ai_generate_and_prefill(job_id, false);
-        }
-        if let Some(job_id) = self.pending_scoring_job.take() {
-            self.start_score_job_now(job_id);
+        if let Some(pending) = self.pending_gemini_privacy_action.take() {
+            match pending {
+                crate::ui::state::PendingGeminiPrivacyAction::SaveKey(key) => {
+                    self.commit_gemini_api_key(&key);
+                }
+                crate::ui::state::PendingGeminiPrivacyAction::OfferEstimate(job_id) => {
+                    self.start_job_offer_ai_estimate(job_id);
+                }
+                crate::ui::state::PendingGeminiPrivacyAction::AiPrefill(job_id) => {
+                    self.start_ai_generate_and_prefill(job_id, false);
+                }
+                crate::ui::state::PendingGeminiPrivacyAction::ScoreJob(job_id) => {
+                    self.start_score_job_now(job_id);
+                }
+                crate::ui::state::PendingGeminiPrivacyAction::ComposerGenerate => {
+                    self.run_composer_generate();
+                }
+            }
         }
     }
 
     pub fn cancel_gemini_privacy_dialog(&mut self) {
         self.gemini_privacy_dialog_open = false;
-        self.pending_gemini_key_save = None;
-        self.pending_offer_ai_estimate = None;
-        self.pending_ai_prefill = None;
-        self.pending_scoring_job = None;
+        self.pending_gemini_privacy_action = None;
     }
 
     fn commit_gemini_api_key(&mut self, key: &str) {

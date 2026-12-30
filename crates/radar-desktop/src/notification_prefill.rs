@@ -59,8 +59,12 @@ pub enum NotificationPrefillOutcome {
     /// Caller raises Radar directly to Composer for this job without running any background AI call.
     OpenComposer { job_id: i64, job_key: String },
     /// No saved draft existed and the resolved Apply Rule / default action is
-    /// `ai_generate_and_prefill`. Caller runs non-blocking AI generation + prefill with the
-    /// resolved Apply Rules stack (`#165`).
+    /// `ai_generate_and_prefill`, but Direct Gemini privacy consent has not been confirmed yet.
+    /// Caller raises Radar onto the job and opens the privacy confirmation dialog (`#165`).
+    NeedsGeminiPrivacy { job_id: i64, job_key: String },
+    /// No saved draft existed and the resolved Apply Rule / default action is
+    /// `ai_generate_and_prefill`. Caller runs non-blocking AI generation + prefill off the UI
+    /// thread with the resolved Apply Rules stack without raising Radar (`#165`).
     AiGenerateAndPrefill { job_id: i64, job_key: String },
     /// No draft or default template existed; marked read, refreshed badge, opened job URL directly.
     NoProposalOpenedBrowser { job_id: i64, job_url: String },
@@ -386,10 +390,23 @@ pub fn handle_notification_prefill(
             job_key: job.job.composite_key(),
         };
     } else if resolved.apply_action.value == ApplyAction::AiGenerateAndPrefill {
+        let ai_settings = deps.store.get_ai_settings().unwrap_or_default();
+        if ai_settings.drafting.normalized_mode() == radar_core::ExecutionMode::DirectApi
+            && !ai_settings.gemini_privacy_confirmed
+        {
+            tracing::info!(
+                job_key = %job_key,
+                "notification Prefill resolved to ai_generate_and_prefill, awaiting Gemini privacy consent"
+            );
+            return NotificationPrefillOutcome::NeedsGeminiPrivacy {
+                job_id: job.id,
+                job_key: job.job.composite_key(),
+            };
+        }
         tracing::info!(
             job_key = %job_key,
             summary = %resolved.summary_all(),
-            "notification Prefill resolved to ai_generate_and_prefill; launching background AI generation & prefill"
+            "notification Prefill resolved to ai_generate_and_prefill; launching off-UI AI generation & prefill"
         );
         return NotificationPrefillOutcome::AiGenerateAndPrefill {
             job_id: job.id,

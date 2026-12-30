@@ -1482,7 +1482,7 @@ pub fn build_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 )
                 .child(
                     Field::new()
-                        .label("Writing persona (Composer)")
+                        .label("Writing persona (AI / Composer)")
                         .control(persona_select)
                         .build(k),
                 ),
@@ -1494,13 +1494,13 @@ pub fn build_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .gap(10.0)
                 .child(
                     Field::new()
-                        .label("System prompt (Composer)")
+                        .label("System prompt (AI / Composer)")
                         .control(sys_select)
                         .build(k),
                 )
                 .child(
                     Field::new()
-                        .label("Prompt template (Composer)")
+                        .label("Prompt template (AI / Composer)")
                         .control(ptpl_select)
                         .build(k),
                 ),
