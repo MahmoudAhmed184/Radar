@@ -93,6 +93,7 @@ export interface Env {
   OIDC_AUDIENCE?: string;
   OIDC_JWKS_URL?: string;
   ALLOWED_GITHUB_REF_PREFIX?: string;
+  ALLOWED_GITHUB_BETA_REFS?: string;
   ALLOWED_GITHUB_WORKFLOW_REF?: string;
   ADMIN_TOKEN?: string;
   ED25519_PUBLIC_KEYS?: string;

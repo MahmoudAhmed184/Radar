@@ -448,6 +448,127 @@ describe("services/update Cloudflare Worker + D1 update service", () => {
     );
     expect(rotatedRes.status).toBe(201);
     expect(jwksFetchCount).toBe(2);
+
+    // Nightly/scheduled publish from refs/heads/main is allowed ONLY for beta when configured.
+    const betaEnv: Env = {
+      ...env,
+      ALLOWED_GITHUB_BETA_REFS: "refs/heads/main",
+    };
+    const mainJwt = signOidcJwt(
+      rsaKey2.privateKey,
+      { alg: "RS256", kid: rsaKey2.kid, typ: "JWT" },
+      {
+        iss: GITHUB_OIDC_ISSUER,
+        aud: "https://updates.radar.dev",
+        sub: "repo:MahmoudAhmed184/Radar:ref:refs/heads/main",
+        repository: "MahmoudAhmed184/Radar",
+        ref: "refs/heads/main",
+        run_id: "99887799",
+        job_workflow_ref: "MahmoudAhmed184/Radar/.github/workflows/release.yml@refs/heads/main",
+        exp: nowSec + 300,
+        iat: nowSec - 5,
+      },
+    );
+    const nightlyManifest = await buildFixtureManifest(
+      edKey.seedHex,
+      "0.8.0-nightly.20261230",
+      3,
+      "beta",
+    );
+    const mainBetaRes = await app.fetch(
+      new Request("https://updates.radar.dev/api/publish", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${mainJwt}` },
+        body: JSON.stringify({
+          channel: "beta",
+          version: "0.8.0-nightly.20261230",
+          sequence: 3,
+          notes: nightlyManifest.release.notes,
+          targets: nightlyManifest.release.targets,
+          activate: true,
+        }),
+      }),
+      betaEnv,
+    );
+    expect(mainBetaRes.status).toBe(201);
+
+    // refs/heads/main MUST NOT publish to stable channel -> 403 Forbidden.
+    const mainStableRes = await app.fetch(
+      new Request("https://updates.radar.dev/api/publish", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${mainJwt}` },
+        body: JSON.stringify({
+          channel: "stable",
+          version: "0.8.0",
+          sequence: 4,
+          notes: manifest2.release.notes,
+          targets: manifest2.release.targets,
+          activate: true,
+        }),
+      }),
+      betaEnv,
+    );
+    expect(mainStableRes.status).toBe(403);
+
+    // Non-allowlisted branch ref is rejected even for beta -> 401 Unauthorized.
+    const featureJwt = signOidcJwt(
+      rsaKey2.privateKey,
+      { alg: "RS256", kid: rsaKey2.kid, typ: "JWT" },
+      {
+        iss: GITHUB_OIDC_ISSUER,
+        aud: "https://updates.radar.dev",
+        sub: "repo:MahmoudAhmed184/Radar:ref:refs/heads/feature",
+        repository: "MahmoudAhmed184/Radar",
+        ref: "refs/heads/feature",
+        job_workflow_ref: "MahmoudAhmed184/Radar/.github/workflows/release.yml@refs/heads/feature",
+        exp: nowSec + 300,
+        iat: nowSec - 5,
+      },
+    );
+    const featureBetaRes = await app.fetch(
+      new Request("https://updates.radar.dev/api/publish", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${featureJwt}` },
+        body: JSON.stringify({
+          channel: "beta",
+          version: "0.8.0-nightly.20261230",
+          sequence: 5,
+          targets: nightlyManifest.release.targets,
+        }),
+      }),
+      betaEnv,
+    );
+    expect(featureBetaRes.status).toBe(401);
+
+    // Non-release workflow on refs/heads/main is rejected -> 401 Unauthorized.
+    const wrongWfJwt = signOidcJwt(
+      rsaKey2.privateKey,
+      { alg: "RS256", kid: rsaKey2.kid, typ: "JWT" },
+      {
+        iss: GITHUB_OIDC_ISSUER,
+        aud: "https://updates.radar.dev",
+        sub: "repo:MahmoudAhmed184/Radar:ref:refs/heads/main",
+        repository: "MahmoudAhmed184/Radar",
+        ref: "refs/heads/main",
+        job_workflow_ref: "MahmoudAhmed184/Radar/.github/workflows/ci.yml@refs/heads/main",
+        exp: nowSec + 300,
+        iat: nowSec - 5,
+      },
+    );
+    const wrongWfRes = await app.fetch(
+      new Request("https://updates.radar.dev/api/publish", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${wrongWfJwt}` },
+        body: JSON.stringify({
+          channel: "beta",
+          version: "0.8.0-nightly.20261230",
+          sequence: 6,
+          targets: nightlyManifest.release.targets,
+        }),
+      }),
+      betaEnv,
+    );
+    expect(wrongWfRes.status).toBe(401);
   });
 
   it("exposes protected /admin/{activate,minimum,rollout} endpoints supporting instant rollout, minimum enforcement, and rollback", async () => {

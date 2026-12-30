@@ -657,6 +657,10 @@ async function handlePublish(
   const expectedRepository = (env.GITHUB_REPOSITORY ?? "MahmoudAhmed184/Radar").trim();
   const expectedAudience = (env.OIDC_AUDIENCE ?? "https://updates.radar.dev").trim();
   const allowedRefPrefix = (env.ALLOWED_GITHUB_REF_PREFIX ?? "refs/tags/v").trim();
+  const allowedBetaRefs = (env.ALLOWED_GITHUB_BETA_REFS ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
   const allowedWorkflowRefPrefix = env.ALLOWED_GITHUB_WORKFLOW_REF?.trim() || undefined;
 
   let claims;
@@ -666,6 +670,7 @@ async function handlePublish(
       expectedAudience,
       jwksUrl: env.OIDC_JWKS_URL,
       allowedRefPrefix,
+      allowedBetaRefs,
       allowedWorkflowRefPrefix,
       fetchFn: deps.fetchFn,
       nowSeconds: deps.nowSeconds,
@@ -692,6 +697,32 @@ async function handlePublish(
   try {
     const raw = await readJsonBody<unknown>(request);
     input = validatePublishPayload(raw);
+  } catch (err) {
+    logger.log({
+      event: "publish_rejected",
+      route: "/api/publish",
+      status: 400,
+      error_code: "invalid_payload",
+    });
+    return jsonResponse(400, {
+      error: err instanceof Error ? err.message : "Invalid publish payload",
+    });
+  }
+
+  if (!claims.ref.startsWith(allowedRefPrefix) && input.channel !== "beta") {
+    logger.log({
+      event: "publish_rejected",
+      route: "/api/publish",
+      channel: input.channel,
+      status: 403,
+      error_code: "ref_channel_mismatch",
+    });
+    return jsonResponse(403, {
+      error: `OIDC ref '${claims.ref}' is only authorized to publish 'beta' channel releases`,
+    });
+  }
+
+  try {
     await verifyPublishedSignaturesIfConfigured(input, env);
   } catch (err) {
     logger.log({

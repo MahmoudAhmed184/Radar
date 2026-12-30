@@ -8,6 +8,7 @@ export interface GitHubOidcConfig {
   expectedAudience: string;
   jwksUrl?: string;
   allowedRefPrefix?: string;
+  allowedBetaRefs?: string[];
   allowedWorkflowRefPrefix?: string;
   clockSkewSeconds?: number;
   nowSeconds?: () => number;
@@ -247,7 +248,11 @@ function validateClaims(
 
   const ref = payload.ref;
   const allowedRefPrefix = config.allowedRefPrefix ?? "refs/tags/v";
-  if (typeof ref !== "string" || !ref.startsWith(allowedRefPrefix)) {
+  const allowedBetaRefs = config.allowedBetaRefs ?? [];
+  const refAllowed =
+    typeof ref === "string" &&
+    (ref.startsWith(allowedRefPrefix) || allowedBetaRefs.includes(ref));
+  if (!refAllowed) {
     throw new OidcAuthError(
       "ref_not_allowed",
       `OIDC ref '${String(ref)}' does not match required prefix '${allowedRefPrefix}'`,
