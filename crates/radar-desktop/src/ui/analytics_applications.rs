@@ -216,17 +216,41 @@ fn stacked_outcome_bar(r: &OutcomeBreakdownRow, height: f32, k: &Kit) -> El {
     track
 }
 
+fn card_empty(
+    key: &'static str,
+    glyph: &'static rune::Icon,
+    title: &'static str,
+    description: &'static str,
+    min_h: f32,
+    compact: bool,
+    k: &Kit,
+) -> El {
+    if compact {
+        panel_empty(key, glyph, title, description, min_h, k)
+    } else {
+        el().w_full()
+            .grow(1.0)
+            .min_h(min_h)
+            .min_w(0.0)
+            .child(empty_state(key, glyph, title, description, k))
+    }
+}
+
 fn distribution_rows(
     key: &'static str,
     buckets: &[(String, u64)],
     total: u64,
     label_width: f32,
     accent_peak: Color,
+    stretch: bool,
     k: &Kit,
 ) -> El {
     let max_count = buckets.iter().map(|(_, c)| *c).max().unwrap_or(0);
     let unique_peak = max_count > 0 && buckets.iter().filter(|(_, c)| *c == max_count).count() == 1;
     let mut list = col().key(key).w_full().min_w(0.0).gap(8.0);
+    if stretch {
+        list = list.grow(1.0).justify_between();
+    }
     for (label, count) in buckets {
         let is_peak = unique_peak && *count == max_count;
         let has_val = *count > 0;
@@ -406,28 +430,15 @@ fn build_outcomes_panel(apps: &ApplicationsAnalyticsReport, compact: bool, k: &K
     );
 
     let body = if total == 0 {
-        if compact {
-            panel_empty(
-                "analytics-apps-outcomes-empty",
-                &ic::FILE_DOCUMENT,
-                "No proposals in this range",
-                "Submit or sync proposals, or widen the date range and platform filters.",
-                160.0,
-                k,
-            )
-        } else {
-            el().w_full()
-                .grow(1.0)
-                .min_h(160.0)
-                .min_w(0.0)
-                .child(empty_state(
-                    "analytics-apps-outcomes-empty",
-                    &ic::FILE_DOCUMENT,
-                    "No proposals in this range",
-                    "Submit or sync proposals, or widen the date range and platform filters.",
-                    k,
-                ))
-        }
+        card_empty(
+            "analytics-apps-outcomes-empty",
+            &ic::FILE_DOCUMENT,
+            "No proposals in this range",
+            "Submit or sync proposals, or widen the date range and platform filters.",
+            160.0,
+            compact,
+            k,
+        )
     } else {
         let mut overview_bar = row()
             .w_full()
@@ -446,6 +457,9 @@ fn build_outcomes_panel(apps: &ApplicationsAnalyticsReport, compact: bool, k: &K
         }
 
         let mut rows = col().w_full().min_w(0.0).gap(8.0);
+        if !compact {
+            rows = rows.grow(1.0).justify_between();
+        }
         for item in &apps.results {
             let frac = (item.count as f32 / total.max(1) as f32).clamp(0.0, 1.0);
             let color = result_color(item.bucket, k);
@@ -575,14 +589,18 @@ fn build_outcomes_panel(apps: &ApplicationsAnalyticsReport, compact: bool, k: &K
             ));
         }
 
-        col()
+        let mut body_col = col()
             .w_full()
             .min_w(0.0)
             .gap(16.0)
             .child(overview_bar)
             .child(rows)
             .child(Divider::horizontal().build(k))
-            .child(summary)
+            .child(summary);
+        if !compact {
+            body_col = body_col.grow(1.0);
+        }
+        body_col
     };
 
     let mut inner = col()
@@ -591,13 +609,17 @@ fn build_outcomes_panel(apps: &ApplicationsAnalyticsReport, compact: bool, k: &K
         .gap(16.0)
         .child(header)
         .child(body);
-    if !compact && total == 0 {
+    if !compact {
         inner = inner.grow(1.0);
     }
     apps_card("analytics-apps-panel-outcomes", k, inner)
 }
 
-fn build_draft_funnel_and_quota_panel(apps: &ApplicationsAnalyticsReport, k: &Kit) -> El {
+fn build_draft_funnel_and_quota_panel(
+    apps: &ApplicationsAnalyticsReport,
+    compact: bool,
+    k: &Kit,
+) -> El {
     let df = &apps.draft_funnel;
     let draft_note = if df.total_drafts == 1 {
         "1 draft".to_string()
@@ -627,6 +649,9 @@ fn build_draft_funnel_and_quota_panel(apps: &ApplicationsAnalyticsReport, k: &Ki
     } else {
         let denom = df.total_drafts.max(1) as f32;
         let mut rows = col().w_full().min_w(0.0).gap(8.0);
+        if !compact {
+            rows = rows.grow(1.0).justify_between();
+        }
         for (label, count, color) in draft_stages {
             let has_val = count > 0;
             let pct_str = if df.total_drafts > 0 && has_val {
@@ -684,13 +709,17 @@ fn build_draft_funnel_and_quota_panel(apps: &ApplicationsAnalyticsReport, k: &Ki
                     ),
             );
         }
-        rows.child(
+        let mut funnel_wrap = col().w_full().min_w(0.0).gap(8.0).child(rows).child(
             text(format!("{} sent in range", df.sent_proposals))
                 .font(k.ty.small)
                 .color(k.c.text_faint)
                 .w_full()
                 .wrap(),
-        )
+        );
+        if !compact {
+            funnel_wrap = funnel_wrap.grow(1.0);
+        }
+        funnel_wrap
     };
 
     let mut quota = col()
@@ -830,17 +859,22 @@ fn build_draft_funnel_and_quota_panel(apps: &ApplicationsAnalyticsReport, k: &Ki
         );
     }
 
+    let mut inner = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(16.0)
+        .child(header)
+        .child(funnel_el);
+    if !compact && df.total_drafts == 0 && df.sent_proposals == 0 {
+        inner = inner.child(spacer());
+    }
+    if !compact {
+        inner = inner.grow(1.0);
+    }
     apps_card(
         "analytics-apps-panel-funnel-quota",
         k,
-        col()
-            .w_full()
-            .min_w(0.0)
-            .gap(16.0)
-            .child(header)
-            .child(funnel_el)
-            .child(Divider::horizontal().build(k))
-            .child(quota),
+        inner.child(Divider::horizontal().build(k)).child(quota),
     )
 }
 
@@ -1555,7 +1589,7 @@ fn build_avg_offer_panel(s: &AppState, report: &AnalyticsReport, compact: bool, 
     )
 }
 
-fn build_kafiil_agreed_panel(report: &AnalyticsReport, k: &Kit) -> El {
+fn build_kafiil_agreed_panel(report: &AnalyticsReport, compact: bool, k: &Kit) -> El {
     let ka = &report.applications.kafiil_agreed;
     let header = section_header(
         "Agreed price & duration",
@@ -1565,21 +1599,23 @@ fn build_kafiil_agreed_panel(report: &AnalyticsReport, k: &Kit) -> El {
     );
 
     let body = if !ka.in_scope {
-        panel_empty(
+        card_empty(
             "analytics-apps-kafiil-unsupported",
             &ic::STATUS,
             "Kafiil-only metric",
             "Agreed price and duration are published on Kafiil only.",
             144.0,
+            compact,
             k,
         )
     } else if ka.price_count == 0 && ka.duration_count == 0 {
-        panel_empty(
+        card_empty(
             "analytics-apps-kafiil-empty",
             &ic::STATUS,
             "No completed contracts yet",
             "No completed contract benchmarks recorded in this range.",
             144.0,
+            compact,
             k,
         )
     } else {
@@ -1626,87 +1662,94 @@ fn build_kafiil_agreed_panel(report: &AnalyticsReport, k: &Kit) -> El {
             .map(|m| format!("Your bids {}", fmt_days(m)))
             .unwrap_or_else(|| "No bids yet".to_string());
 
+        let mut price_section = col()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text("Agreed price (USD)")
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base)
+                            .single_line(),
+                    )
+                    .child(spacer())
+                    .child(quiet_meta(my_price, k)),
+            )
+            .child(if let Some(r) = price_range {
+                text(r)
+                    .font(TextStyle::new(11.0, 400.0).lh(16.0).mono())
+                    .color(k.c.text_faint)
+                    .w_full()
+                    .wrap()
+            } else {
+                el().size(0.0, 0.0).a11y_hidden()
+            })
+            .child(distribution_rows(
+                "analytics-apps-kafiil-price-chart",
+                &price_buckets,
+                ka.price_count,
+                72.0,
+                k.c.icon_accent,
+                !compact,
+                k,
+            ));
+        let mut dur_section = col()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text("Agreed duration")
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base)
+                            .single_line(),
+                    )
+                    .child(spacer())
+                    .child(quiet_meta(my_dur, k)),
+            )
+            .child(if let Some(r) = dur_range {
+                text(r)
+                    .font(TextStyle::new(11.0, 400.0).lh(16.0).mono())
+                    .color(k.c.text_faint)
+                    .w_full()
+                    .wrap()
+            } else {
+                el().size(0.0, 0.0).a11y_hidden()
+            })
+            .child(distribution_rows(
+                "analytics-apps-kafiil-duration-chart",
+                &dur_buckets,
+                ka.duration_count,
+                72.0,
+                k.c.icon_accent,
+                !compact,
+                k,
+            ));
+        if !compact {
+            price_section = price_section.grow(1.0);
+            dur_section = dur_section.grow(1.0);
+        }
         let mut content = col()
             .w_full()
             .min_w(0.0)
             .gap(16.0)
-            .child(
-                col()
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(8.0)
-                    .child(
-                        row()
-                            .w_full()
-                            .min_w(0.0)
-                            .gap(8.0)
-                            .center_y()
-                            .child(
-                                text("Agreed price (USD)")
-                                    .font(k.ty.small_medium)
-                                    .color(k.c.text_base)
-                                    .single_line(),
-                            )
-                            .child(spacer())
-                            .child(quiet_meta(my_price, k)),
-                    )
-                    .child(if let Some(r) = price_range {
-                        text(r)
-                            .font(TextStyle::new(11.0, 400.0).lh(16.0).mono())
-                            .color(k.c.text_faint)
-                            .w_full()
-                            .wrap()
-                    } else {
-                        el().size(0.0, 0.0).a11y_hidden()
-                    })
-                    .child(distribution_rows(
-                        "analytics-apps-kafiil-price-chart",
-                        &price_buckets,
-                        ka.price_count,
-                        72.0,
-                        k.c.icon_accent,
-                        k,
-                    )),
-            )
+            .child(price_section)
             .child(Divider::horizontal().build(k))
-            .child(
-                col()
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(8.0)
-                    .child(
-                        row()
-                            .w_full()
-                            .min_w(0.0)
-                            .gap(8.0)
-                            .center_y()
-                            .child(
-                                text("Agreed duration")
-                                    .font(k.ty.small_medium)
-                                    .color(k.c.text_base)
-                                    .single_line(),
-                            )
-                            .child(spacer())
-                            .child(quiet_meta(my_dur, k)),
-                    )
-                    .child(if let Some(r) = dur_range {
-                        text(r)
-                            .font(TextStyle::new(11.0, 400.0).lh(16.0).mono())
-                            .color(k.c.text_faint)
-                            .w_full()
-                            .wrap()
-                    } else {
-                        el().size(0.0, 0.0).a11y_hidden()
-                    })
-                    .child(distribution_rows(
-                        "analytics-apps-kafiil-duration-chart",
-                        &dur_buckets,
-                        ka.duration_count,
-                        72.0,
-                        k.c.icon_accent,
-                        k,
-                    )),
-            );
+            .child(dur_section);
+        if !compact {
+            content = content.grow(1.0);
+        }
         if ka.non_usd_price_skipped > 0 {
             content = content.child(
                 text(format!(
@@ -1720,19 +1763,19 @@ fn build_kafiil_agreed_panel(report: &AnalyticsReport, k: &Kit) -> El {
         content
     };
 
-    apps_card(
-        "analytics-apps-panel-kafiil-agreed",
-        k,
-        col()
-            .w_full()
-            .min_w(0.0)
-            .gap(16.0)
-            .child(header)
-            .child(body),
-    )
+    let mut inner = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(16.0)
+        .child(header)
+        .child(body);
+    if !compact {
+        inner = inner.grow(1.0);
+    }
+    apps_card("analytics-apps-panel-kafiil-agreed", k, inner)
 }
 
-fn build_mostaql_comms_panel(report: &AnalyticsReport, k: &Kit) -> El {
+fn build_mostaql_comms_panel(report: &AnalyticsReport, compact: bool, k: &Kit) -> El {
     let mc = &report.applications.mostaql_comms;
     let header = section_header(
         "Client chat activity",
@@ -1742,21 +1785,23 @@ fn build_mostaql_comms_panel(report: &AnalyticsReport, k: &Kit) -> El {
     );
 
     let body = if !mc.in_scope {
-        panel_empty(
+        card_empty(
             "analytics-apps-comms-unsupported",
             &ic::STATUS,
             "Mostaql-only metric",
             "Client chat activity is tracked on Mostaql only.",
             144.0,
+            compact,
             k,
         )
     } else if mc.jobs_with_metric == 0 && mc.total_tracked_events == 0 {
-        panel_empty(
+        card_empty(
             "analytics-apps-comms-empty",
             &ic::STATUS,
             "No chat activity yet",
             "No Mostaql listings or tracked events in this range report client chats.",
             144.0,
+            compact,
             k,
         )
     } else {
@@ -1807,6 +1852,9 @@ fn build_mostaql_comms_panel(report: &AnalyticsReport, k: &Kit) -> El {
             ));
 
         let mut content = col().w_full().min_w(0.0).gap(16.0).child(stat_row);
+        if !compact {
+            content = content.grow(1.0);
+        }
 
         if mc.jobs_with_metric > 0 {
             let buckets: Vec<(String, u64)> = mc
@@ -1814,25 +1862,30 @@ fn build_mostaql_comms_panel(report: &AnalyticsReport, k: &Kit) -> El {
                 .iter()
                 .map(|b| (b.label.to_string(), b.count))
                 .collect();
-            content = content.child(Divider::horizontal().build(k)).child(
-                col()
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(8.0)
-                    .child(
-                        text("Chats per job")
-                            .font(k.ty.small_medium)
-                            .color(k.c.text_base),
-                    )
-                    .child(distribution_rows(
-                        "analytics-apps-comms-chart",
-                        &buckets,
-                        mc.jobs_with_metric,
-                        48.0,
-                        k.c.icon_accent,
-                        k,
-                    )),
-            );
+            let mut chats_section = col()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(
+                    text("Chats per job")
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base),
+                )
+                .child(distribution_rows(
+                    "analytics-apps-comms-chart",
+                    &buckets,
+                    mc.jobs_with_metric,
+                    48.0,
+                    k.c.icon_accent,
+                    !compact,
+                    k,
+                ));
+            if !compact {
+                chats_section = chats_section.grow(1.0);
+            }
+            content = content
+                .child(Divider::horizontal().build(k))
+                .child(chats_section);
         }
 
         if !mc.activity_by_day.is_empty() {
@@ -1865,16 +1918,16 @@ fn build_mostaql_comms_panel(report: &AnalyticsReport, k: &Kit) -> El {
         content
     };
 
-    apps_card(
-        "analytics-apps-panel-mostaql-comms",
-        k,
-        col()
-            .w_full()
-            .min_w(0.0)
-            .gap(16.0)
-            .child(header)
-            .child(body),
-    )
+    let mut inner = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(16.0)
+        .child(header)
+        .child(body);
+    if !compact {
+        inner = inner.grow(1.0);
+    }
+    apps_card("analytics-apps-panel-mostaql-comms", k, inner)
 }
 
 pub fn view_applications_tab(s: &AppState, report: &AnalyticsReport, compact: bool, k: &Kit) -> El {
@@ -1888,7 +1941,7 @@ pub fn view_applications_tab(s: &AppState, report: &AnalyticsReport, compact: bo
         .child(split_pair(
             build_outcomes_panel(apps, compact, k),
             3.0,
-            build_draft_funnel_and_quota_panel(apps, k),
+            build_draft_funnel_and_quota_panel(apps, compact, k),
             2.0,
             compact,
         ))
@@ -1896,9 +1949,9 @@ pub fn view_applications_tab(s: &AppState, report: &AnalyticsReport, compact: bo
         .child(build_response_speed_panel(s, apps, compact, k))
         .child(build_avg_offer_panel(s, report, compact, k))
         .child(split_pair(
-            build_kafiil_agreed_panel(report, k),
+            build_kafiil_agreed_panel(report, compact, k),
             1.0,
-            build_mostaql_comms_panel(report, k),
+            build_mostaql_comms_panel(report, compact, k),
             1.0,
             compact,
         ))

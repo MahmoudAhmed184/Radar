@@ -316,10 +316,25 @@ fn analytics_applications_breakdowns_and_platform_limited_labels() {
         "analytics-apps-panel-outcomes",
         "analytics-apps-panel-funnel-quota",
     );
+    let outcomes_card = rect_of(&wide_rt, "analytics-apps-panel-outcomes");
+    let outcomes_footer = rect_of(&wide_rt, "analytics-apps-outcomes-footer");
+    let footer_gap =
+        (outcomes_card[1] + outcomes_card[3]) - (outcomes_footer[1] + outcomes_footer[3]);
+    assert!(
+        (footer_gap - 20.0).abs() < 2.0,
+        "outcomes footer not pinned to card padding: gap={footer_gap:.1}"
+    );
     assert_same_height(
         &wide_rt,
         "analytics-apps-panel-kafiil-agreed",
         "analytics-apps-panel-mostaql-comms",
+    );
+    let comms_card = rect_of(&wide_rt, "analytics-apps-panel-mostaql-comms");
+    let comms_chart = rect_of(&wide_rt, "analytics-apps-comms-events-chart");
+    let comms_gap = (comms_card[1] + comms_card[3]) - (comms_chart[1] + comms_chart[3]);
+    assert!(
+        (comms_gap - 20.0).abs() < 2.0,
+        "comms chart not pinned to card padding: gap={comms_gap:.1}"
     );
 
     // Empty Proposal outcomes beside populated Draft funnel & quota must match heights cleanly.
