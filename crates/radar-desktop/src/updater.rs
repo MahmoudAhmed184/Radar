@@ -67,8 +67,8 @@ pub const EMBEDDED_PRIMARY_KEY_ID: &str = "radar-release-2026";
 /// `RADAR_UPDATE_PUBLIC_KEYS` (comma-separated `<key_id>=<64-hex-or-base64>` entries) and
 /// optionally `RADAR_UPDATE_REVOKED_KEY_IDS` at compile time.
 pub const EMBEDDED_PRIMARY_PUBLIC_KEY: [u8; 32] = [
-    35, 115, 193, 195, 24, 53, 115, 191, 229, 234, 156, 219, 171, 61, 214, 159, 254, 113, 76, 213,
-    104, 143, 25, 198, 25, 216, 209, 199, 63, 246, 224, 141,
+    67, 57, 205, 162, 166, 101, 187, 80, 202, 248, 163, 170, 187, 12, 21, 231, 156, 189, 238, 4,
+    114, 244, 139, 13, 6, 49, 6, 127, 73, 200, 98, 131,
 ];
 
 /// Converts Radar's persisted [`UpdateChannel`] to `rune-update`'s [`BuildChannel`].
