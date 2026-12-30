@@ -15,8 +15,8 @@ use radar_storage::DesktopStore;
 use std::str::FromStr;
 use std::time::Duration;
 
-/// Dependencies injected into [`handle_notification_prefill`].
-pub struct NotificationPrefillDeps<'a> {
+/// Dependencies injected into [`handle_notification_apply`].
+pub struct NotificationApplyDeps<'a> {
     pub store: &'a DesktopStore,
     pub clock: &'a dyn Clock,
     pub sink: &'a dyn NotificationTraySink,
@@ -41,7 +41,7 @@ pub enum NotificationClickRoute {
         url: String,
         activation_token: Option<String>,
     },
-    Prefill {
+    Apply {
         job_key: String,
         activation_token: Option<String>,
     },
@@ -50,9 +50,9 @@ pub enum NotificationClickRoute {
     },
 }
 
-/// Outcome returned by [`handle_notification_prefill`].
+/// Outcome returned by [`handle_notification_apply`].
 #[derive(Debug, Clone, PartialEq)]
-pub enum NotificationPrefillOutcome {
+pub enum NotificationApplyOutcome {
     /// Job was missing, invalid key, disabled platform, or failed URL validation; no side effects.
     NoOp { reason: String },
     /// No saved draft existed and the resolved Apply Rule / default action is `open_propose`.
@@ -139,7 +139,7 @@ pub fn classify_notification_click_with_action(
 ) -> NotificationClickRoute {
     match action {
         Some(APPLY_NOTIFICATION_ACTION_ID) => match job_key {
-            Some(key) if !key.trim().is_empty() => NotificationClickRoute::Prefill {
+            Some(key) if !key.trim().is_empty() => NotificationClickRoute::Apply {
                 job_key: key.trim().to_string(),
                 activation_token: activation_token.map(str::to_owned),
             },
@@ -268,7 +268,7 @@ fn format_prefill_failure_guidance(
     }
 }
 
-fn schedule_post_prefill_sync(deps: &NotificationPrefillDeps<'_>, platform: Platform) {
+fn schedule_post_prefill_sync(deps: &NotificationApplyDeps<'_>, platform: Platform) {
     if !deps.bridge_enabled {
         return;
     }
@@ -294,24 +294,24 @@ fn schedule_post_prefill_sync(deps: &NotificationPrefillDeps<'_>, platform: Plat
 /// 1. If a reusable saved draft (`queued -> final -> draft`) already exists for the job, reuses it
 ///    immediately via the `#14` bridge without raising Radar.
 /// 2. Otherwise resolves effective settings through the shared Apply Rules resolver:
-///    - If `apply_action == open_propose`, returns [`NotificationPrefillOutcome::OpenComposer`] so
+///    - If `apply_action == open_propose`, returns [`NotificationApplyOutcome::OpenComposer`] so
 ///      Radar opens directly to Composer for the job without running any background AI call.
 ///    - If `apply_action == ai_generate_and_prefill`, returns
-///      [`NotificationPrefillOutcome::AiGenerateAndPrefill`] so Radar generates a draft in the
+///      [`NotificationApplyOutcome::AiGenerateAndPrefill`] so Radar generates a draft in the
 ///      background using resolved rule settings and prefills the browser form (`#165`).
 ///    - If `apply_action == prefill_template`, prefills using the resolved static template and
 ///      rule-stacked `price_position_pct` / `extra_days` without raising Radar.
 ///
 /// Always marks the job read and refreshes the unread badge idempotently, leaving `is_applied`
 /// and `is_hidden` untouched.
-pub fn handle_notification_prefill(
-    deps: &NotificationPrefillDeps<'_>,
+pub fn handle_notification_apply(
+    deps: &NotificationApplyDeps<'_>,
     job_key: &str,
     activation_token: Option<&str>,
-) -> NotificationPrefillOutcome {
+) -> NotificationApplyOutcome {
     let Some((platform, external_id)) = parse_job_composite_key(job_key) else {
         tracing::warn!(job_key = %job_key, "ignoring Prefill notification with invalid job_key");
-        return NotificationPrefillOutcome::NoOp {
+        return NotificationApplyOutcome::NoOp {
             reason: format!("Invalid job_key: {job_key}"),
         };
     };
@@ -320,13 +320,13 @@ pub fn handle_notification_prefill(
         Ok(Some(j)) => j,
         Ok(None) => {
             tracing::warn!(job_key = %job_key, "ignoring Prefill notification for missing job");
-            return NotificationPrefillOutcome::NoOp {
+            return NotificationApplyOutcome::NoOp {
                 reason: format!("Missing job: {job_key}"),
             };
         }
         Err(err) => {
             tracing::warn!(job_key = %job_key, error = %err, "failed to load job for Prefill");
-            return NotificationPrefillOutcome::NoOp {
+            return NotificationApplyOutcome::NoOp {
                 reason: format!("Database error loading {job_key}: {err}"),
             };
         }
@@ -341,7 +341,7 @@ pub fn handle_notification_prefill(
                 error = %err,
                 "ignoring Prefill notification with invalid URL"
             );
-            return NotificationPrefillOutcome::NoOp {
+            return NotificationApplyOutcome::NoOp {
                 reason: err.to_string(),
             };
         }
@@ -364,7 +364,7 @@ pub fn handle_notification_prefill(
                 error = %err,
                 "failed to resolve Apply Rules during notification Prefill"
             );
-            return NotificationPrefillOutcome::NoOp {
+            return NotificationApplyOutcome::NoOp {
                 reason: format!("Failed to resolve Apply Rules: {err}"),
             };
         }
@@ -397,7 +397,7 @@ pub fn handle_notification_prefill(
             summary = %resolved.summary_all(),
             "notification Prefill resolved to open_propose; opening Radar Composer without AI call"
         );
-        return NotificationPrefillOutcome::OpenComposer {
+        return NotificationApplyOutcome::OpenComposer {
             job_id: job.id,
             job_key: job.job.composite_key(),
         };
@@ -410,7 +410,7 @@ pub fn handle_notification_prefill(
                 job_key = %job_key,
                 "notification Prefill resolved to ai_generate_and_prefill, awaiting Gemini privacy consent"
             );
-            return NotificationPrefillOutcome::NeedsGeminiPrivacy {
+            return NotificationApplyOutcome::NeedsGeminiPrivacy {
                 job_id: job.id,
                 job_key: job.job.composite_key(),
             };
@@ -422,7 +422,7 @@ pub fn handle_notification_prefill(
             auto_submit_requested,
             "notification Prefill resolved to ai_generate_and_prefill; launching off-UI AI generation & prefill"
         );
-        return NotificationPrefillOutcome::AiGenerateAndPrefill {
+        return NotificationApplyOutcome::AiGenerateAndPrefill {
             job_id: job.id,
             job_key: job.job.composite_key(),
             auto_submit_requested,
@@ -445,7 +445,7 @@ pub fn handle_notification_prefill(
                 "failed to open project URL on Prefill"
             );
         }
-        return NotificationPrefillOutcome::NoProposalOpenedBrowser {
+        return NotificationApplyOutcome::NoProposalOpenedBrowser {
             job_id: job.id,
             job_url: valid_url,
         };
@@ -517,7 +517,7 @@ pub fn handle_notification_prefill(
             let _ = deps
                 .sink
                 .notify_prefill_failure(job_key, &title, &message, None);
-            return NotificationPrefillOutcome::Failed {
+            return NotificationApplyOutcome::Failed {
                 job_id: job.id,
                 job_url: valid_url,
                 proposal_text,
@@ -679,7 +679,7 @@ pub fn handle_notification_prefill(
             let _ = deps
                 .sink
                 .notify_prefill_failure(job_key, &title, &message, Some(&valid_url));
-            NotificationPrefillOutcome::Dispatched {
+            NotificationApplyOutcome::Dispatched {
                 job_id: job.id,
                 proposal_source,
                 request_id: req.request_id,
@@ -693,7 +693,7 @@ pub fn handle_notification_prefill(
             let _ = deps
                 .sink
                 .notify_prefill_failure(job_key, &title, &message, Some(&valid_url));
-            NotificationPrefillOutcome::Dispatched {
+            NotificationApplyOutcome::Dispatched {
                 job_id: job.id,
                 proposal_source,
                 request_id: req.request_id,
@@ -718,7 +718,7 @@ pub fn handle_notification_prefill(
                 request_id = %req.request_id,
                 "notification Prefill completed via browser bridge"
             );
-            NotificationPrefillOutcome::Dispatched {
+            NotificationApplyOutcome::Dispatched {
                 job_id: job.id,
                 proposal_source,
                 request_id: req.request_id,
@@ -732,7 +732,7 @@ pub fn handle_notification_prefill(
             let _ = deps
                 .sink
                 .notify_prefill_failure(job_key, &title, &message, Some(&valid_url));
-            NotificationPrefillOutcome::Dispatched {
+            NotificationApplyOutcome::Dispatched {
                 job_id: job.id,
                 proposal_source,
                 request_id: req.request_id,
@@ -766,7 +766,7 @@ pub fn handle_notification_prefill(
                 request_id = %req.request_id,
                 "notification Prefill detected already_bid; marked applied and triggered proposal sync"
             );
-            NotificationPrefillOutcome::Dispatched {
+            NotificationApplyOutcome::Dispatched {
                 job_id: job.id,
                 proposal_source,
                 request_id: req.request_id,
@@ -799,7 +799,7 @@ pub fn handle_notification_prefill(
                 let _ =
                     deps.sink
                         .notify_prefill_failure(job_key, &title, &message, Some(&valid_url));
-                return NotificationPrefillOutcome::Failed {
+                return NotificationApplyOutcome::Failed {
                     job_id: job.id,
                     job_url: valid_url,
                     proposal_text: req.proposal_text,
@@ -851,7 +851,7 @@ pub fn handle_notification_prefill(
             let _ = deps
                 .sink
                 .notify_prefill_failure(job_key, &title, &message, None);
-            NotificationPrefillOutcome::Failed {
+            NotificationApplyOutcome::Failed {
                 job_id: job.id,
                 job_url: valid_url,
                 proposal_text: req.proposal_text,

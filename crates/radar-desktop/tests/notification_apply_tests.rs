@@ -5,9 +5,9 @@ use radar_core::{
     PrefillPricingConfig, PrefillRequest, ScrapedJob, ServerJob,
 };
 use radar_desktop::{
-    AutofillDispatchOutcome, MemoryClipboard, NotificationClickRoute, NotificationPrefillDeps,
-    NotificationPrefillOutcome, PrefillTransportPort, RecordingUrlLauncher, build_job_notification,
-    classify_notification_click, handle_notification_prefill,
+    AutofillDispatchOutcome, MemoryClipboard, NotificationApplyDeps, NotificationApplyOutcome,
+    NotificationClickRoute, PrefillTransportPort, RecordingUrlLauncher, build_job_notification,
+    classify_notification_click, handle_notification_apply,
 };
 use radar_storage::DesktopStore;
 use std::sync::{Arc, Mutex};
@@ -202,7 +202,7 @@ fn classify_notification_click_routes_body_prefill_external_and_unknown() {
             None,
             Some("tok-pf"),
         ),
-        NotificationClickRoute::Prefill {
+        NotificationClickRoute::Apply {
             job_key: "kafiil:26974".into(),
             activation_token: Some("tok-pf".into()),
         }
@@ -423,7 +423,7 @@ fn notification_builders_honor_sound_preference_and_job_url_click_action() {
             None,
             NotificationClickAction::OpenJobUrl,
         ),
-        NotificationClickRoute::Prefill {
+        NotificationClickRoute::Apply {
             job_key: "mostaql:555".into(),
             activation_token: None,
         }
@@ -488,7 +488,7 @@ fn prefill_handler_marks_read_dispatches_pricing_and_preserves_applied_and_hidde
         tab_url: Some("https://kafiil.com/project/26974".into()),
         form_limits: None,
     });
-    let deps = NotificationPrefillDeps {
+    let deps = NotificationApplyDeps {
         store: &store,
         clock: &clock,
         sink: &sink,
@@ -501,10 +501,10 @@ fn prefill_handler_marks_read_dispatches_pricing_and_preserves_applied_and_hidde
         auth_fetch: None,
     };
 
-    let outcome = handle_notification_prefill(&deps, "kafiil:26974", Some("wayland-tok-1"));
+    let outcome = handle_notification_apply(&deps, "kafiil:26974", Some("wayland-tok-1"));
     assert!(matches!(
         outcome,
-        NotificationPrefillOutcome::Dispatched {
+        NotificationApplyOutcome::Dispatched {
             proposal_source: "template",
             ..
         }
@@ -542,7 +542,7 @@ fn prefill_handler_no_ops_on_missing_job_and_invalid_url() {
         tab_url: None,
         form_limits: None,
     });
-    let deps = NotificationPrefillDeps {
+    let deps = NotificationApplyDeps {
         store: &store,
         clock: &clock,
         sink: &sink,
@@ -556,8 +556,8 @@ fn prefill_handler_no_ops_on_missing_job_and_invalid_url() {
     };
 
     assert!(matches!(
-        handle_notification_prefill(&deps, "mostaql:missing", Some("tok")),
-        NotificationPrefillOutcome::NoOp { .. }
+        handle_notification_apply(&deps, "mostaql:missing", Some("tok")),
+        NotificationApplyOutcome::NoOp { .. }
     ));
 
     let bad_id = insert_job(
@@ -566,8 +566,8 @@ fn prefill_handler_no_ops_on_missing_job_and_invalid_url() {
         sample_job(Platform::Mostaql, "555", "http://mostaql.com/project/555"),
     );
     assert!(matches!(
-        handle_notification_prefill(&deps, "mostaql:555", Some("tok")),
-        NotificationPrefillOutcome::NoOp { .. }
+        handle_notification_apply(&deps, "mostaql:555", Some("tok")),
+        NotificationApplyOutcome::NoOp { .. }
     ));
 
     assert!(!store.get_job_by_id(bad_id).unwrap().unwrap().is_read);
@@ -595,7 +595,7 @@ fn prefill_handler_opens_browser_silently_when_no_proposal_exists() {
         1,
         sample_job(Platform::Mostaql, "777", "https://mostaql.com/project/777"),
     );
-    let deps = NotificationPrefillDeps {
+    let deps = NotificationApplyDeps {
         store: &store,
         clock: &clock,
         sink: &sink,
@@ -608,10 +608,10 @@ fn prefill_handler_opens_browser_silently_when_no_proposal_exists() {
         auth_fetch: None,
     };
 
-    let outcome = handle_notification_prefill(&deps, "mostaql:777", Some("tok-wayland"));
+    let outcome = handle_notification_apply(&deps, "mostaql:777", Some("tok-wayland"));
     assert_eq!(
         outcome,
-        NotificationPrefillOutcome::NoProposalOpenedBrowser {
+        NotificationApplyOutcome::NoProposalOpenedBrowser {
             job_id,
             job_url: "https://mostaql.com/project/777".into(),
         }
@@ -701,7 +701,7 @@ fn prefill_handler_surfaces_actionable_notifications_and_fallbacks_on_bridge_fai
             ),
         );
         let transport = ScriptedTransport::new(dispatch_outcome);
-        let deps = NotificationPrefillDeps {
+        let deps = NotificationApplyDeps {
             store: &store,
             clock: &clock,
             sink: &sink,
@@ -714,11 +714,11 @@ fn prefill_handler_surfaces_actionable_notifications_and_fallbacks_on_bridge_fai
             auth_fetch: None,
         };
 
-        let outcome = handle_notification_prefill(&deps, "nafezly:60652", Some("tok-fail"));
+        let outcome = handle_notification_apply(&deps, "nafezly:60652", Some("tok-fail"));
         assert!(
             matches!(
                 outcome,
-                NotificationPrefillOutcome::Failed {
+                NotificationApplyOutcome::Failed {
                     copied_to_clipboard: true,
                     opened_browser,
                     ..
@@ -821,7 +821,7 @@ fn prefill_handler_handles_already_bid_and_auth_fetch_precheck_cleanly() {
         reason: "You have already submitted a proposal on this project.".into(),
         tab_url: Some("https://mostaql.com/project/88001".into()),
     });
-    let deps = NotificationPrefillDeps {
+    let deps = NotificationApplyDeps {
         store: &store,
         clock: &clock,
         sink: &sink,
@@ -834,10 +834,10 @@ fn prefill_handler_handles_already_bid_and_auth_fetch_precheck_cleanly() {
         auth_fetch: None,
     };
 
-    let outcome = handle_notification_prefill(&deps, "mostaql:88001", None);
+    let outcome = handle_notification_apply(&deps, "mostaql:88001", None);
     assert!(matches!(
         outcome,
-        NotificationPrefillOutcome::Dispatched {
+        NotificationApplyOutcome::Dispatched {
             outcome: AutofillDispatchOutcome::AlreadyBid { .. },
             ..
         }
@@ -884,7 +884,7 @@ fn prefill_handler_handles_already_bid_and_auth_fetch_precheck_cleanly() {
         tab_url: Some("https://mostaql.com/project/88002".into()),
         form_limits: None,
     });
-    let deps2 = NotificationPrefillDeps {
+    let deps2 = NotificationApplyDeps {
         store: &store,
         clock: &clock,
         sink: &sink,
@@ -896,10 +896,10 @@ fn prefill_handler_handles_already_bid_and_auth_fetch_precheck_cleanly() {
         form_limits_cache: Some(&cache),
         auth_fetch: Some(&precheck_port),
     };
-    let outcome2 = handle_notification_prefill(&deps2, "mostaql:88002", None);
+    let outcome2 = handle_notification_apply(&deps2, "mostaql:88002", None);
     assert!(matches!(
         outcome2,
-        NotificationPrefillOutcome::Dispatched {
+        NotificationApplyOutcome::Dispatched {
             job_id: jid,
             outcome: AutofillDispatchOutcome::Prefilled { .. },
             ..
@@ -961,7 +961,7 @@ fn prefill_handler_schedules_delayed_sync_on_prefilled_and_partial_respecting_se
         tab_url: Some("https://mostaql.com/project/10201".into()),
         form_limits: None,
     });
-    let deps_prefilled = NotificationPrefillDeps {
+    let deps_prefilled = NotificationApplyDeps {
         store: &store,
         clock: &clock,
         sink: &sink,
@@ -973,10 +973,10 @@ fn prefill_handler_schedules_delayed_sync_on_prefilled_and_partial_respecting_se
         form_limits_cache: None,
         auth_fetch: None,
     };
-    let res1 = handle_notification_prefill(&deps_prefilled, "mostaql:10201", None);
+    let res1 = handle_notification_apply(&deps_prefilled, "mostaql:10201", None);
     assert!(matches!(
         res1,
-        NotificationPrefillOutcome::Dispatched {
+        NotificationApplyOutcome::Dispatched {
             outcome: AutofillDispatchOutcome::Prefilled { .. },
             ..
         }
@@ -999,7 +999,7 @@ fn prefill_handler_schedules_delayed_sync_on_prefilled_and_partial_respecting_se
         tab_url: Some("https://nafezly.com/project/10202".into()),
         form_limits: None,
     });
-    let deps_partial = NotificationPrefillDeps {
+    let deps_partial = NotificationApplyDeps {
         store: &store,
         clock: &clock,
         sink: &sink,
@@ -1011,10 +1011,10 @@ fn prefill_handler_schedules_delayed_sync_on_prefilled_and_partial_respecting_se
         form_limits_cache: None,
         auth_fetch: None,
     };
-    let res2 = handle_notification_prefill(&deps_partial, "nafezly:10202", None);
+    let res2 = handle_notification_apply(&deps_partial, "nafezly:10202", None);
     assert!(matches!(
         res2,
-        NotificationPrefillOutcome::Dispatched {
+        NotificationApplyOutcome::Dispatched {
             outcome: AutofillDispatchOutcome::Partial { .. },
             ..
         }
@@ -1033,8 +1033,8 @@ fn prefill_handler_schedules_delayed_sync_on_prefilled_and_partial_respecting_se
     // 3. Respects proposal_auto_sync_enabled = false for both Prefilled and Partial.
     ai.proposal_auto_sync_enabled = false;
     store.update_ai_settings(&ai).unwrap();
-    let _ = handle_notification_prefill(&deps_prefilled, "mostaql:10201", None);
-    let _ = handle_notification_prefill(&deps_partial, "nafezly:10202", None);
+    let _ = handle_notification_apply(&deps_prefilled, "mostaql:10201", None);
+    let _ = handle_notification_apply(&deps_partial, "nafezly:10202", None);
     assert!(
         sync_rx.try_recv().is_err(),
         "must not schedule delayed sync when proposal_auto_sync_enabled is false"
@@ -1043,7 +1043,7 @@ fn prefill_handler_schedules_delayed_sync_on_prefilled_and_partial_respecting_se
     // 4. Respects bridge_enabled = false.
     ai.proposal_auto_sync_enabled = true;
     store.update_ai_settings(&ai).unwrap();
-    let deps_disabled_bridge = NotificationPrefillDeps {
+    let deps_disabled_bridge = NotificationApplyDeps {
         store: &store,
         clock: &clock,
         sink: &sink,
@@ -1055,8 +1055,8 @@ fn prefill_handler_schedules_delayed_sync_on_prefilled_and_partial_respecting_se
         form_limits_cache: None,
         auth_fetch: None,
     };
-    let res3 = handle_notification_prefill(&deps_disabled_bridge, "mostaql:10201", None);
-    assert!(matches!(res3, NotificationPrefillOutcome::Failed { .. }));
+    let res3 = handle_notification_apply(&deps_disabled_bridge, "mostaql:10201", None);
+    assert!(matches!(res3, NotificationApplyOutcome::Failed { .. }));
     assert!(
         sync_rx.try_recv().is_err(),
         "must not schedule delayed sync when bridge_enabled is false"
@@ -1064,7 +1064,7 @@ fn prefill_handler_schedules_delayed_sync_on_prefilled_and_partial_respecting_se
 }
 
 #[test]
-fn notification_prefill_follows_apply_rules_open_propose_and_reuses_saved_drafts() {
+fn notification_apply_follows_apply_rules_open_propose_and_reuses_saved_drafts() {
     use radar_core::{
         ApplyAction, ApplyRule, DraftStatus, ExecutionMode, PersonaLanguage, ProposalDraft,
     };
@@ -1138,7 +1138,7 @@ fn notification_prefill_follows_apply_rules_open_propose_and_reuses_saved_drafts
         tab_url: Some("https://nafezly.com/project/63002".into()),
         form_limits: None,
     });
-    let deps = NotificationPrefillDeps {
+    let deps = NotificationApplyDeps {
         store: &store,
         clock: &clock,
         sink: &sink,
@@ -1152,10 +1152,10 @@ fn notification_prefill_follows_apply_rules_open_propose_and_reuses_saved_drafts
     };
 
     // 1. No saved draft + open_propose rule -> returns OpenComposer with ZERO transport/browser/AI calls!
-    let outcome_open = handle_notification_prefill(&deps, "mostaql:63001", None);
+    let outcome_open = handle_notification_apply(&deps, "mostaql:63001", None);
     assert_eq!(
         outcome_open,
-        NotificationPrefillOutcome::OpenComposer {
+        NotificationApplyOutcome::OpenComposer {
             job_id: job_open_id,
             job_key: "mostaql:63001".to_string(),
         }
@@ -1167,10 +1167,10 @@ fn notification_prefill_follows_apply_rules_open_propose_and_reuses_saved_drafts
     assert!(launcher.opened().is_empty());
 
     // 2. Nafezly job matches Rule 2 -> prefills with rule's template & pricing ($200 = 50% of $100-$300, 5 + 4 = 9 days).
-    let outcome_tpl = handle_notification_prefill(&deps, "nafezly:63002", None);
+    let outcome_tpl = handle_notification_apply(&deps, "nafezly:63002", None);
     assert!(matches!(
         outcome_tpl,
-        NotificationPrefillOutcome::Dispatched {
+        NotificationApplyOutcome::Dispatched {
             job_id: jid,
             outcome: AutofillDispatchOutcome::Prefilled { .. },
             ..
@@ -1218,10 +1218,10 @@ fn notification_prefill_follows_apply_rules_open_propose_and_reuses_saved_drafts
         })
         .unwrap();
 
-    let outcome_reused = handle_notification_prefill(&deps, "mostaql:63001", None);
+    let outcome_reused = handle_notification_apply(&deps, "mostaql:63001", None);
     assert!(matches!(
         outcome_reused,
-        NotificationPrefillOutcome::Dispatched {
+        NotificationApplyOutcome::Dispatched {
             job_id: jid,
             outcome: AutofillDispatchOutcome::Prefilled { .. },
             ..
@@ -1235,7 +1235,7 @@ fn notification_prefill_follows_apply_rules_open_propose_and_reuses_saved_drafts
 }
 
 #[test]
-fn notification_prefill_returns_ai_generate_and_prefill_when_no_saved_draft_exists() {
+fn notification_apply_returns_ai_generate_and_prefill_when_no_saved_draft_exists() {
     use radar_core::{ApplyAction, ApplyRule};
 
     let dir = tempfile::tempdir().unwrap();
@@ -1273,7 +1273,7 @@ fn notification_prefill_returns_ai_generate_and_prefill_when_no_saved_draft_exis
         })
         .unwrap();
 
-    let deps = NotificationPrefillDeps {
+    let deps = NotificationApplyDeps {
         store: &store,
         clock: &clock,
         sink: &sink,
@@ -1286,10 +1286,10 @@ fn notification_prefill_returns_ai_generate_and_prefill_when_no_saved_draft_exis
         auth_fetch: None,
     };
 
-    let outcome = handle_notification_prefill(&deps, "mostaql:16501", None);
+    let outcome = handle_notification_apply(&deps, "mostaql:16501", None);
     assert_eq!(
         outcome,
-        NotificationPrefillOutcome::AiGenerateAndPrefill {
+        NotificationApplyOutcome::AiGenerateAndPrefill {
             job_id,
             job_key: "mostaql:16501".to_string(),
             auto_submit_requested: false,
@@ -1306,10 +1306,10 @@ fn notification_prefill_returns_ai_generate_and_prefill_when_no_saved_draft_exis
     ai.drafting.mode = radar_core::ExecutionMode::DirectApi;
     ai.gemini_privacy_confirmed = false;
     store.update_ai_settings(&ai).unwrap();
-    let needs_privacy = handle_notification_prefill(&deps, "mostaql:16501", None);
+    let needs_privacy = handle_notification_apply(&deps, "mostaql:16501", None);
     assert_eq!(
         needs_privacy,
-        NotificationPrefillOutcome::NeedsGeminiPrivacy {
+        NotificationApplyOutcome::NeedsGeminiPrivacy {
             job_id,
             job_key: "mostaql:16501".to_string(),
         }
@@ -1317,10 +1317,10 @@ fn notification_prefill_returns_ai_generate_and_prefill_when_no_saved_draft_exis
 
     ai.gemini_privacy_confirmed = true;
     store.update_ai_settings(&ai).unwrap();
-    let confirmed = handle_notification_prefill(&deps, "mostaql:16501", None);
+    let confirmed = handle_notification_apply(&deps, "mostaql:16501", None);
     assert_eq!(
         confirmed,
-        NotificationPrefillOutcome::AiGenerateAndPrefill {
+        NotificationApplyOutcome::AiGenerateAndPrefill {
             job_id,
             job_key: "mostaql:16501".to_string(),
             auto_submit_requested: false,
@@ -1374,7 +1374,7 @@ fn notification_auto_submit_passes_blocks_safely_excludes_saved_drafts_and_handl
             .update_account_quota_readback(Platform::Mostaql, Some(10), None, now)
             .unwrap();
 
-        let deps = NotificationPrefillDeps {
+        let deps = NotificationApplyDeps {
             store: &store,
             clock: &clock,
             sink: &sink,
@@ -1386,7 +1386,7 @@ fn notification_auto_submit_passes_blocks_safely_excludes_saved_drafts_and_handl
             form_limits_cache: None,
             auth_fetch: None,
         };
-        let _ = handle_notification_prefill(&deps, "mostaql:16601", None);
+        let _ = handle_notification_apply(&deps, "mostaql:16601", None);
         let calls = transport.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
         assert!(calls[0].1, "expected submit=true when all guardrails pass");
@@ -1430,7 +1430,7 @@ fn notification_auto_submit_passes_blocks_safely_excludes_saved_drafts_and_handl
             .set_platform_auto_submit_enabled(Platform::Mostaql, true)
             .unwrap();
         // Also leave quota missing to ensure fail-closed works regardless of enforce_account_guardrails.
-        let deps = NotificationPrefillDeps {
+        let deps = NotificationApplyDeps {
             store: &store,
             clock: &clock,
             sink: &sink,
@@ -1442,7 +1442,7 @@ fn notification_auto_submit_passes_blocks_safely_excludes_saved_drafts_and_handl
             form_limits_cache: None,
             auth_fetch: None,
         };
-        let _ = handle_notification_prefill(&deps, "mostaql:16602", None);
+        let _ = handle_notification_apply(&deps, "mostaql:16602", None);
         let calls = transport.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
         assert!(
@@ -1491,7 +1491,7 @@ fn notification_auto_submit_passes_blocks_safely_excludes_saved_drafts_and_handl
             .update_account_quota_readback(Platform::Mostaql, Some(10), None, now)
             .unwrap();
 
-        let deps = NotificationPrefillDeps {
+        let deps = NotificationApplyDeps {
             store: &store,
             clock: &clock,
             sink: &sink,
@@ -1503,7 +1503,7 @@ fn notification_auto_submit_passes_blocks_safely_excludes_saved_drafts_and_handl
             form_limits_cache: None,
             auth_fetch: None,
         };
-        let _ = handle_notification_prefill(&deps, "mostaql:16603", None);
+        let _ = handle_notification_apply(&deps, "mostaql:16603", None);
         assert!(transport.calls.lock().unwrap()[0].1);
         assert!(launcher.opened().is_empty(), "must not open duplicate tab");
         assert!(!store.get_job_by_id(job_id).unwrap().unwrap().is_applied);
@@ -1574,7 +1574,7 @@ fn notification_auto_submit_passes_blocks_safely_excludes_saved_drafts_and_handl
             .update_account_quota_readback(Platform::Mostaql, Some(10), None, now)
             .unwrap();
 
-        let deps = NotificationPrefillDeps {
+        let deps = NotificationApplyDeps {
             store: &store,
             clock: &clock,
             sink: &sink,
@@ -1586,7 +1586,7 @@ fn notification_auto_submit_passes_blocks_safely_excludes_saved_drafts_and_handl
             form_limits_cache: None,
             auth_fetch: None,
         };
-        let _ = handle_notification_prefill(&deps, "mostaql:16604", None);
+        let _ = handle_notification_apply(&deps, "mostaql:16604", None);
         assert!(
             !transport.calls.lock().unwrap()[0].1,
             "saved draft reuse must stay prefill-only"
@@ -1654,7 +1654,7 @@ fn notification_defaults_and_rule_overrides_are_independent_of_app_and_global_mo
         })
         .unwrap();
 
-    let deps = NotificationPrefillDeps {
+    let deps = NotificationApplyDeps {
         store: &store,
         clock: &clock,
         sink: &sink,
@@ -1668,10 +1668,10 @@ fn notification_defaults_and_rule_overrides_are_independent_of_app_and_global_mo
     };
 
     // 1. rule.apply_action=AI and global auto_submit_mode=Off must NOT override notification's own settings.
-    let out1 = handle_notification_prefill(&deps, "mostaql:77011", None);
+    let out1 = handle_notification_apply(&deps, "mostaql:77011", None);
     assert!(matches!(
         out1,
-        NotificationPrefillOutcome::Dispatched {
+        NotificationApplyOutcome::Dispatched {
             proposal_source: "template",
             ..
         }
@@ -1687,18 +1687,18 @@ fn notification_defaults_and_rule_overrides_are_independent_of_app_and_global_mo
     updated.notification_apply_action = Some(radar_core::ApplyAction::OpenPropose);
     updated.notification_apply_auto_submit = Some(false);
     store.update_apply_rule(&updated).unwrap();
-    let out2 = handle_notification_prefill(&deps, "mostaql:77011", None);
+    let out2 = handle_notification_apply(&deps, "mostaql:77011", None);
     assert!(matches!(
         out2,
-        NotificationPrefillOutcome::OpenComposer { job_id: id, .. } if id == job_id
+        NotificationApplyOutcome::OpenComposer { job_id: id, .. } if id == job_id
     ));
 
     // 3. Turning on notification_apply_override_rules ignores all Apply Rule overrides for popup Apply.
     store.set_notification_apply_override_rules(true).unwrap();
-    let out3 = handle_notification_prefill(&deps, "mostaql:77011", None);
+    let out3 = handle_notification_apply(&deps, "mostaql:77011", None);
     assert!(matches!(
         out3,
-        NotificationPrefillOutcome::Dispatched {
+        NotificationApplyOutcome::Dispatched {
             proposal_source: "template",
             ..
         }
