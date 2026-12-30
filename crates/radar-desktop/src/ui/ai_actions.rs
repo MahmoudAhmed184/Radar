@@ -1947,6 +1947,21 @@ impl AppState {
 
     // --- Settings -> Providers, Bridge, Drafting, Estimates, Applications actions ---
 
+    pub fn auto_save_providers_settings(&mut self) {
+        let Ok(normalized) = validate_custom_base_url(&self.gemini_base_url_input.text) else {
+            return;
+        };
+        if normalized == self.ai_settings.gemini_base_url {
+            self.gemini_base_url_error = None;
+            return;
+        }
+        self.gemini_base_url_error = None;
+        self.ai_settings.gemini_base_url = normalized;
+        if let Some(engine) = &self.engine {
+            let _ = engine.store.update_ai_settings(&self.ai_settings);
+        }
+    }
+
     pub fn save_providers_settings(&mut self) {
         match validate_custom_base_url(&self.gemini_base_url_input.text) {
             Ok(normalized) => {
@@ -1978,6 +1993,25 @@ impl AppState {
         if let Some(tx) = &self.proposal_sync_trigger {
             let _ = tx.send(crate::proposal_sync::ProposalSyncTrigger::SettingsChanged);
         }
+    }
+
+    pub fn auto_save_bridge_settings(&mut self) {
+        let Ok(parsed) = self.bridge_port_input.text.trim().parse::<u16>() else {
+            return;
+        };
+        let Ok(validated) = validate_bridge_port(parsed) else {
+            return;
+        };
+        if validated == self.ai_settings.bridge_port {
+            self.bridge_port_error = None;
+            return;
+        }
+        self.bridge_port_error = None;
+        self.ai_settings.bridge_port = validated;
+        if let Some(engine) = &self.engine {
+            let _ = engine.store.update_ai_settings(&self.ai_settings);
+        }
+        self.notify_bridge_runtime_config();
     }
 
     pub fn save_bridge_settings(&mut self) {
@@ -2048,6 +2082,54 @@ impl AppState {
         self.push_toast("Bridge settings saved", None);
     }
 
+    pub fn auto_save_drafting_model_settings(&mut self) {
+        let model = self.drafting_model_input.text.trim();
+        let next_model = if model.is_empty() {
+            DEFAULT_GEMINI_MODEL_ID.to_string()
+        } else {
+            model.to_string()
+        };
+        let next_temp = if self.drafting_temp_enabled {
+            let raw = self.drafting_temp_input.text.trim();
+            if raw.is_empty() {
+                return;
+            }
+            let Ok(t) = raw.parse::<f64>() else {
+                return;
+            };
+            if !t.is_finite() || !(0.0..=2.0).contains(&t) {
+                return;
+            }
+            Some(t)
+        } else {
+            None
+        };
+        let max_tok_raw = self.drafting_max_tokens_input.text.trim();
+        let next_max_tokens = if max_tok_raw.is_empty() {
+            None
+        } else {
+            let Ok(mt) = max_tok_raw.parse::<u32>() else {
+                return;
+            };
+            if !(16..=65_536).contains(&mt) {
+                return;
+            }
+            Some(mt)
+        };
+        if next_model == self.ai_settings.drafting.gemini_model_id
+            && next_temp == self.ai_settings.drafting.temperature
+            && next_max_tokens == self.ai_settings.drafting.max_output_tokens
+        {
+            return;
+        }
+        self.ai_settings.drafting.gemini_model_id = next_model;
+        self.ai_settings.drafting.temperature = next_temp;
+        self.ai_settings.drafting.max_output_tokens = next_max_tokens;
+        if let Some(engine) = &self.engine {
+            let _ = engine.store.update_ai_settings(&self.ai_settings);
+        }
+    }
+
     pub fn save_drafting_model_settings(&mut self) {
         let model = self.drafting_model_input.text.trim();
         self.ai_settings.drafting.gemini_model_id = if model.is_empty() {
@@ -2079,6 +2161,62 @@ impl AppState {
             return;
         }
         self.push_toast("Drafting settings saved", None);
+    }
+
+    pub fn auto_save_estimate_model_settings(&mut self) {
+        let d_model = self.estimate_decisions_model_input.text.trim();
+        let next_d_model = if d_model.is_empty() {
+            radar_core::DEFAULT_GEMINI_DECISION_MODEL_ID.to_string()
+        } else {
+            d_model.to_string()
+        };
+        let model = self.estimate_model_input.text.trim();
+        let next_model = if model.is_empty() {
+            DEFAULT_GEMINI_MODEL_ID.to_string()
+        } else {
+            model.to_string()
+        };
+        let next_temp = if self.estimate_temp_enabled {
+            let raw = self.estimate_temp_input.text.trim();
+            if raw.is_empty() {
+                return;
+            }
+            let Ok(t) = raw.parse::<f64>() else {
+                return;
+            };
+            if !t.is_finite() || !(0.0..=2.0).contains(&t) {
+                return;
+            }
+            Some(t)
+        } else {
+            None
+        };
+        let max_tok_raw = self.estimate_max_tokens_input.text.trim();
+        let next_max_tokens = if max_tok_raw.is_empty() {
+            None
+        } else {
+            let Ok(mt) = max_tok_raw.parse::<u32>() else {
+                return;
+            };
+            if !(16..=65_536).contains(&mt) {
+                return;
+            }
+            Some(mt)
+        };
+        if next_d_model == self.ai_settings.estimates.decisions_model_id
+            && next_model == self.ai_settings.estimates.gemini_model_id
+            && next_temp == self.ai_settings.estimates.temperature
+            && next_max_tokens == self.ai_settings.estimates.max_output_tokens
+        {
+            return;
+        }
+        self.ai_settings.estimates.decisions_model_id = next_d_model;
+        self.ai_settings.estimates.gemini_model_id = next_model;
+        self.ai_settings.estimates.temperature = next_temp;
+        self.ai_settings.estimates.max_output_tokens = next_max_tokens;
+        if let Some(engine) = &self.engine {
+            let _ = engine.store.update_ai_settings(&self.ai_settings);
+        }
     }
 
     pub fn save_estimate_model_settings(&mut self) {
@@ -2141,6 +2279,62 @@ impl AppState {
             },
             None,
         );
+    }
+
+    pub fn auto_save_scoring_model_settings(&mut self) {
+        let d_model = self.scoring_decisions_model_input.text.trim();
+        let next_d_model = if d_model.is_empty() {
+            radar_core::DEFAULT_GEMINI_DECISION_MODEL_ID.to_string()
+        } else {
+            d_model.to_string()
+        };
+        let model = self.scoring_model_input.text.trim();
+        let next_model = if model.is_empty() {
+            DEFAULT_GEMINI_MODEL_ID.to_string()
+        } else {
+            model.to_string()
+        };
+        let next_temp = if self.scoring_temp_enabled {
+            let raw = self.scoring_temp_input.text.trim();
+            if raw.is_empty() {
+                return;
+            }
+            let Ok(t) = raw.parse::<f64>() else {
+                return;
+            };
+            if !t.is_finite() || !(0.0..=2.0).contains(&t) {
+                return;
+            }
+            Some(t)
+        } else {
+            None
+        };
+        let max_tok_raw = self.scoring_max_tokens_input.text.trim();
+        let next_max_tokens = if max_tok_raw.is_empty() {
+            None
+        } else {
+            let Ok(mt) = max_tok_raw.parse::<u32>() else {
+                return;
+            };
+            if !(16..=65_536).contains(&mt) {
+                return;
+            }
+            Some(mt)
+        };
+        if next_d_model == self.ai_settings.scoring.decisions_model_id
+            && next_model == self.ai_settings.scoring.gemini_model_id
+            && next_temp == self.ai_settings.scoring.temperature
+            && next_max_tokens == self.ai_settings.scoring.max_output_tokens
+        {
+            return;
+        }
+        self.ai_settings.scoring.decisions_model_id = next_d_model;
+        self.ai_settings.scoring.gemini_model_id = next_model;
+        self.ai_settings.scoring.temperature = next_temp;
+        self.ai_settings.scoring.max_output_tokens = next_max_tokens;
+        if let Some(engine) = &self.engine {
+            let _ = engine.store.update_ai_settings(&self.ai_settings);
+        }
     }
 
     pub fn save_scoring_model_settings(&mut self) {
@@ -2211,6 +2405,43 @@ impl AppState {
             return;
         }
         self.push_toast("Scoring refinement settings saved", None);
+    }
+
+    pub fn auto_save_application_sync_settings(&mut self) {
+        let Ok(interval_mins) = self
+            .proposal_auto_sync_interval_input
+            .text
+            .trim()
+            .parse::<u32>()
+        else {
+            return;
+        };
+        let Ok(prefill_delay_secs) = self
+            .proposal_post_prefill_delay_input
+            .text
+            .trim()
+            .parse::<u32>()
+        else {
+            return;
+        };
+        if validate_proposal_auto_sync_settings(interval_mins, prefill_delay_secs).is_err() {
+            return;
+        }
+        if interval_mins == self.ai_settings.proposal_auto_sync_interval_mins
+            && prefill_delay_secs == self.ai_settings.proposal_post_prefill_delay_secs
+        {
+            self.proposal_auto_sync_error = None;
+            return;
+        }
+        self.proposal_auto_sync_error = None;
+        self.ai_settings.proposal_auto_sync_interval_mins = interval_mins;
+        self.ai_settings.proposal_post_prefill_delay_secs = prefill_delay_secs;
+        if let Some(engine) = &self.engine {
+            let _ = engine.store.update_ai_settings(&self.ai_settings);
+        }
+        if let Some(tx) = &self.proposal_sync_trigger {
+            let _ = tx.send(crate::proposal_sync::ProposalSyncTrigger::SettingsChanged);
+        }
     }
 
     pub fn save_application_sync_settings(&mut self) {

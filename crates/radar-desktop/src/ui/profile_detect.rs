@@ -401,7 +401,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let bio_sub = if bio_preview.is_none() {
         "No bio text found on connected profiles.".to_string()
     } else {
-        "Extracted from the richest connected marketplace bio (Settings → Drafting).".to_string()
+        "Extracted from the richest connected marketplace bio. Updates your default persona in Drafting.".to_string()
     };
     items = items.child(preview_row(
         PreviewRowSpec {
@@ -444,7 +444,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let port_sub = if port_preview.is_none() {
         "No portfolio items or services found on connected profiles.".to_string()
     } else {
-        "Combined unique portfolio and Khamsat service links (Settings → Drafting).".to_string()
+        "Combined unique portfolio and Khamsat service links. Updates your default persona in Drafting.".to_string()
     };
     items = items.child(preview_row(
         PreviewRowSpec {

@@ -557,7 +557,7 @@ impl SettingsTab {
                 "bridge browser extension websocket port 8788 pairing copy rotate token reset origin companion extension chrome web store firefox add-ons release zip send prompt automatically close temporary tab prompt length limit prompt character cap"
             }
             SettingsTab::Drafting => {
-                "drafting prompts proposal runner browser bridge gemini api chat site claude chatgpt model id thinking level temperature max output tokens include past proposals style examples example text limit prompt templates system prompts writing personas language tone experience portfolio restore defaults auto-detect short draft warning linter minimum length"
+                "drafting prompts proposal runner browser bridge gemini api chat site claude chatgpt model id thinking level temperature max output tokens include past proposals style examples example text limit prompt templates system prompts writing personas language tone experience portfolio restore defaults short draft warning linter minimum length"
             }
             SettingsTab::Estimates => {
                 "estimates offer estimation runner gemini decisions api gemini-decision-2 fallback model id thinking level temperature max output tokens browser bridge chat site claude chatgpt price position extra delivery days example bid preview"
@@ -581,9 +581,7 @@ impl SettingsTab {
                 "auto-submit submit on apply click global mode off rules only default on minimum score risk"
             }
             SettingsTab::AutoApply => "auto-apply run on new job arrival quiet hours risk",
-            SettingsTab::Prefill => {
-                "prefill templates plain-text default template category auto-detect"
-            }
+            SettingsTab::Prefill => "prefill templates plain-text default template category",
             SettingsTab::Applications => {
                 "applications proposal sync auto-sync check interval wait after prefill post-prefill delay"
             }
@@ -3235,6 +3233,28 @@ impl AppState {
         );
     }
 
+    /// Silently validates and persists a custom update server URL override as the user types (#107).
+    pub fn auto_save_update_server_url(&mut self) {
+        let Ok(normalized) = validate_update_server_url(&self.update_server_url_input.text) else {
+            return;
+        };
+        if normalized == self.update_server_url {
+            self.update_server_url_error = None;
+            return;
+        }
+        if let Some(engine) = &self.engine
+            && engine.store.set_update_server_url(&normalized).is_err()
+        {
+            return;
+        }
+        self.update_server_url_error = None;
+        self.update_server_url = normalized.clone();
+        self.synced_update_server_url = normalized.clone();
+        if let Some(ref mut upd) = self.updater {
+            upd.set_custom_server_url(normalized);
+        }
+    }
+
     /// Validates, persists, and applies the optional custom update server URL override (#107).
     pub fn save_update_server_url(&mut self) {
         let raw = self.update_server_url_input.text.clone();
@@ -3269,12 +3289,6 @@ impl AppState {
             },
             None,
         );
-    }
-
-    /// Clears the custom update server URL override so Radar reverts to the default feed (#107).
-    pub fn clear_update_server_url(&mut self) {
-        self.update_server_url_input = TextEdit::new("");
-        self.save_update_server_url();
     }
 
     /// Triggers a manual off-UI update check (#107).
@@ -6489,6 +6503,25 @@ impl AppState {
         self.push_toast(msg, None);
     }
 
+    pub fn auto_save_quiet_hours(&mut self) {
+        let start = self.quiet_start_input.text.trim().to_string();
+        let end = self.quiet_end_input.text.trim().to_string();
+        if validate_hhmm_pair(&start, &end).is_err() {
+            return;
+        }
+        if start == self.quiet_hours.start_eet && end == self.quiet_hours.end_eet {
+            return;
+        }
+        self.quiet_hours.start_eet = start;
+        self.quiet_hours.end_eet = end;
+        if let Some(engine) = &self.engine {
+            let _ = engine.store.update_quiet_hours(&self.quiet_hours);
+        }
+        if let Some(h) = &self.auto_apply_handle {
+            h.notify_policy_changed();
+        }
+    }
+
     pub fn save_quiet_hours(&mut self) {
         let start = self.quiet_start_input.text.trim().to_string();
         let end = self.quiet_end_input.text.trim().to_string();
@@ -6523,6 +6556,24 @@ impl AppState {
         };
         self.cleanup_cutoff_days = validated;
         self.cleanup_cutoff_input = TextEdit::new(validated.to_string());
+        self.cleanup_cutoff_error = None;
+        if let Some(eng) = &self.engine {
+            let _ = eng.store.set_cleanup_cutoff_days(validated);
+        }
+    }
+
+    pub fn auto_save_cleanup_cutoff_input(&mut self) {
+        let Ok(days) = self.cleanup_cutoff_input.text.trim().parse::<u32>() else {
+            return;
+        };
+        let Ok(validated) = validate_cleanup_cutoff_days(days) else {
+            return;
+        };
+        if validated == self.cleanup_cutoff_days {
+            self.cleanup_cutoff_error = None;
+            return;
+        }
+        self.cleanup_cutoff_days = validated;
         self.cleanup_cutoff_error = None;
         if let Some(eng) = &self.engine {
             let _ = eng.store.set_cleanup_cutoff_days(validated);
@@ -6623,6 +6674,27 @@ impl AppState {
             format!("Backup schedule set to {}", cadence.display_name()),
             None,
         );
+    }
+
+    pub fn auto_save_backup_retention_input(&mut self) {
+        let Ok(n) = self.backup_retention_input.text.trim().parse::<u32>() else {
+            return;
+        };
+        let Ok(count) = validate_backup_retention_count(n) else {
+            return;
+        };
+        if count == self.backup_retention_count {
+            self.backup_retention_error = None;
+            return;
+        }
+        self.backup_retention_count = count;
+        self.backup_retention_error = None;
+        if let Some(eng) = &self.engine {
+            if eng.store.set_backup_retention_count(count).is_err() {
+                return;
+            }
+            eng.notify_local_config();
+        }
     }
 
     pub fn save_backup_retention_input(&mut self) {
@@ -6917,6 +6989,40 @@ impl AppState {
         });
     }
 
+    pub fn auto_save_tracked_event_retention_input(&mut self) {
+        let Ok(d) = self
+            .tracked_event_retention_input
+            .text
+            .trim()
+            .parse::<u32>()
+        else {
+            return;
+        };
+        let Ok(days) = validate_tracked_event_retention_days(d) else {
+            return;
+        };
+        if days == self.tracked_event_retention_days {
+            self.tracked_event_retention_error = None;
+            return;
+        }
+        self.tracked_event_retention_error = None;
+        self.tracked_event_retention_days = days;
+        self.synced_tracked_event_retention = days.to_string();
+        if let Some(eng) = &self.engine {
+            if eng.store.set_tracked_event_retention_days(days).is_err() {
+                return;
+            }
+            if self.monitoring_mode == MonitoringMode::Radar
+                && let Some(rt) = &self.tokio_handle
+            {
+                let eng_c = eng.clone();
+                rt.spawn(async move {
+                    let _ = eng_c.update_server_retention_days(days).await;
+                });
+            }
+        }
+    }
+
     pub fn save_tracked_event_retention_input(&mut self) {
         let parsed = self
             .tracked_event_retention_input
@@ -6986,6 +7092,25 @@ impl AppState {
         }
     }
 
+    pub fn auto_save_ui_zoom_input(&mut self) {
+        let Ok(z) = self.ui_zoom_input.text.trim().parse::<f32>() else {
+            return;
+        };
+        let Ok(validated) = validate_ui_zoom(z) else {
+            return;
+        };
+        let rounded = (validated * 100.0).round() / 100.0;
+        if (rounded - self.ui_zoom).abs() < 0.001 {
+            self.ui_zoom_error = None;
+            return;
+        }
+        self.ui_zoom = rounded;
+        self.ui_zoom_error = None;
+        if let Some(eng) = &self.engine {
+            let _ = eng.store.set_ui_zoom(rounded);
+        }
+    }
+
     pub fn save_ui_zoom_input(&mut self) {
         let parsed = self.ui_zoom_input.text.trim().parse::<f32>();
         match parsed {
@@ -7039,6 +7164,17 @@ impl AppState {
             format!("Preferred browser set to {trimmed}")
         };
         self.push_toast(msg, None);
+    }
+
+    pub fn auto_save_custom_preferred_browser(&mut self) {
+        let val = self.preferred_browser_custom_input.text.trim().to_string();
+        if val.is_empty() || val == self.preferred_browser {
+            return;
+        }
+        self.preferred_browser = val.clone();
+        if let Some(eng) = &self.engine {
+            let _ = eng.store.set_preferred_browser(&val);
+        }
     }
 
     pub fn save_custom_preferred_browser(&mut self) {
@@ -7565,6 +7701,28 @@ impl AppState {
         self.persist_notification_preferences();
     }
 
+    pub fn auto_save_notification_batch_threshold(&mut self) {
+        let Ok(parsed) = self
+            .notification_batch_threshold_input
+            .text
+            .trim()
+            .parse::<u32>()
+        else {
+            return;
+        };
+        let Ok(threshold) = validate_notification_batch_threshold(parsed) else {
+            return;
+        };
+        if threshold == self.notification_prefs.batch_summary_threshold {
+            self.notification_batch_threshold_error = None;
+            return;
+        }
+        self.notification_batch_threshold_error = None;
+        self.notification_prefs.batch_summary_threshold = threshold;
+        self.synced_notification_batch_threshold = threshold.to_string();
+        self.persist_notification_preferences();
+    }
+
     /// Validates and saves the notification batch summary threshold (`2..=50`) (#94).
     pub fn save_notification_batch_threshold(&mut self) {
         let raw = self.notification_batch_threshold_input.text.trim();
@@ -7674,6 +7832,29 @@ impl AppState {
         }
     }
 
+    pub fn auto_save_server_schedule(&mut self) {
+        let start = self.server_start_input.text.trim().to_string();
+        let end = self.server_end_input.text.trim().to_string();
+        if validate_hhmm_pair(&start, &end).is_err() {
+            return;
+        }
+        if start == self.last_synced_server_start && end == self.last_synced_server_end {
+            return;
+        }
+        self.last_synced_server_start = start.clone();
+        self.last_synced_server_end = end.clone();
+        if let Some(snap) = self.server_health.as_mut() {
+            snap.config.window_start_eet = start.clone();
+            snap.config.window_end_eet = end.clone();
+        }
+        if let (Some(engine), Some(rt)) = (&self.engine, &self.tokio_handle) {
+            let eng = engine.clone();
+            rt.spawn(async move {
+                let _ = eng.update_server_schedule(&start, &end).await;
+            });
+        }
+    }
+
     pub fn save_server_schedule(&mut self) {
         let start = self.server_start_input.text.trim().to_string();
         let end = self.server_end_input.text.trim().to_string();
@@ -7751,6 +7932,22 @@ impl AppState {
 
     pub fn synced_local_window(&self) -> (&str, &str) {
         (&self.synced_local_start, &self.synced_local_end)
+    }
+
+    pub fn auto_save_local_window(&mut self) {
+        let start = self.local_start_input.text.trim().to_string();
+        let end = self.local_end_input.text.trim().to_string();
+        if validate_hhmm_pair(&start, &end).is_err() {
+            return;
+        }
+        if start == self.synced_local_start && end == self.synced_local_end {
+            return;
+        }
+        self.synced_local_start = start.clone();
+        self.synced_local_end = end.clone();
+        if let Some(engine) = &self.engine {
+            let _ = engine.set_local_window(&start, &end);
+        }
     }
 
     pub fn save_local_window(&mut self) {
@@ -7838,6 +8035,50 @@ impl AppState {
             },
             None,
         );
+    }
+
+    pub fn auto_save_moli_settings(&mut self) {
+        let Ok(readiness_secs) = self.moli_readiness_timeout_input.text.trim().parse::<u64>()
+        else {
+            return;
+        };
+        let Ok(process_secs) = self.moli_process_timeout_input.text.trim().parse::<u64>() else {
+            return;
+        };
+        if validate_moli_timeouts(readiness_secs, process_secs).is_err() {
+            return;
+        }
+        let path_to_persist = if self.moli_env_overrides.moli_path.is_some() {
+            self.synced_moli_path.clone()
+        } else {
+            normalize_moli_path(&self.moli_path_input.text)
+        };
+        let r_str = readiness_secs.to_string();
+        let p_str = process_secs.to_string();
+        if path_to_persist == self.synced_moli_path
+            && r_str == self.synced_moli_readiness_secs
+            && p_str == self.synced_moli_process_secs
+        {
+            self.moli_timeout_error = None;
+            return;
+        }
+        self.moli_timeout_error = None;
+        if let Some(engine) = &self.engine
+            && engine
+                .apply_moli_settings(
+                    self.moli_enabled,
+                    &path_to_persist,
+                    readiness_secs,
+                    process_secs,
+                )
+                .is_err()
+        {
+            return;
+        }
+        self.synced_moli_path = path_to_persist;
+        self.synced_moli_readiness_secs = r_str;
+        self.synced_moli_process_secs = p_str;
+        self.refresh_browser_fallback_status();
     }
 
     pub fn save_moli_settings(&mut self) {
@@ -7948,6 +8189,37 @@ impl AppState {
             return;
         }
         self.apply_proxy_settings_now(mode);
+    }
+
+    pub fn auto_save_proxy_url(&mut self) {
+        if self.proxy_mode != ProxyMode::Custom {
+            return;
+        }
+        let raw_url = self.proxy_url_input.text.trim();
+        if raw_url.is_empty() {
+            return;
+        }
+        let Ok(normalized_url) = validate_proxy_url(raw_url) else {
+            return;
+        };
+        if normalized_url == self.synced_proxy_url {
+            self.proxy_url_error = None;
+            return;
+        }
+        let creds = self.secrets.read_proxy_credentials().ok().flatten();
+        if let Some(engine) = &self.engine {
+            match engine.apply_proxy_settings(ProxyMode::Custom, &normalized_url, creds) {
+                Ok(resolved) => {
+                    self.proxy_status_summary = resolved.safe_summary();
+                }
+                Err(_) => return,
+            }
+        } else {
+            self.synced_proxy_url = normalized_url.clone();
+            self.refresh_proxy_status();
+        }
+        self.proxy_url_error = None;
+        self.synced_proxy_url = normalized_url;
     }
 
     pub fn save_proxy_settings(&mut self) {

@@ -112,84 +112,65 @@ pub fn providers_pane(s: &AppState, k: &Kit) -> El {
             .key("providers-privacy-btn"),
         );
 
-    let gemini_card =
-        group_card(
+    let mut gemini_rows = vec![
+        stacked_setting_row(
+            "API key",
+            Some(if s.gemini_key_configured {
+                "Stored in your OS password storage"
+            } else {
+                "Not set yet. Stored only in your OS password storage"
+            }),
+            key_controls,
             k,
-            vec![
-                stacked_setting_row(
-                    "API key",
-                    Some(if s.gemini_key_configured {
-                        "Stored in your OS password storage"
-                    } else {
-                        "Not set yet. Stored only in your OS password storage"
-                    }),
-                    key_controls,
-                    k,
-                ),
-                stacked_setting_row(
-                    "Custom base URL",
-                    Some(s.gemini_base_url_error.as_deref().unwrap_or(
-                        "Optional HTTPS endpoint (blank uses the default Gemini endpoint)",
-                    )),
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(6.0)
-                        .center_y()
-                        .child(
-                            TextInput::new(&s.gemini_base_url_input)
-                                .label("Custom Gemini base URL")
-                                .placeholder(DEFAULT_GEMINI_BASE_URL)
-                                .width(None)
-                                .on_edit(|st: &mut AppState| &mut st.gemini_base_url_input)
-                                .build(k)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .key("gemini-base-url-input"),
-                        )
-                        .child(
-                            Button::new("Save")
-                                .variant(ButtonVariant::Neutral)
-                                .control_size(ControlSize::Regular)
-                                .on_press(|st: &mut AppState| st.save_providers_settings())
-                                .build(k)
-                                .key("gemini-base-url-save-btn"),
-                        ),
-                    k,
-                ),
-                setting_row(
-                    "Data notice",
-                    Some("Ask once before sending job text to Gemini"),
-                    privacy_controls,
-                    k,
-                ),
-                setting_row(
-                    "Connection check",
-                    Some(test_status),
-                    Button::new(if s.gemini_testing {
-                        "Testing…"
-                    } else {
-                        "Test"
-                    })
-                    .variant(ButtonVariant::Neutral)
-                    .disabled(s.gemini_testing)
-                    .on_press(|st: &mut AppState| st.test_gemini_connection_now())
-                    .build(k)
-                    .key("gemini-test-btn"),
-                    k,
-                ),
-            ],
-        );
+        ),
+        stacked_setting_row(
+            "Custom base URL",
+            Some(
+                s.gemini_base_url_error
+                    .as_deref()
+                    .unwrap_or("Optional HTTPS endpoint (blank uses the default Gemini endpoint)"),
+            ),
+            TextInput::new(&s.gemini_base_url_input)
+                .label("Custom Gemini base URL")
+                .placeholder(DEFAULT_GEMINI_BASE_URL)
+                .width(None)
+                .on_edit(|st: &mut AppState| &mut st.gemini_base_url_input)
+                .on_change(|st: &mut AppState, _| st.auto_save_providers_settings())
+                .on_submit(|st: &mut AppState, _| st.save_providers_settings())
+                .build(k)
+                .key("gemini-base-url-input"),
+            k,
+        ),
+        setting_row(
+            "Data notice",
+            Some("Ask once before sending job text to Gemini"),
+            privacy_controls,
+            k,
+        ),
+        setting_row(
+            "Connection check",
+            Some(test_status),
+            Button::new(if s.gemini_testing {
+                "Testing…"
+            } else {
+                "Test"
+            })
+            .variant(ButtonVariant::Neutral)
+            .disabled(s.gemini_testing)
+            .on_press(|st: &mut AppState| st.test_gemini_connection_now())
+            .build(k)
+            .key("gemini-test-btn"),
+            k,
+        ),
+    ];
+    crate::ui::settings_advanced::append_providers_advanced_rows(&mut gemini_rows, s, k);
 
     col()
         .w_full()
         .min_w(0.0)
         .gap(12.0)
         .child(section_header("Gemini API", None, k))
-        .child(gemini_card)
-        .child(crate::ui::settings_advanced::providers_advanced_section(
-            s, k,
-        ))
+        .child(group_card(k, gemini_rows))
 }
 
 /// Settings -> Bridge: shared loopback browser bridge, port, pairing, extension links,
@@ -214,79 +195,65 @@ pub fn bridge_pane(s: &AppState, k: &Kit) -> El {
         (warning_color(k), desc)
     };
 
-    let bridge_card = group_card(
-        k,
-        vec![
-            setting_row(
-                "Browser extension bridge",
-                Some(&bridge_desc),
-                row()
-                    .gap(8.0)
-                    .center_y()
-                    .child(status_dot(bridge_dot_color, 7.0))
-                    .child(
-                        Switch::new(s.ai_settings.bridge_enabled)
-                            .key("bridge-enabled-toggle")
-                            .label("Browser extension bridge")
-                            .hide_label()
-                            .on_toggle(|st: &mut AppState| st.toggle_bridge_enabled())
-                            .build(k),
-                    ),
-                k,
-            ),
-            setting_row(
-                "Bridge port",
-                Some(s.bridge_port_error.as_deref().unwrap_or(
-                    "Local port number used by the bridge (8787 is reserved for the server)",
-                )),
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        TextInput::new(&s.bridge_port_input)
-                            .label("Bridge port")
-                            .width(Some(72.0))
-                            .invalid(s.bridge_port_error.is_some())
-                            .on_edit(|st: &mut AppState| &mut st.bridge_port_input)
-                            .on_change(|st: &mut AppState, _| st.bridge_port_error = None)
-                            .on_submit(|st: &mut AppState, _| st.save_bridge_settings())
-                            .build(k)
-                            .key("bridge-port-input"),
-                    )
-                    .child(
-                        Button::new("Save")
-                            .variant(ButtonVariant::Neutral)
-                            .control_size(ControlSize::Regular)
-                            .on_press(|st: &mut AppState| st.save_bridge_settings())
-                            .build(k)
-                            .key("bridge-port-save-btn"),
-                    ),
-                k,
-            ),
-            setting_row(
-                "Send prompt automatically",
-                Some("Click Send for you after pasting the prompt into the chat tab"),
-                Switch::new(s.ai_settings.auto_click_generate)
-                    .key("bridge-autoclick-toggle")
-                    .label("Send prompt automatically")
-                    .hide_label()
-                    .on_toggle(|st: &mut AppState| st.toggle_bridge_auto_click_generate())
-                    .build(k),
-                k,
-            ),
-            setting_row(
-                "Close temporary tab when done",
-                Some("Close tabs Radar opened after drafting or proposal sync finishes"),
-                Switch::new(s.ai_settings.close_cold_launched_tab)
-                    .key("bridge-close-launched-tab-toggle")
-                    .label("Close temporary tab when done")
-                    .hide_label()
-                    .on_toggle(|st: &mut AppState| st.toggle_close_cold_launched_tab())
-                    .build(k),
-                k,
-            ),
-        ],
-    );
+    let mut bridge_rows = vec![
+        setting_row(
+            "Browser extension bridge",
+            Some(&bridge_desc),
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(status_dot(bridge_dot_color, 7.0))
+                .child(
+                    Switch::new(s.ai_settings.bridge_enabled)
+                        .key("bridge-enabled-toggle")
+                        .label("Browser extension bridge")
+                        .hide_label()
+                        .on_toggle(|st: &mut AppState| st.toggle_bridge_enabled())
+                        .build(k),
+                ),
+            k,
+        ),
+        setting_row(
+            "Bridge port",
+            Some(s.bridge_port_error.as_deref().unwrap_or(
+                "Local port number used by the bridge (8787 is reserved for the server)",
+            )),
+            TextInput::new(&s.bridge_port_input)
+                .label("Bridge port")
+                .width(Some(72.0))
+                .invalid(s.bridge_port_error.is_some())
+                .on_edit(|st: &mut AppState| &mut st.bridge_port_input)
+                .on_change(|st: &mut AppState, _| st.auto_save_bridge_settings())
+                .on_submit(|st: &mut AppState, _| st.save_bridge_settings())
+                .build(k)
+                .key("bridge-port-input"),
+            k,
+        ),
+        setting_row(
+            "Send prompt automatically",
+            Some("Click Send for you after pasting the prompt into the chat tab"),
+            Switch::new(s.ai_settings.auto_click_generate)
+                .key("bridge-autoclick-toggle")
+                .label("Send prompt automatically")
+                .hide_label()
+                .on_toggle(|st: &mut AppState| st.toggle_bridge_auto_click_generate())
+                .build(k),
+            k,
+        ),
+        setting_row(
+            "Close temporary tab when done",
+            Some("Close tabs Radar opened after drafting or proposal sync finishes"),
+            Switch::new(s.ai_settings.close_cold_launched_tab)
+                .key("bridge-close-launched-tab-toggle")
+                .label("Close temporary tab when done")
+                .hide_label()
+                .on_toggle(|st: &mut AppState| st.toggle_close_cold_launched_tab())
+                .build(k),
+            k,
+        ),
+    ];
+    crate::ui::settings_advanced::append_bridge_advanced_rows(&mut bridge_rows, s, k);
+    let bridge_card = group_card(k, bridge_rows);
 
     let pairing_card = group_card(
         k,
@@ -408,7 +375,6 @@ pub fn bridge_pane(s: &AppState, k: &Kit) -> El {
                 .child(section_header("Companion extension", None, k))
                 .child(extension_card),
         )
-        .child(crate::ui::settings_advanced::bridge_advanced_section(s, k))
 }
 
 /// Settings -> Drafting: independent per-feature mode + model configuration, style example
@@ -477,27 +443,15 @@ pub fn drafting_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         model_rows.push(setting_row(
             "Model ID",
             Some("Default gemini-helium (separate from Estimates)"),
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    TextInput::new(&s.drafting_model_input)
-                        .label("Drafting Gemini model ID")
-                        .placeholder(DEFAULT_GEMINI_MODEL_ID)
-                        .width(Some(180.0))
-                        .on_edit(|st: &mut AppState| &mut st.drafting_model_input)
-                        .on_submit(|st: &mut AppState, _| st.save_drafting_model_settings())
-                        .build(k)
-                        .key("drafting-model-input"),
-                )
-                .child(
-                    Button::new("Save")
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|st: &mut AppState| st.save_drafting_model_settings())
-                        .build(k)
-                        .key("drafting-settings-save-btn"),
-                ),
+            TextInput::new(&s.drafting_model_input)
+                .label("Drafting Gemini model ID")
+                .placeholder(DEFAULT_GEMINI_MODEL_ID)
+                .width(Some(180.0))
+                .on_edit(|st: &mut AppState| &mut st.drafting_model_input)
+                .on_change(|st: &mut AppState, _| st.auto_save_drafting_model_settings())
+                .on_submit(|st: &mut AppState, _| st.save_drafting_model_settings())
+                .build(k)
+                .key("drafting-model-input"),
             k,
         ));
     }
@@ -560,54 +514,30 @@ pub fn drafting_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             param_rows.push(setting_row(
                 "Temperature",
                 Some("Lower values stay more predictable (default 0.4)"),
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        TextInput::new(&s.drafting_temp_input)
-                            .label("Drafting temperature")
-                            .placeholder("0.4")
-                            .width(Some(68.0))
-                            .on_edit(|st: &mut AppState| &mut st.drafting_temp_input)
-                            .on_submit(|st: &mut AppState, _| st.save_drafting_model_settings())
-                            .build(k)
-                            .key("drafting-temp-input"),
-                    )
-                    .child(
-                        Button::new("Save")
-                            .variant(ButtonVariant::Neutral)
-                            .control_size(ControlSize::Regular)
-                            .on_press(|st: &mut AppState| st.save_drafting_model_settings())
-                            .build(k)
-                            .key("drafting-temp-save-btn"),
-                    ),
+                TextInput::new(&s.drafting_temp_input)
+                    .label("Drafting temperature")
+                    .placeholder("0.4")
+                    .width(Some(68.0))
+                    .on_edit(|st: &mut AppState| &mut st.drafting_temp_input)
+                    .on_change(|st: &mut AppState, _| st.auto_save_drafting_model_settings())
+                    .on_submit(|st: &mut AppState, _| st.save_drafting_model_settings())
+                    .build(k)
+                    .key("drafting-temp-input"),
                 k,
             ));
         }
         param_rows.push(setting_row(
             "Max output tokens",
             Some("Maximum reply length (default 8192; blank uses model default)"),
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    TextInput::new(&s.drafting_max_tokens_input)
-                        .label("Drafting max output tokens")
-                        .placeholder("8192")
-                        .width(Some(88.0))
-                        .on_edit(|st: &mut AppState| &mut st.drafting_max_tokens_input)
-                        .on_submit(|st: &mut AppState, _| st.save_drafting_model_settings())
-                        .build(k)
-                        .key("drafting-max-tokens-input"),
-                )
-                .child(
-                    Button::new("Save")
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|st: &mut AppState| st.save_drafting_model_settings())
-                        .build(k)
-                        .key("drafting-max-tokens-save-btn"),
-                ),
+            TextInput::new(&s.drafting_max_tokens_input)
+                .label("Drafting max output tokens")
+                .placeholder("8192")
+                .width(Some(88.0))
+                .on_edit(|st: &mut AppState| &mut st.drafting_max_tokens_input)
+                .on_change(|st: &mut AppState, _| st.auto_save_drafting_model_settings())
+                .on_submit(|st: &mut AppState, _| st.save_drafting_model_settings())
+                .build(k)
+                .key("drafting-max-tokens-input"),
             k,
         ));
         let params_card = group_card(k, param_rows);
@@ -666,62 +596,61 @@ pub fn drafting_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             .child(unit_text(unit))
     };
 
-    let composer_defaults_card = group_card(
-        k,
-        vec![
-            setting_row(
-                "Include past proposals",
-                Some("Turn on style examples from your sent proposals"),
-                Switch::new(s.ai_settings.default_include_style_examples)
-                    .key("prompts-default-include-examples-toggle")
-                    .label("Include past proposals")
-                    .hide_label()
-                    .on_toggle(|st: &mut AppState| st.toggle_default_include_style_examples())
-                    .build(k),
-                k,
+    let mut composer_defaults_rows = vec![
+        setting_row(
+            "Include past proposals",
+            Some("Turn on style examples from your sent proposals"),
+            Switch::new(s.ai_settings.default_include_style_examples)
+                .key("prompts-default-include-examples-toggle")
+                .label("Include past proposals")
+                .hide_label()
+                .on_toggle(|st: &mut AppState| st.toggle_default_include_style_examples())
+                .build(k),
+            k,
+        ),
+        setting_row(
+            "Default system prompt",
+            Some("Used unless a template or rule picks another"),
+            policy_sys_select,
+            k,
+        ),
+        setting_row(
+            "Past proposals to include",
+            Some("Number of sent proposals copied as examples (1 to 10)"),
+            num_row(
+                TextInput::new(&s.pol_style_limit_input)
+                    .label("Past proposals to include")
+                    .placeholder("3")
+                    .width(Some(88.0))
+                    .on_edit(|st: &mut AppState| &mut st.pol_style_limit_input)
+                    .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                    .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
+                    .build(k)
+                    .key("pol-style-limit-input"),
+                "examples",
             ),
-            setting_row(
-                "Default system prompt",
-                Some("Used unless a template or rule picks another"),
-                policy_sys_select,
-                k,
+            k,
+        ),
+        setting_row(
+            "Example text limit",
+            Some("Max characters copied from past proposals (500 to 20,000)"),
+            num_row(
+                TextInput::new(&s.pol_max_example_chars_input)
+                    .label("Example text limit")
+                    .placeholder("6000")
+                    .width(Some(88.0))
+                    .on_edit(|st: &mut AppState| &mut st.pol_max_example_chars_input)
+                    .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                    .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
+                    .build(k)
+                    .key("pol-max-example-chars-input"),
+                "chars",
             ),
-            setting_row(
-                "Past proposals to include",
-                Some("Number of sent proposals copied as examples (1 to 10)"),
-                num_row(
-                    TextInput::new(&s.pol_style_limit_input)
-                        .label("Past proposals to include")
-                        .placeholder("3")
-                        .width(Some(88.0))
-                        .on_edit(|st: &mut AppState| &mut st.pol_style_limit_input)
-                        .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
-                        .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
-                        .build(k)
-                        .key("pol-style-limit-input"),
-                    "examples",
-                ),
-                k,
-            ),
-            setting_row(
-                "Example text limit",
-                Some("Max characters copied from past proposals (500 to 20,000)"),
-                num_row(
-                    TextInput::new(&s.pol_max_example_chars_input)
-                        .label("Example text limit")
-                        .placeholder("6000")
-                        .width(Some(88.0))
-                        .on_edit(|st: &mut AppState| &mut st.pol_max_example_chars_input)
-                        .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
-                        .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
-                        .build(k)
-                        .key("pol-max-example-chars-input"),
-                    "chars",
-                ),
-                k,
-            ),
-        ],
-    );
+            k,
+        ),
+    ];
+    crate::ui::settings_advanced::append_drafting_advanced_rows(&mut composer_defaults_rows, s, k);
+    let composer_defaults_card = group_card(k, composer_defaults_rows);
 
     // --- System prompts ---
     let sp_rows: Vec<El> = if s.system_prompts.is_empty() {
@@ -913,9 +842,6 @@ pub fn drafting_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .child(group_card(k, sp_rows)),
         )
         .child(crate::ui::settings_templates::personas_section(s, k))
-        .child(crate::ui::settings_advanced::drafting_advanced_section(
-            s, k,
-        ))
 }
 
 /// Settings -> Estimates: independent runner and model configuration plus bid defaults.
@@ -980,53 +906,29 @@ pub fn estimates_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             model_rows.push(setting_row(
                 "Primary model",
                 Some("Main model used for estimates (default gemini-decision-2)"),
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        TextInput::new(&s.estimate_decisions_model_input)
-                            .label("Estimates primary model ID")
-                            .placeholder(DEFAULT_GEMINI_DECISION_MODEL_ID)
-                            .width(Some(180.0))
-                            .on_edit(|st: &mut AppState| &mut st.estimate_decisions_model_input)
-                            .on_submit(|st: &mut AppState, _| st.save_estimate_model_settings())
-                            .build(k)
-                            .key("estimate-decisions-model-input"),
-                    )
-                    .child(
-                        Button::new("Save")
-                            .variant(ButtonVariant::Neutral)
-                            .control_size(ControlSize::Regular)
-                            .on_press(|st: &mut AppState| st.save_estimate_model_settings())
-                            .build(k)
-                            .key("estimate-settings-save-btn"),
-                    ),
+                TextInput::new(&s.estimate_decisions_model_input)
+                    .label("Estimates primary model ID")
+                    .placeholder(DEFAULT_GEMINI_DECISION_MODEL_ID)
+                    .width(Some(180.0))
+                    .on_edit(|st: &mut AppState| &mut st.estimate_decisions_model_input)
+                    .on_change(|st: &mut AppState, _| st.auto_save_estimate_model_settings())
+                    .on_submit(|st: &mut AppState, _| st.save_estimate_model_settings())
+                    .build(k)
+                    .key("estimate-decisions-model-input"),
                 k,
             ));
             model_rows.push(setting_row(
                 "Fallback model",
                 Some("Backup model used if the primary is busy or unavailable"),
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        TextInput::new(&s.estimate_model_input)
-                            .label("Estimates fallback model ID")
-                            .placeholder(DEFAULT_GEMINI_MODEL_ID)
-                            .width(Some(180.0))
-                            .on_edit(|st: &mut AppState| &mut st.estimate_model_input)
-                            .on_submit(|st: &mut AppState, _| st.save_estimate_model_settings())
-                            .build(k)
-                            .key("estimate-model-input"),
-                    )
-                    .child(
-                        Button::new("Save")
-                            .variant(ButtonVariant::Neutral)
-                            .control_size(ControlSize::Regular)
-                            .on_press(|st: &mut AppState| st.save_estimate_model_settings())
-                            .build(k)
-                            .key("estimate-fallback-save-btn"),
-                    ),
+                TextInput::new(&s.estimate_model_input)
+                    .label("Estimates fallback model ID")
+                    .placeholder(DEFAULT_GEMINI_MODEL_ID)
+                    .width(Some(180.0))
+                    .on_edit(|st: &mut AppState| &mut st.estimate_model_input)
+                    .on_change(|st: &mut AppState, _| st.auto_save_estimate_model_settings())
+                    .on_submit(|st: &mut AppState, _| st.save_estimate_model_settings())
+                    .build(k)
+                    .key("estimate-model-input"),
                 k,
             ));
         }
@@ -1034,27 +936,15 @@ pub fn estimates_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             model_rows.push(setting_row(
                 "Model ID",
                 Some("Default gemini-helium (separate from Drafting)"),
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        TextInput::new(&s.estimate_model_input)
-                            .label("Estimates model ID")
-                            .placeholder(DEFAULT_GEMINI_MODEL_ID)
-                            .width(Some(180.0))
-                            .on_edit(|st: &mut AppState| &mut st.estimate_model_input)
-                            .on_submit(|st: &mut AppState, _| st.save_estimate_model_settings())
-                            .build(k)
-                            .key("estimate-model-input"),
-                    )
-                    .child(
-                        Button::new("Save")
-                            .variant(ButtonVariant::Neutral)
-                            .control_size(ControlSize::Regular)
-                            .on_press(|st: &mut AppState| st.save_estimate_model_settings())
-                            .build(k)
-                            .key("estimate-settings-save-btn"),
-                    ),
+                TextInput::new(&s.estimate_model_input)
+                    .label("Estimates model ID")
+                    .placeholder(DEFAULT_GEMINI_MODEL_ID)
+                    .width(Some(180.0))
+                    .on_edit(|st: &mut AppState| &mut st.estimate_model_input)
+                    .on_change(|st: &mut AppState, _| st.auto_save_estimate_model_settings())
+                    .on_submit(|st: &mut AppState, _| st.save_estimate_model_settings())
+                    .build(k)
+                    .key("estimate-model-input"),
                 k,
             ));
         }
@@ -1123,54 +1013,30 @@ pub fn estimates_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             param_rows.push(setting_row(
                 "Temperature",
                 Some("Lower values keep estimates more steady (default 0.4)"),
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        TextInput::new(&s.estimate_temp_input)
-                            .label("Estimates temperature")
-                            .placeholder("0.4")
-                            .width(Some(72.0))
-                            .on_edit(|st: &mut AppState| &mut st.estimate_temp_input)
-                            .on_submit(|st: &mut AppState, _| st.save_estimate_model_settings())
-                            .build(k)
-                            .key("estimate-temp-input"),
-                    )
-                    .child(
-                        Button::new("Save")
-                            .variant(ButtonVariant::Neutral)
-                            .control_size(ControlSize::Regular)
-                            .on_press(|st: &mut AppState| st.save_estimate_model_settings())
-                            .build(k)
-                            .key("estimate-temp-save-btn"),
-                    ),
+                TextInput::new(&s.estimate_temp_input)
+                    .label("Estimates temperature")
+                    .placeholder("0.4")
+                    .width(Some(72.0))
+                    .on_edit(|st: &mut AppState| &mut st.estimate_temp_input)
+                    .on_change(|st: &mut AppState, _| st.auto_save_estimate_model_settings())
+                    .on_submit(|st: &mut AppState, _| st.save_estimate_model_settings())
+                    .build(k)
+                    .key("estimate-temp-input"),
                 k,
             ));
         }
         param_rows.push(setting_row(
             "Max output tokens",
             Some("Default 8192 tokens (leave blank to use the model default)"),
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    TextInput::new(&s.estimate_max_tokens_input)
-                        .label("Estimates max output tokens")
-                        .placeholder("8192")
-                        .width(Some(88.0))
-                        .on_edit(|st: &mut AppState| &mut st.estimate_max_tokens_input)
-                        .on_submit(|st: &mut AppState, _| st.save_estimate_model_settings())
-                        .build(k)
-                        .key("estimate-max-tokens-input"),
-                )
-                .child(
-                    Button::new("Save")
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|st: &mut AppState| st.save_estimate_model_settings())
-                        .build(k)
-                        .key("estimate-max-tokens-save-btn"),
-                ),
+            TextInput::new(&s.estimate_max_tokens_input)
+                .label("Estimates max output tokens")
+                .placeholder("8192")
+                .width(Some(88.0))
+                .on_edit(|st: &mut AppState| &mut st.estimate_max_tokens_input)
+                .on_change(|st: &mut AppState, _| st.auto_save_estimate_model_settings())
+                .on_submit(|st: &mut AppState, _| st.save_estimate_model_settings())
+                .build(k)
+                .key("estimate-max-tokens-input"),
             k,
         ));
         let params_card = group_card(k, param_rows);
@@ -1234,20 +1100,15 @@ pub fn applications_pane(s: &AppState, k: &Kit) -> El {
                             .width(Some(64.0))
                             .invalid(auto_sync_invalid)
                             .on_edit(|st: &mut AppState| &mut st.proposal_auto_sync_interval_input)
-                            .on_change(|st: &mut AppState, _| st.proposal_auto_sync_error = None)
+                            .on_change(|st: &mut AppState, _| {
+                                st.proposal_auto_sync_error = None;
+                                st.auto_save_application_sync_settings();
+                            })
                             .on_submit(|st: &mut AppState, _| st.save_application_sync_settings())
                             .build(k)
                             .key("proposal-auto-sync-interval-input"),
                     )
-                    .child(text("min").font(k.ty.small).color(k.c.text_faint))
-                    .child(
-                        Button::new("Save")
-                            .variant(ButtonVariant::Neutral)
-                            .control_size(ControlSize::Regular)
-                            .on_press(|st: &mut AppState| st.save_application_sync_settings())
-                            .build(k)
-                            .key("proposal-auto-sync-interval-save-btn"),
-                    ),
+                    .child(text("min").font(k.ty.small).color(k.c.text_faint)),
                 k,
             ),
             setting_row(
@@ -1263,20 +1124,15 @@ pub fn applications_pane(s: &AppState, k: &Kit) -> El {
                             .width(Some(64.0))
                             .invalid(auto_sync_invalid)
                             .on_edit(|st: &mut AppState| &mut st.proposal_post_prefill_delay_input)
-                            .on_change(|st: &mut AppState, _| st.proposal_auto_sync_error = None)
+                            .on_change(|st: &mut AppState, _| {
+                                st.proposal_auto_sync_error = None;
+                                st.auto_save_application_sync_settings();
+                            })
                             .on_submit(|st: &mut AppState, _| st.save_application_sync_settings())
                             .build(k)
                             .key("proposal-post-prefill-delay-input"),
                     )
-                    .child(text("sec").font(k.ty.small).color(k.c.text_faint))
-                    .child(
-                        Button::new("Save")
-                            .variant(ButtonVariant::Neutral)
-                            .control_size(ControlSize::Regular)
-                            .on_press(|st: &mut AppState| st.save_application_sync_settings())
-                            .build(k)
-                            .key("proposal-post-prefill-delay-save-btn"),
-                    ),
+                    .child(text("sec").font(k.ty.small).color(k.c.text_faint)),
                 k,
             ),
             setting_row(
@@ -1390,53 +1246,29 @@ pub fn score_check_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 rows.push(setting_row(
                     "Primary model",
                     Some("Main model used for score checks (default gemini-decision-2)"),
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .child(
-                            TextInput::new(&s.scoring_decisions_model_input)
-                                .label("Score check primary model ID")
-                                .placeholder(DEFAULT_GEMINI_DECISION_MODEL_ID)
-                                .width(Some(180.0))
-                                .on_edit(|st: &mut AppState| &mut st.scoring_decisions_model_input)
-                                .on_submit(|st: &mut AppState, _| st.save_scoring_model_settings())
-                                .build(k)
-                                .key("scoring-model-decisions-input"),
-                        )
-                        .child(
-                            Button::new("Save")
-                                .variant(ButtonVariant::Neutral)
-                                .control_size(ControlSize::Regular)
-                                .on_press(|st: &mut AppState| st.save_scoring_model_settings())
-                                .build(k)
-                                .key("scoring-decisions-save-btn"),
-                        ),
+                    TextInput::new(&s.scoring_decisions_model_input)
+                        .label("Score check primary model ID")
+                        .placeholder(DEFAULT_GEMINI_DECISION_MODEL_ID)
+                        .width(Some(180.0))
+                        .on_edit(|st: &mut AppState| &mut st.scoring_decisions_model_input)
+                        .on_change(|st: &mut AppState, _| st.auto_save_scoring_model_settings())
+                        .on_submit(|st: &mut AppState, _| st.save_scoring_model_settings())
+                        .build(k)
+                        .key("scoring-model-decisions-input"),
                     k,
                 ));
                 rows.push(setting_row(
                     "Fallback model",
                     Some("Backup model used if the primary is busy or unavailable"),
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .child(
-                            TextInput::new(&s.scoring_model_input)
-                                .label("Score check fallback model ID")
-                                .placeholder(DEFAULT_GEMINI_MODEL_ID)
-                                .width(Some(180.0))
-                                .on_edit(|st: &mut AppState| &mut st.scoring_model_input)
-                                .on_submit(|st: &mut AppState, _| st.save_scoring_model_settings())
-                                .build(k)
-                                .key("scoring-model-gemini-input"),
-                        )
-                        .child(
-                            Button::new("Save")
-                                .variant(ButtonVariant::Neutral)
-                                .control_size(ControlSize::Regular)
-                                .on_press(|st: &mut AppState| st.save_scoring_model_settings())
-                                .build(k)
-                                .key("scoring-gemini-save-btn"),
-                        ),
+                    TextInput::new(&s.scoring_model_input)
+                        .label("Score check fallback model ID")
+                        .placeholder(DEFAULT_GEMINI_MODEL_ID)
+                        .width(Some(180.0))
+                        .on_edit(|st: &mut AppState| &mut st.scoring_model_input)
+                        .on_change(|st: &mut AppState, _| st.auto_save_scoring_model_settings())
+                        .on_submit(|st: &mut AppState, _| st.save_scoring_model_settings())
+                        .build(k)
+                        .key("scoring-model-gemini-input"),
                     k,
                 ));
             }
@@ -1444,27 +1276,15 @@ pub fn score_check_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 rows.push(setting_row(
                     "Model ID",
                     Some("Default gemini-helium (separate from Drafting and Estimates)"),
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .child(
-                            TextInput::new(&s.scoring_model_input)
-                                .label("Score check model ID")
-                                .placeholder(DEFAULT_GEMINI_MODEL_ID)
-                                .width(Some(180.0))
-                                .on_edit(|st: &mut AppState| &mut st.scoring_model_input)
-                                .on_submit(|st: &mut AppState, _| st.save_scoring_model_settings())
-                                .build(k)
-                                .key("scoring-model-gemini-input"),
-                        )
-                        .child(
-                            Button::new("Save")
-                                .variant(ButtonVariant::Neutral)
-                                .control_size(ControlSize::Regular)
-                                .on_press(|st: &mut AppState| st.save_scoring_model_settings())
-                                .build(k)
-                                .key("scoring-gemini-save-btn"),
-                        ),
+                    TextInput::new(&s.scoring_model_input)
+                        .label("Score check model ID")
+                        .placeholder(DEFAULT_GEMINI_MODEL_ID)
+                        .width(Some(180.0))
+                        .on_edit(|st: &mut AppState| &mut st.scoring_model_input)
+                        .on_change(|st: &mut AppState, _| st.auto_save_scoring_model_settings())
+                        .on_submit(|st: &mut AppState, _| st.save_scoring_model_settings())
+                        .build(k)
+                        .key("scoring-model-gemini-input"),
                     k,
                 ));
             }
@@ -1586,54 +1406,30 @@ pub fn score_check_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             param_rows.push(setting_row(
                 "Temperature",
                 Some("Lower values keep scores more steady (default 0.4)"),
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        TextInput::new(&s.scoring_temp_input)
-                            .label("Score check temperature")
-                            .placeholder("0.4")
-                            .width(Some(72.0))
-                            .on_edit(|st: &mut AppState| &mut st.scoring_temp_input)
-                            .on_submit(|st: &mut AppState, _| st.save_scoring_model_settings())
-                            .build(k)
-                            .key("scoring-model-temp-input"),
-                    )
-                    .child(
-                        Button::new("Save")
-                            .variant(ButtonVariant::Neutral)
-                            .control_size(ControlSize::Regular)
-                            .on_press(|st: &mut AppState| st.save_scoring_model_settings())
-                            .build(k)
-                            .key("scoring-temp-save-btn"),
-                    ),
+                TextInput::new(&s.scoring_temp_input)
+                    .label("Score check temperature")
+                    .placeholder("0.4")
+                    .width(Some(72.0))
+                    .on_edit(|st: &mut AppState| &mut st.scoring_temp_input)
+                    .on_change(|st: &mut AppState, _| st.auto_save_scoring_model_settings())
+                    .on_submit(|st: &mut AppState, _| st.save_scoring_model_settings())
+                    .build(k)
+                    .key("scoring-model-temp-input"),
                 k,
             ));
         }
         param_rows.push(setting_row(
             "Max output tokens",
             Some("Default 8192 tokens (leave blank to use the model default)"),
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    TextInput::new(&s.scoring_max_tokens_input)
-                        .label("Score check max output tokens")
-                        .placeholder("8192")
-                        .width(Some(88.0))
-                        .on_edit(|st: &mut AppState| &mut st.scoring_max_tokens_input)
-                        .on_submit(|st: &mut AppState, _| st.save_scoring_model_settings())
-                        .build(k)
-                        .key("scoring-model-max-tokens-input"),
-                )
-                .child(
-                    Button::new("Save")
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|st: &mut AppState| st.save_scoring_model_settings())
-                        .build(k)
-                        .key("scoring-max-tokens-save-btn"),
-                ),
+            TextInput::new(&s.scoring_max_tokens_input)
+                .label("Score check max output tokens")
+                .placeholder("8192")
+                .width(Some(88.0))
+                .on_edit(|st: &mut AppState| &mut st.scoring_max_tokens_input)
+                .on_change(|st: &mut AppState, _| st.auto_save_scoring_model_settings())
+                .on_submit(|st: &mut AppState, _| st.save_scoring_model_settings())
+                .build(k)
+                .key("scoring-model-max-tokens-input"),
             k,
         ));
         stack = stack.child(
@@ -1786,6 +1582,18 @@ pub fn profile_pane(s: &AppState, k: &Kit) -> El {
         ],
     );
 
+    let connected_accounts_card = group_card(
+        k,
+        vec![setting_row(
+            "Detect profile defaults",
+            Some(
+                "Preview skills, languages, Khamsat categories, and default persona bio or portfolio from signed-in accounts before saving",
+            ),
+            crate::ui::profile_detect::detect_button(s, "detect-profile-btn", k),
+            k,
+        )],
+    );
+
     let site_allowlist_card = group_card(
         k,
         vec![setting_row(
@@ -1811,15 +1619,15 @@ pub fn profile_pane(s: &AppState, k: &Kit) -> El {
                 .w_full()
                 .min_w(0.0)
                 .gap(8.0)
-                .child(section_header(
-                    "Job preferences",
-                    Some(crate::ui::profile_detect::detect_button(
-                        s,
-                        "detect-profile-scoring-btn",
-                        k,
-                    )),
-                    k,
-                ))
+                .child(section_header("Connected accounts", None, k))
+                .child(connected_accounts_card),
+        )
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(section_header("Job preferences", None, k))
                 .child(profile_card),
         )
         .child(

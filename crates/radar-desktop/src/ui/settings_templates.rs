@@ -212,23 +212,13 @@ pub fn pane(s: &AppState, k: &Kit) -> El {
         .child(section_header(
             "Plain-text templates",
             Some(
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(crate::ui::profile_detect::detect_button(
-                        s,
-                        "detect-profile-prefill-btn",
-                        k,
-                    ))
-                    .child(
-                        Button::new("New template")
-                            .icon(&ic::PLUS)
-                            .variant(ButtonVariant::Contrast)
-                            .control_size(ControlSize::Small)
-                            .on_press(|st: &mut AppState| st.open_new_default_template_editor())
-                            .build(k)
-                            .key("new-default-tpl-open-btn"),
-                    ),
+                Button::new("New template")
+                    .icon(&ic::PLUS)
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Small)
+                    .on_press(|st: &mut AppState| st.open_new_default_template_editor())
+                    .build(k)
+                    .key("new-default-tpl-open-btn"),
             ),
             k,
         ))
@@ -309,15 +299,7 @@ pub(crate) fn bid_defaults_section(s: &AppState, k: &Kit) -> El {
         .w_full()
         .min_w(0.0)
         .gap(8.0)
-        .child(section_header(
-            "Bid defaults",
-            Some(
-                text("Saves automatically")
-                    .font(k.ty.small)
-                    .color(k.c.text_faint),
-            ),
-            k,
-        ))
+        .child(section_header("Bid defaults", None, k))
         .child(pricing_card)
 }
 
@@ -434,11 +416,6 @@ pub(crate) fn personas_section(s: &AppState, k: &Kit) -> El {
     let personas_header_trailing = row()
         .gap(8.0)
         .center_y()
-        .child(crate::ui::profile_detect::detect_button(
-            s,
-            "detect-profile-drafting-btn",
-            k,
-        ))
         .child(
             text(format!("{}/{PERSONA_MAX_COUNT}", s.personas.len()))
                 .font(k.ty.small.mono())

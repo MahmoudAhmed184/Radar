@@ -740,6 +740,55 @@ impl AppState {
         );
     }
 
+    /// Silently persists valid Mostaql manual quota overrides as the user types.
+    pub fn auto_save_manual_quota_override(&mut self) {
+        let Ok(avail) = parse_opt_u32(&self.quota_available_bids_input.text, "Available bids")
+        else {
+            return;
+        };
+        let Ok(active) = parse_opt_u32(&self.quota_active_projects_input.text, "Active projects")
+        else {
+            return;
+        };
+        if avail.is_none() && active.is_none() {
+            return;
+        }
+        let cur = self.proposal_sync_states.get(&Platform::Mostaql);
+        let avail_same = avail.is_none() || cur.and_then(|st| st.available_bids) == avail;
+        let active_same = active.is_none() || cur.and_then(|st| st.active_projects_count) == active;
+        if avail_same && active_same {
+            return;
+        }
+        let now = self
+            .engine
+            .as_ref()
+            .map(|e| e.now_utc())
+            .unwrap_or_else(Utc::now);
+        if let Some(engine) = &self.engine {
+            if let Ok(st) =
+                engine
+                    .store
+                    .set_manual_account_quota(Platform::Mostaql, avail, active, now)
+            {
+                self.proposal_sync_states.insert(Platform::Mostaql, st);
+            }
+        } else {
+            let entry = self
+                .proposal_sync_states
+                .entry(Platform::Mostaql)
+                .or_insert_with(|| radar_core::ProposalSyncState::not_connected(Platform::Mostaql));
+            if let Some(v) = avail {
+                entry.available_bids = Some(v);
+            }
+            if let Some(v) = active {
+                entry.active_projects_count = Some(v);
+                entry.active_projects_is_manual = true;
+            }
+            entry.quota_fetched_at = Some(truncate_utc_secs(now));
+            entry.quota_warning = None;
+        }
+    }
+
     /// Manually updates Mostaql available bids and active project count on `#13` `proposal_sync_state`.
     pub fn save_manual_quota_override(&mut self) {
         let avail = match parse_opt_u32(&self.quota_available_bids_input.text, "Available bids") {

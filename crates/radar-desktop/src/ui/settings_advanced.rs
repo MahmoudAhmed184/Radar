@@ -1,32 +1,22 @@
 use crate::ui::settings::{group_card, section_header, setting_row};
 use crate::ui::state::{AppState, StorageAsyncEvent};
 use radar_core::{
-    DEFAULT_BRIDGE_PROMPT_MAX_CHARS, DEFAULT_COVERAGE_GAP_MIN_LISTINGS,
-    DEFAULT_COVERAGE_GAP_OUTAGE_MINS, DEFAULT_DISCOVERY_POLL_MAX_SECS,
-    DEFAULT_DISCOVERY_POLL_MIN_SECS, DEFAULT_GEMINI_HTTP_TIMEOUT_SECS,
-    DEFAULT_KAFIIL_BIDS_MAX_PAGES, DEFAULT_KHAMSAT_MAX_CANDIDATE_REQUESTS,
-    DEFAULT_MOSTAQL_BIDS_MAX_PAGES, DEFAULT_NAFEZLY_OFFERS_MAX_PAGES,
-    DEFAULT_NOTE_AUTOSAVE_DEBOUNCE_MS, DEFAULT_PROPOSAL_LINTER_MIN_CHARS,
-    DEFAULT_SEARCH_RESULT_LIMIT, DEFAULT_TOAST_DURATION_SECS, DEFAULT_TRACKED_ACTIVE_CAP,
-    DEFAULT_TRACKED_ACTIVE_POLL_MAX_MINS, DEFAULT_TRACKED_ACTIVE_POLL_MIN_MINS,
-    DEFAULT_TRACKED_INACTIVITY_DAYS, DEFAULT_TRACKED_MANUAL_CHECK_COOLDOWN_SECS,
-    DEFAULT_TRACKED_MAX_AGE_DAYS, DEFAULT_TRACKED_SLOW_POLL_MAX_MINS,
-    DEFAULT_TRACKED_SLOW_POLL_MIN_MINS, DEFAULT_TRACKED_WARNING_CAP, MAX_BRIDGE_PROMPT_MAX_CHARS,
-    MAX_COVERAGE_GAP_MIN_LISTINGS, MAX_COVERAGE_GAP_OUTAGE_MINS, MAX_DISCOVERY_POLL_MAX_SECS,
-    MAX_DISCOVERY_POLL_MIN_SECS, MAX_GEMINI_HTTP_TIMEOUT_SECS, MAX_NOTE_AUTOSAVE_DEBOUNCE_MS,
-    MAX_PROPOSAL_LINTER_MIN_CHARS, MAX_PROPOSAL_SYNC_CAP, MAX_SEARCH_RESULT_LIMIT,
-    MAX_TOAST_DURATION_SECS, MAX_TRACKED_ACTIVE_POLL_MAX_MINS, MAX_TRACKED_ACTIVE_POLL_MIN_MINS,
-    MAX_TRACKED_CAP, MAX_TRACKED_INACTIVITY_DAYS, MAX_TRACKED_MANUAL_CHECK_COOLDOWN_SECS,
-    MAX_TRACKED_MAX_AGE_DAYS, MAX_TRACKED_SLOW_POLL_MAX_MINS, MAX_TRACKED_SLOW_POLL_MIN_MINS,
-    MIN_BRIDGE_PROMPT_MAX_CHARS, MIN_COVERAGE_GAP_MIN_LISTINGS, MIN_COVERAGE_GAP_OUTAGE_MINS,
-    MIN_DISCOVERY_POLL_SECS, MIN_GEMINI_HTTP_TIMEOUT_SECS, MIN_NOTE_AUTOSAVE_DEBOUNCE_MS,
-    MIN_PROPOSAL_LINTER_MIN_CHARS, MIN_PROPOSAL_SYNC_CAP, MIN_SEARCH_RESULT_LIMIT,
-    MIN_TOAST_DURATION_SECS, MIN_TRACKED_ACTIVE_POLL_MINS, MIN_TRACKED_CAP,
-    MIN_TRACKED_INACTIVITY_DAYS, MIN_TRACKED_MANUAL_CHECK_COOLDOWN_SECS, MIN_TRACKED_MAX_AGE_DAYS,
-    MIN_TRACKED_SLOW_POLL_MINS, MonitoringMode, Platform, ServerTuning, TuningSettings,
+    MAX_BRIDGE_PROMPT_MAX_CHARS, MAX_COVERAGE_GAP_MIN_LISTINGS, MAX_COVERAGE_GAP_OUTAGE_MINS,
+    MAX_DISCOVERY_POLL_MAX_SECS, MAX_DISCOVERY_POLL_MIN_SECS, MAX_GEMINI_HTTP_TIMEOUT_SECS,
+    MAX_NOTE_AUTOSAVE_DEBOUNCE_MS, MAX_PROPOSAL_LINTER_MIN_CHARS, MAX_PROPOSAL_SYNC_CAP,
+    MAX_SEARCH_RESULT_LIMIT, MAX_TOAST_DURATION_SECS, MAX_TRACKED_ACTIVE_POLL_MAX_MINS,
+    MAX_TRACKED_ACTIVE_POLL_MIN_MINS, MAX_TRACKED_CAP, MAX_TRACKED_INACTIVITY_DAYS,
+    MAX_TRACKED_MANUAL_CHECK_COOLDOWN_SECS, MAX_TRACKED_MAX_AGE_DAYS,
+    MAX_TRACKED_SLOW_POLL_MAX_MINS, MAX_TRACKED_SLOW_POLL_MIN_MINS, MIN_BRIDGE_PROMPT_MAX_CHARS,
+    MIN_COVERAGE_GAP_MIN_LISTINGS, MIN_COVERAGE_GAP_OUTAGE_MINS, MIN_DISCOVERY_POLL_SECS,
+    MIN_GEMINI_HTTP_TIMEOUT_SECS, MIN_NOTE_AUTOSAVE_DEBOUNCE_MS, MIN_PROPOSAL_LINTER_MIN_CHARS,
+    MIN_PROPOSAL_SYNC_CAP, MIN_SEARCH_RESULT_LIMIT, MIN_TOAST_DURATION_SECS,
+    MIN_TRACKED_ACTIVE_POLL_MINS, MIN_TRACKED_CAP, MIN_TRACKED_INACTIVITY_DAYS,
+    MIN_TRACKED_MANUAL_CHECK_COOLDOWN_SECS, MIN_TRACKED_MAX_AGE_DAYS, MIN_TRACKED_SLOW_POLL_MINS,
+    MonitoringMode, Platform, ServerTuning, TuningSettings,
 };
-use rune::{El, TextEdit, col, row, spacer, text};
-use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, TextInput};
+use rune::{Cursor, El, TextEdit, col, icon, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextInput};
 use rune_theme_opencode::icons as ic;
 use std::sync::Arc;
 
@@ -258,12 +248,19 @@ fn parse_f64(edit: &TextEdit, label: &str) -> Result<f64, String> {
     Ok(val)
 }
 
-fn persist_and_maybe_sync_server(app: &mut AppState, label: &'static str, clamped_msg: bool) {
+fn persist_and_maybe_sync_server(
+    app: &mut AppState,
+    label: &'static str,
+    clamped_msg: bool,
+    notify: bool,
+) {
     let clamped = app.tuning.clamped();
     app.tuning = clamped;
     if let Some(eng) = &app.engine {
         if let Err(err) = eng.store.set_tuning(&clamped) {
-            app.push_toast(format!("Failed to save {label}: {err}"), None);
+            if notify {
+                app.push_toast(format!("Failed to save {label}: {err}"), None);
+            }
             return;
         }
         if app.monitoring_mode == MonitoringMode::Radar
@@ -278,51 +275,61 @@ fn persist_and_maybe_sync_server(app: &mut AppState, label: &'static str, clampe
                     .await
                     .map(|cfg| cfg.tuning)
                     .map_err(|e| e.to_string());
-                slot.lock()
-                    .expect("storage async mutex")
-                    .push(StorageAsyncEvent::TuningUpdated {
-                        label,
-                        clamped: clamped_msg,
-                        server_result,
-                    });
-                eng_c.notify_ui_domains(crate::engine::UiDirty::HEALTH);
+                if notify || server_result.is_err() {
+                    slot.lock().expect("storage async mutex").push(
+                        StorageAsyncEvent::TuningUpdated {
+                            label,
+                            clamped: clamped_msg,
+                            server_result,
+                        },
+                    );
+                    eng_c.notify_ui_domains(crate::engine::UiDirty::HEALTH);
+                }
             });
             return;
         }
     }
-    if clamped_msg {
-        app.push_toast(format!("{label} saved (clamped to safe bounds)"), None);
-    } else {
-        app.push_toast(format!("{label} saved"), None);
+    if notify {
+        if clamped_msg {
+            app.push_toast(format!("{label} saved (clamped to safe bounds)"), None);
+        } else {
+            app.push_toast(format!("{label} saved"), None);
+        }
     }
 }
 
-fn persist_local_tuning(app: &mut AppState, label: &'static str, clamped_msg: bool) {
+fn persist_local_tuning(app: &mut AppState, label: &'static str, clamped_msg: bool, notify: bool) {
     let clamped = app.tuning.clamped();
     app.tuning = clamped;
     if let Some(eng) = &app.engine
         && let Err(err) = eng.store.set_tuning(&clamped)
     {
-        app.push_toast(format!("Failed to save {label}: {err}"), None);
+        if notify {
+            app.push_toast(format!("Failed to save {label}: {err}"), None);
+        }
         return;
     }
-    if clamped_msg {
-        app.push_toast(format!("{label} saved (clamped to safe bounds)"), None);
-    } else {
-        app.push_toast(format!("{label} saved"), None);
+    if notify {
+        if clamped_msg {
+            app.push_toast(format!("{label} saved (clamped to safe bounds)"), None);
+        } else {
+            app.push_toast(format!("{label} saved"), None);
+        }
     }
 }
 
 impl AppState {
-    pub fn save_server_advanced_tuning(&mut self) {
+    pub fn save_server_advanced_tuning(&mut self, explicit: bool) {
         let min_s = match parse_u64(
             &self.tuning_inputs.discovery_poll_min_secs,
             "Check interval minimum",
         ) {
             Ok(v) => v,
             Err(e) => {
-                self.tuning_inputs.server_error = Some(e.clone());
-                self.push_toast(e, None);
+                if explicit {
+                    self.tuning_inputs.server_error = Some(e.clone());
+                    self.push_toast(e, None);
+                }
                 return;
             }
         };
@@ -332,8 +339,10 @@ impl AppState {
         ) {
             Ok(v) => v,
             Err(e) => {
-                self.tuning_inputs.server_error = Some(e.clone());
-                self.push_toast(e, None);
+                if explicit {
+                    self.tuning_inputs.server_error = Some(e.clone());
+                    self.push_toast(e, None);
+                }
                 return;
             }
         };
@@ -343,8 +352,10 @@ impl AppState {
         ) {
             Ok(v) => v,
             Err(e) => {
-                self.tuning_inputs.server_error = Some(e.clone());
-                self.push_toast(e, None);
+                if explicit {
+                    self.tuning_inputs.server_error = Some(e.clone());
+                    self.push_toast(e, None);
+                }
                 return;
             }
         };
@@ -354,8 +365,10 @@ impl AppState {
         ) {
             Ok(v) => v,
             Err(e) => {
-                self.tuning_inputs.server_error = Some(e.clone());
-                self.push_toast(e, None);
+                if explicit {
+                    self.tuning_inputs.server_error = Some(e.clone());
+                    self.push_toast(e, None);
+                }
                 return;
             }
         };
@@ -367,33 +380,39 @@ impl AppState {
         next.coverage_gap_min_listings = min_listings;
         let clamped = next.clamped();
         let was_clamped = clamped != next;
+        if !explicit {
+            if was_clamped || clamped == self.tuning.server {
+                return;
+            }
+            self.tuning.server = clamped;
+            self.tuning_inputs.server_error = None;
+            persist_and_maybe_sync_server(self, "Server settings", false, false);
+            return;
+        }
         self.tuning.server = clamped;
         self.tuning_inputs.sync_server_discovery(&clamped);
-        persist_and_maybe_sync_server(self, "Server settings", was_clamped);
+        persist_and_maybe_sync_server(self, "Server settings", was_clamped, true);
     }
 
-    pub fn reset_server_advanced_tuning(&mut self) {
-        self.tuning.server.reset_discovery();
-        let s = self.tuning.server;
-        self.tuning_inputs.sync_server_discovery(&s);
-        persist_and_maybe_sync_server(self, "Server settings reset to defaults", false);
-    }
-
-    pub fn save_tracked_tuning(&mut self) {
+    pub fn save_tracked_tuning(&mut self, explicit: bool) {
         let warning_cap =
             match parse_u32(&self.tuning_inputs.tracked_warning_cap, "Warning threshold") {
                 Ok(v) => v,
                 Err(e) => {
-                    self.tuning_inputs.tracked_error = Some(e.clone());
-                    self.push_toast(e, None);
+                    if explicit {
+                        self.tuning_inputs.tracked_error = Some(e.clone());
+                        self.push_toast(e, None);
+                    }
                     return;
                 }
             };
         let active_cap = match parse_u32(&self.tuning_inputs.tracked_active_cap, "Hard cap") {
             Ok(v) => v,
             Err(e) => {
-                self.tuning_inputs.tracked_error = Some(e.clone());
-                self.push_toast(e, None);
+                if explicit {
+                    self.tuning_inputs.tracked_error = Some(e.clone());
+                    self.push_toast(e, None);
+                }
                 return;
             }
         };
@@ -403,8 +422,10 @@ impl AppState {
         ) {
             Ok(v) => v,
             Err(e) => {
-                self.tuning_inputs.tracked_error = Some(e.clone());
-                self.push_toast(e, None);
+                if explicit {
+                    self.tuning_inputs.tracked_error = Some(e.clone());
+                    self.push_toast(e, None);
+                }
                 return;
             }
         };
@@ -414,8 +435,10 @@ impl AppState {
         ) {
             Ok(v) => v,
             Err(e) => {
-                self.tuning_inputs.tracked_error = Some(e.clone());
-                self.push_toast(e, None);
+                if explicit {
+                    self.tuning_inputs.tracked_error = Some(e.clone());
+                    self.push_toast(e, None);
+                }
                 return;
             }
         };
@@ -425,8 +448,10 @@ impl AppState {
         ) {
             Ok(v) => v,
             Err(e) => {
-                self.tuning_inputs.tracked_error = Some(e.clone());
-                self.push_toast(e, None);
+                if explicit {
+                    self.tuning_inputs.tracked_error = Some(e.clone());
+                    self.push_toast(e, None);
+                }
                 return;
             }
         };
@@ -436,8 +461,10 @@ impl AppState {
         ) {
             Ok(v) => v,
             Err(e) => {
-                self.tuning_inputs.tracked_error = Some(e.clone());
-                self.push_toast(e, None);
+                if explicit {
+                    self.tuning_inputs.tracked_error = Some(e.clone());
+                    self.push_toast(e, None);
+                }
                 return;
             }
         };
@@ -447,8 +474,10 @@ impl AppState {
         ) {
             Ok(v) => v,
             Err(e) => {
-                self.tuning_inputs.tracked_error = Some(e.clone());
-                self.push_toast(e, None);
+                if explicit {
+                    self.tuning_inputs.tracked_error = Some(e.clone());
+                    self.push_toast(e, None);
+                }
                 return;
             }
         };
@@ -458,8 +487,10 @@ impl AppState {
         ) {
             Ok(v) => v,
             Err(e) => {
-                self.tuning_inputs.tracked_error = Some(e.clone());
-                self.push_toast(e, None);
+                if explicit {
+                    self.tuning_inputs.tracked_error = Some(e.clone());
+                    self.push_toast(e, None);
+                }
                 return;
             }
         };
@@ -469,8 +500,10 @@ impl AppState {
         ) {
             Ok(v) => v,
             Err(e) => {
-                self.tuning_inputs.tracked_error = Some(e.clone());
-                self.push_toast(e, None);
+                if explicit {
+                    self.tuning_inputs.tracked_error = Some(e.clone());
+                    self.push_toast(e, None);
+                }
                 return;
             }
         };
@@ -487,27 +520,31 @@ impl AppState {
         next.tracked_manual_check_cooldown_secs = cooldown_secs;
         let clamped = next.clamped();
         let was_clamped = clamped != next;
+        if !explicit {
+            if was_clamped || clamped == self.tuning.server {
+                return;
+            }
+            self.tuning.server = clamped;
+            self.tuning_inputs.tracked_error = None;
+            persist_and_maybe_sync_server(self, "Tracked job settings", false, false);
+            return;
+        }
         self.tuning.server = clamped;
         self.tuning_inputs.sync_server_tracking(&clamped);
-        persist_and_maybe_sync_server(self, "Tracked job settings", was_clamped);
+        persist_and_maybe_sync_server(self, "Tracked job settings", was_clamped, true);
     }
 
-    pub fn reset_tracked_tuning(&mut self) {
-        self.tuning.server.reset_tracking();
-        let s = self.tuning.server;
-        self.tuning_inputs.sync_server_tracking(&s);
-        persist_and_maybe_sync_server(self, "Tracked job settings reset to defaults", false);
-    }
-
-    pub fn save_providers_advanced_tuning(&mut self) {
+    pub fn save_providers_advanced_tuning(&mut self, explicit: bool) {
         let timeout = match parse_u64(
             &self.tuning_inputs.gemini_http_timeout_secs,
             "Request timeout",
         ) {
             Ok(v) => v,
             Err(e) => {
-                self.tuning_inputs.providers_error = Some(e.clone());
-                self.push_toast(e, None);
+                if explicit {
+                    self.tuning_inputs.providers_error = Some(e.clone());
+                    self.push_toast(e, None);
+                }
                 return;
             }
         };
@@ -515,16 +552,20 @@ impl AppState {
         next.gemini_http_timeout_secs = timeout;
         let clamped = next.clamped();
         let was_clamped = clamped.gemini_http_timeout_secs != timeout;
+        if !explicit {
+            if was_clamped
+                || clamped.gemini_http_timeout_secs == self.tuning.gemini_http_timeout_secs
+            {
+                return;
+            }
+            self.tuning = clamped;
+            self.tuning_inputs.providers_error = None;
+            persist_local_tuning(self, "Provider settings", false, false);
+            return;
+        }
         self.tuning = clamped;
         self.tuning_inputs.sync_providers(&clamped);
-        persist_local_tuning(self, "Provider settings", was_clamped);
-    }
-
-    pub fn reset_providers_advanced_tuning(&mut self) {
-        self.tuning.reset_providers();
-        let t = self.tuning;
-        self.tuning_inputs.sync_providers(&t);
-        persist_local_tuning(self, "Provider settings reset to defaults", false);
+        persist_local_tuning(self, "Provider settings", was_clamped, true);
     }
 
     pub fn reset_gemini_privacy_confirmation(&mut self) {
@@ -538,15 +579,17 @@ impl AppState {
         self.push_toast("Data notice reset", None);
     }
 
-    pub fn save_bridge_advanced_tuning(&mut self) {
+    pub fn save_bridge_advanced_tuning(&mut self, explicit: bool) {
         let max_chars = match parse_u32(
             &self.tuning_inputs.bridge_prompt_max_chars,
             "Prompt length limit",
         ) {
             Ok(v) => v,
             Err(e) => {
-                self.tuning_inputs.bridge_error = Some(e.clone());
-                self.push_toast(e, None);
+                if explicit {
+                    self.tuning_inputs.bridge_error = Some(e.clone());
+                    self.push_toast(e, None);
+                }
                 return;
             }
         };
@@ -554,21 +597,24 @@ impl AppState {
         next.bridge_prompt_max_chars = max_chars;
         let clamped = next.clamped();
         let was_clamped = clamped.bridge_prompt_max_chars != max_chars;
+        if !explicit {
+            if was_clamped || clamped.bridge_prompt_max_chars == self.tuning.bridge_prompt_max_chars
+            {
+                return;
+            }
+            self.tuning = clamped;
+            self.tuning_inputs.bridge_error = None;
+            persist_local_tuning(self, "Bridge settings", false, false);
+            return;
+        }
         self.tuning = clamped;
         self.tuning_inputs.sync_bridge(&clamped);
-        persist_local_tuning(self, "Bridge settings", was_clamped);
+        persist_local_tuning(self, "Bridge settings", was_clamped, true);
     }
 
-    pub fn reset_bridge_advanced_tuning(&mut self) {
-        self.tuning.reset_bridge();
-        let t = self.tuning;
-        self.tuning_inputs.sync_bridge(&t);
-        persist_local_tuning(self, "Bridge settings reset to defaults", false);
-    }
-
-    pub fn save_platform_sync_cap(&mut self, plat: Platform) {
+    pub fn save_platform_sync_cap(&mut self, plat: Platform, explicit: bool) {
         let mut next = self.tuning;
-        let was_clamped = match plat {
+        let (was_clamped, changed) = match plat {
             Platform::Mostaql => {
                 let val = match parse_u32(
                     &self.tuning_inputs.mostaql_bids_max_pages,
@@ -576,16 +622,19 @@ impl AppState {
                 ) {
                     Ok(v) => v,
                     Err(e) => {
-                        self.tuning_inputs.platform_sync_error = Some(e.clone());
-                        self.push_toast(e, None);
+                        if explicit {
+                            self.tuning_inputs.platform_sync_error = Some(e.clone());
+                            self.push_toast(e, None);
+                        }
                         return;
                     }
                 };
                 next.mostaql_bids_max_pages = val;
                 let clamped = next.clamped();
-                let c = clamped.mostaql_bids_max_pages != val;
-                self.tuning = clamped;
-                c
+                (
+                    clamped.mostaql_bids_max_pages != val,
+                    clamped.mostaql_bids_max_pages != self.tuning.mostaql_bids_max_pages,
+                )
             }
             Platform::Nafezly => {
                 let val = match parse_u32(
@@ -594,16 +643,19 @@ impl AppState {
                 ) {
                     Ok(v) => v,
                     Err(e) => {
-                        self.tuning_inputs.platform_sync_error = Some(e.clone());
-                        self.push_toast(e, None);
+                        if explicit {
+                            self.tuning_inputs.platform_sync_error = Some(e.clone());
+                            self.push_toast(e, None);
+                        }
                         return;
                     }
                 };
                 next.nafezly_offers_max_pages = val;
                 let clamped = next.clamped();
-                let c = clamped.nafezly_offers_max_pages != val;
-                self.tuning = clamped;
-                c
+                (
+                    clamped.nafezly_offers_max_pages != val,
+                    clamped.nafezly_offers_max_pages != self.tuning.nafezly_offers_max_pages,
+                )
             }
             Platform::Kafiil => {
                 let val = match parse_u32(
@@ -612,16 +664,19 @@ impl AppState {
                 ) {
                     Ok(v) => v,
                     Err(e) => {
-                        self.tuning_inputs.platform_sync_error = Some(e.clone());
-                        self.push_toast(e, None);
+                        if explicit {
+                            self.tuning_inputs.platform_sync_error = Some(e.clone());
+                            self.push_toast(e, None);
+                        }
                         return;
                     }
                 };
                 next.kafiil_bids_max_pages = val;
                 let clamped = next.clamped();
-                let c = clamped.kafiil_bids_max_pages != val;
-                self.tuning = clamped;
-                c
+                (
+                    clamped.kafiil_bids_max_pages != val,
+                    clamped.kafiil_bids_max_pages != self.tuning.kafiil_bids_max_pages,
+                )
             }
             Platform::Khamsat => {
                 let val = match parse_u32(
@@ -630,52 +685,48 @@ impl AppState {
                 ) {
                     Ok(v) => v,
                     Err(e) => {
-                        self.tuning_inputs.platform_sync_error = Some(e.clone());
-                        self.push_toast(e, None);
+                        if explicit {
+                            self.tuning_inputs.platform_sync_error = Some(e.clone());
+                            self.push_toast(e, None);
+                        }
                         return;
                     }
                 };
                 next.khamsat_max_candidate_requests = val;
                 let clamped = next.clamped();
-                let c = clamped.khamsat_max_candidate_requests != val;
-                self.tuning = clamped;
-                c
+                (
+                    clamped.khamsat_max_candidate_requests != val,
+                    clamped.khamsat_max_candidate_requests
+                        != self.tuning.khamsat_max_candidate_requests,
+                )
             }
         };
-        let t = self.tuning;
-        self.tuning_inputs.sync_platform_sync(&t);
-        persist_local_tuning(self, "Proposal sync page limit", was_clamped);
-    }
-
-    pub fn reset_platform_sync_cap(&mut self, plat: Platform) {
-        match plat {
-            Platform::Mostaql => {
-                self.tuning.mostaql_bids_max_pages = DEFAULT_MOSTAQL_BIDS_MAX_PAGES;
+        let clamped = next.clamped();
+        if !explicit {
+            if was_clamped || !changed {
+                return;
             }
-            Platform::Nafezly => {
-                self.tuning.nafezly_offers_max_pages = DEFAULT_NAFEZLY_OFFERS_MAX_PAGES;
-            }
-            Platform::Kafiil => {
-                self.tuning.kafiil_bids_max_pages = DEFAULT_KAFIIL_BIDS_MAX_PAGES;
-            }
-            Platform::Khamsat => {
-                self.tuning.khamsat_max_candidate_requests = DEFAULT_KHAMSAT_MAX_CANDIDATE_REQUESTS;
-            }
+            self.tuning = clamped;
+            self.tuning_inputs.platform_sync_error = None;
+            persist_local_tuning(self, "Proposal sync page limit", false, false);
+            return;
         }
-        let t = self.tuning;
-        self.tuning_inputs.sync_platform_sync(&t);
-        persist_local_tuning(self, "Proposal sync page limit reset", false);
+        self.tuning = clamped;
+        self.tuning_inputs.sync_platform_sync(&clamped);
+        persist_local_tuning(self, "Proposal sync page limit", was_clamped, true);
     }
 
-    pub fn save_drafting_advanced_tuning(&mut self) {
+    pub fn save_drafting_advanced_tuning(&mut self, explicit: bool) {
         let min_chars = match parse_u32(
             &self.tuning_inputs.proposal_linter_min_chars,
             "Short draft warning",
         ) {
             Ok(v) => v,
             Err(e) => {
-                self.tuning_inputs.drafting_error = Some(e.clone());
-                self.push_toast(e, None);
+                if explicit {
+                    self.tuning_inputs.drafting_error = Some(e.clone());
+                    self.push_toast(e, None);
+                }
                 return;
             }
         };
@@ -683,27 +734,33 @@ impl AppState {
         next.proposal_linter_min_chars = min_chars;
         let clamped = next.clamped();
         let was_clamped = clamped.proposal_linter_min_chars != min_chars;
+        if !explicit {
+            if was_clamped
+                || clamped.proposal_linter_min_chars == self.tuning.proposal_linter_min_chars
+            {
+                return;
+            }
+            self.tuning = clamped;
+            self.tuning_inputs.drafting_error = None;
+            persist_local_tuning(self, "Drafting settings", false, false);
+            return;
+        }
         self.tuning = clamped;
         self.tuning_inputs.sync_drafting(&clamped);
-        persist_local_tuning(self, "Drafting settings", was_clamped);
+        persist_local_tuning(self, "Drafting settings", was_clamped, true);
     }
 
-    pub fn reset_drafting_advanced_tuning(&mut self) {
-        self.tuning.reset_drafting();
-        let t = self.tuning;
-        self.tuning_inputs.sync_drafting(&t);
-        persist_local_tuning(self, "Drafting settings reset to defaults", false);
-    }
-
-    pub fn save_general_advanced_tuning(&mut self) {
+    pub fn save_general_advanced_tuning(&mut self, explicit: bool) {
         let debounce_ms = match parse_u64(
             &self.tuning_inputs.note_autosave_debounce_ms,
             "Note auto-save delay",
         ) {
             Ok(v) => v,
             Err(e) => {
-                self.tuning_inputs.general_error = Some(e.clone());
-                self.push_toast(e, None);
+                if explicit {
+                    self.tuning_inputs.general_error = Some(e.clone());
+                    self.push_toast(e, None);
+                }
                 return;
             }
         };
@@ -711,25 +768,31 @@ impl AppState {
         next.note_autosave_debounce_ms = debounce_ms;
         let clamped = next.clamped();
         let was_clamped = clamped.note_autosave_debounce_ms != debounce_ms;
+        if !explicit {
+            if was_clamped
+                || clamped.note_autosave_debounce_ms == self.tuning.note_autosave_debounce_ms
+            {
+                return;
+            }
+            self.tuning = clamped;
+            self.tuning_inputs.general_error = None;
+            persist_local_tuning(self, "Note auto-save delay", false, false);
+            return;
+        }
         self.tuning = clamped;
         self.tuning_inputs.sync_general(&clamped);
-        persist_local_tuning(self, "Note auto-save delay", was_clamped);
+        persist_local_tuning(self, "Note auto-save delay", was_clamped, true);
     }
 
-    pub fn reset_general_advanced_tuning(&mut self) {
-        self.tuning.note_autosave_debounce_ms = DEFAULT_NOTE_AUTOSAVE_DEBOUNCE_MS;
-        let t = self.tuning;
-        self.tuning_inputs.sync_general(&t);
-        persist_local_tuning(self, "Note auto-save delay reset", false);
-    }
-
-    pub fn save_appearance_advanced_tuning(&mut self) {
+    pub fn save_appearance_advanced_tuning(&mut self, explicit: bool) {
         let toast_secs = match parse_f64(&self.tuning_inputs.toast_duration_secs, "Toast duration")
         {
             Ok(v) => v,
             Err(e) => {
-                self.tuning_inputs.appearance_error = Some(e.clone());
-                self.push_toast(e, None);
+                if explicit {
+                    self.tuning_inputs.appearance_error = Some(e.clone());
+                    self.push_toast(e, None);
+                }
                 return;
             }
         };
@@ -737,27 +800,33 @@ impl AppState {
         next.toast_duration_secs = toast_secs;
         let clamped = next.clamped();
         let was_clamped = (clamped.toast_duration_secs - toast_secs).abs() > 1e-9;
+        if !explicit {
+            if was_clamped
+                || (clamped.toast_duration_secs - self.tuning.toast_duration_secs).abs() <= 1e-9
+            {
+                return;
+            }
+            self.tuning = clamped;
+            self.tuning_inputs.appearance_error = None;
+            persist_local_tuning(self, "Toast duration", false, false);
+            return;
+        }
         self.tuning = clamped;
         self.tuning_inputs.sync_appearance(&clamped);
-        persist_local_tuning(self, "Toast duration", was_clamped);
+        persist_local_tuning(self, "Toast duration", was_clamped, true);
     }
 
-    pub fn reset_appearance_advanced_tuning(&mut self) {
-        self.tuning.toast_duration_secs = DEFAULT_TOAST_DURATION_SECS;
-        let t = self.tuning;
-        self.tuning_inputs.sync_appearance(&t);
-        persist_local_tuning(self, "Toast duration reset", false);
-    }
-
-    pub fn save_inbox_advanced_tuning(&mut self) {
+    pub fn save_inbox_advanced_tuning(&mut self, explicit: bool) {
         let search_limit = match parse_u32(
             &self.tuning_inputs.search_result_limit,
             "Search result limit",
         ) {
             Ok(v) => v,
             Err(e) => {
-                self.tuning_inputs.inbox_error = Some(e.clone());
-                self.push_toast(e, None);
+                if explicit {
+                    self.tuning_inputs.inbox_error = Some(e.clone());
+                    self.push_toast(e, None);
+                }
                 return;
             }
         };
@@ -765,118 +834,75 @@ impl AppState {
         next.search_result_limit = search_limit;
         let clamped = next.clamped();
         let was_clamped = clamped.search_result_limit != search_limit;
+        if !explicit {
+            if was_clamped || clamped.search_result_limit == self.tuning.search_result_limit {
+                return;
+            }
+            self.tuning = clamped;
+            self.tuning_inputs.inbox_error = None;
+            persist_local_tuning(self, "Search result limit", false, false);
+            return;
+        }
         self.tuning = clamped;
         self.tuning_inputs.sync_inbox(&clamped);
-        persist_local_tuning(self, "Search result limit", was_clamped);
-    }
-
-    pub fn reset_inbox_advanced_tuning(&mut self) {
-        self.tuning.search_result_limit = DEFAULT_SEARCH_RESULT_LIMIT;
-        let t = self.tuning;
-        self.tuning_inputs.sync_inbox(&t);
-        persist_local_tuning(self, "Search result limit reset", false);
+        persist_local_tuning(self, "Search result limit", was_clamped, true);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn collapsible_advanced_section(
+/// Appends an inline `> Advanced` / `v Advanced` disclosure directly into the parent `group_card`,
+/// separated only by the card's hairline dividers and auto-saving all fields.
+pub(crate) fn append_advanced_rows(
+    rows: &mut Vec<El>,
     toggle_key: &'static str,
-    body_key: &'static str,
-    reset_key: &'static str,
-    save_key: &'static str,
-    summary_hint: String,
     expanded: bool,
-    customized: bool,
     error: Option<&str>,
     k: &Kit,
     on_toggle: impl Fn(&mut AppState) + 'static,
-    on_reset: impl Fn(&mut AppState) + 'static,
-    on_save: impl Fn(&mut AppState) + 'static,
-    rows: Vec<El>,
-) -> El {
-    let toggle_btn = Button::new("Advanced")
-        .icon(if expanded {
-            &ic::CHEVRON_DOWN
-        } else {
-            &ic::CHEVRON_RIGHT
-        })
-        .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
-        .on_press(on_toggle)
-        .build(k)
-        .key(toggle_key);
-
-    let mut header_row = row()
+    adv_rows: Vec<El>,
+) {
+    let toggle_row = row()
+        .key(toggle_key)
+        .role("button")
+        .label("Advanced")
         .w_full()
         .min_w(0.0)
+        .px(16.0)
+        .py(12.0)
         .gap(8.0)
         .center_y()
-        .child(toggle_btn);
-    if customized {
-        header_row = header_row.child(
-            Badge::new("Customized")
-                .variant(BadgeVariant::Subtle)
-                .build(k),
-        );
-    }
-    if expanded {
-        header_row = header_row
-            .child(spacer())
-            .child(
-                Button::new("Reset to defaults")
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .on_press(on_reset)
-                    .build(k)
-                    .key(reset_key),
+        .cursor(Cursor::Pointer)
+        .on_press(on_toggle)
+        .child(
+            icon(
+                if expanded {
+                    &ic::CHEVRON_DOWN
+                } else {
+                    &ic::CHEVRON_RIGHT
+                },
+                13.0,
             )
-            .child(
-                Button::new("Save")
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Small)
-                    .on_press(on_save)
-                    .build(k)
-                    .key(save_key),
-            );
-    } else if !summary_hint.is_empty() {
-        header_row = header_row.child(spacer()).child(
-            text(summary_hint)
-                .font(k.ty.small)
-                .color(k.c.text_faint)
+            .color(k.c.text_muted),
+        )
+        .child(
+            text("Advanced")
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted)
                 .single_line(),
         );
-    }
-
-    let header_card = group_card(
-        k,
-        vec![
-            row()
-                .w_full()
-                .min_w(0.0)
-                .px(12.0)
-                .py(7.0)
-                .center_y()
-                .child(header_row),
-        ],
-    );
-    let mut section = col()
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .pt(4.0)
-        .child(header_card);
+    rows.push(k.hover_surface(toggle_row, rune::Color::TRANSPARENT, k.c.hover, false, true));
     if expanded {
         if let Some(err) = error {
-            section = section.child(
-                text(err.to_string())
-                    .font(k.ty.small)
-                    .color(crate::ui::theme::danger_color(k))
-                    .wrap(),
+            rows.push(
+                row().w_full().min_w(0.0).px(16.0).py(8.0).child(
+                    text(err.to_string())
+                        .font(k.ty.small)
+                        .color(crate::ui::theme::danger_color(k))
+                        .wrap(),
+                ),
             );
         }
-        section = section.child(group_card(k, rows).key(body_key));
+        rows.extend(adv_rows);
     }
-    section
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -888,26 +914,23 @@ fn num_input(
     width: f32,
     k: &Kit,
     accessor: impl for<'a> Fn(&'a mut AppState) -> &'a mut TextEdit + 'static,
-    on_submit: impl Fn(&mut AppState) + 'static,
+    on_save: impl Fn(&mut AppState, bool) + 'static,
 ) -> El {
+    let on_save = Arc::new(on_save);
+    let on_change_save = Arc::clone(&on_save);
     TextInput::new(edit)
         .label(label)
         .placeholder(placeholder)
         .width(Some(width))
         .on_edit(accessor)
-        .on_submit(move |st: &mut AppState, _| on_submit(st))
+        .on_change(move |st: &mut AppState, _| on_change_save(st, false))
+        .on_submit(move |st: &mut AppState, _| on_save(st, true))
         .build(k)
         .key(key)
 }
 
-pub fn server_advanced_section(s: &AppState, k: &Kit) -> El {
-    let t = &s.tuning.server;
-    let customized = t.discovery_poll_min_secs != DEFAULT_DISCOVERY_POLL_MIN_SECS
-        || t.discovery_poll_max_secs != DEFAULT_DISCOVERY_POLL_MAX_SECS
-        || t.coverage_gap_outage_mins != DEFAULT_COVERAGE_GAP_OUTAGE_MINS
-        || t.coverage_gap_min_listings != DEFAULT_COVERAGE_GAP_MIN_LISTINGS;
-
-    let rows = if s.advanced_server_expanded {
+pub fn append_server_advanced_rows(rows: &mut Vec<El>, s: &AppState, k: &Kit) {
+    let adv_rows = if s.advanced_server_expanded {
         vec![
             setting_row(
                 "Check interval minimum",
@@ -920,7 +943,7 @@ pub fn server_advanced_section(s: &AppState, k: &Kit) -> El {
                     76.0,
                     k,
                     |st| &mut st.tuning_inputs.discovery_poll_min_secs,
-                    |st| st.save_server_advanced_tuning(),
+                    |st, explicit| st.save_server_advanced_tuning(explicit),
                 ),
                 k,
             ),
@@ -935,7 +958,7 @@ pub fn server_advanced_section(s: &AppState, k: &Kit) -> El {
                     76.0,
                     k,
                     |st| &mut st.tuning_inputs.discovery_poll_max_secs,
-                    |st| st.save_server_advanced_tuning(),
+                    |st, explicit| st.save_server_advanced_tuning(explicit),
                 ),
                 k,
             ),
@@ -952,7 +975,7 @@ pub fn server_advanced_section(s: &AppState, k: &Kit) -> El {
                     76.0,
                     k,
                     |st| &mut st.tuning_inputs.coverage_gap_outage_mins,
-                    |st| st.save_server_advanced_tuning(),
+                    |st, explicit| st.save_server_advanced_tuning(explicit),
                 ),
                 k,
             ),
@@ -967,7 +990,7 @@ pub fn server_advanced_section(s: &AppState, k: &Kit) -> El {
                     76.0,
                     k,
                     |st| &mut st.tuning_inputs.coverage_gap_min_listings,
-                    |st| st.save_server_advanced_tuning(),
+                    |st, explicit| st.save_server_advanced_tuning(explicit),
                 ),
                 k,
             ),
@@ -976,68 +999,19 @@ pub fn server_advanced_section(s: &AppState, k: &Kit) -> El {
         Vec::new()
     };
 
-    collapsible_advanced_section(
+    append_advanced_rows(
+        rows,
         "adv-server-toggle",
-        "adv-server-body",
-        "adv-server-reset",
-        "adv-server-save",
-        format!(
-            "Check interval ({} to {} s) · Missing listings limits ({} m, {} jobs)",
-            t.discovery_poll_min_secs,
-            t.discovery_poll_max_secs,
-            t.coverage_gap_outage_mins,
-            t.coverage_gap_min_listings
-        ),
         s.advanced_server_expanded,
-        customized,
         s.tuning_inputs.server_error.as_deref(),
         k,
         |st| st.advanced_server_expanded = !st.advanced_server_expanded,
-        |st| st.reset_server_advanced_tuning(),
-        |st| st.save_server_advanced_tuning(),
-        rows,
-    )
+        adv_rows,
+    );
 }
 
-/// All 9 tracked-job settings moved from Sources into Settings -> Tracked (1 per row).
+/// All 9 tracked-job settings moved from Sources into Settings -> Tracked (1 per row, auto-saved).
 pub fn tracked_tuning_pane(s: &AppState, k: &Kit) -> El {
-    let t = &s.tuning.server;
-    let customized = t.tracked_warning_cap != DEFAULT_TRACKED_WARNING_CAP
-        || t.tracked_active_cap != DEFAULT_TRACKED_ACTIVE_CAP
-        || t.tracked_active_poll_min_mins != DEFAULT_TRACKED_ACTIVE_POLL_MIN_MINS
-        || t.tracked_active_poll_max_mins != DEFAULT_TRACKED_ACTIVE_POLL_MAX_MINS
-        || t.tracked_slow_poll_min_mins != DEFAULT_TRACKED_SLOW_POLL_MIN_MINS
-        || t.tracked_slow_poll_max_mins != DEFAULT_TRACKED_SLOW_POLL_MAX_MINS
-        || t.tracked_inactivity_days != DEFAULT_TRACKED_INACTIVITY_DAYS
-        || t.tracked_max_age_days != DEFAULT_TRACKED_MAX_AGE_DAYS
-        || t.tracked_manual_check_cooldown_secs != DEFAULT_TRACKED_MANUAL_CHECK_COOLDOWN_SECS;
-
-    let mut header_actions = row().gap(6.0).center_y();
-    if customized {
-        header_actions = header_actions.child(
-            Badge::new("Customized")
-                .variant(BadgeVariant::Subtle)
-                .build(k),
-        );
-    }
-    header_actions = header_actions
-        .child(
-            Button::new("Reset to defaults")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(|st: &mut AppState| st.reset_tracked_tuning())
-                .build(k)
-                .key("tracked-reset-btn"),
-        )
-        .child(
-            Button::new("Save")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .on_press(|st: &mut AppState| st.save_tracked_tuning())
-                .build(k)
-                .key("tracked-save-btn"),
-        );
-
     let mut stack = col().w_full().min_w(0.0).gap(18.0);
     if let Some(err) = s.tuning_inputs.tracked_error.as_deref() {
         stack = stack.child(
@@ -1055,11 +1029,7 @@ pub fn tracked_tuning_pane(s: &AppState, k: &Kit) -> El {
                 .w_full()
                 .min_w(0.0)
                 .gap(8.0)
-                .child(section_header(
-                    "Tracked job limits",
-                    Some(header_actions),
-                    k,
-                ))
+                .child(section_header("Tracked job limits", None, k))
                 .child(group_card(
                     k,
                     vec![
@@ -1074,7 +1044,7 @@ pub fn tracked_tuning_pane(s: &AppState, k: &Kit) -> El {
                                 76.0,
                                 k,
                                 |st| &mut st.tuning_inputs.tracked_warning_cap,
-                                |st| st.save_tracked_tuning(),
+                                |st, explicit| st.save_tracked_tuning(explicit),
                             ),
                             k,
                         ),
@@ -1089,7 +1059,7 @@ pub fn tracked_tuning_pane(s: &AppState, k: &Kit) -> El {
                                 76.0,
                                 k,
                                 |st| &mut st.tuning_inputs.tracked_active_cap,
-                                |st| st.save_tracked_tuning(),
+                                |st, explicit| st.save_tracked_tuning(explicit),
                             ),
                             k,
                         ),
@@ -1118,7 +1088,7 @@ pub fn tracked_tuning_pane(s: &AppState, k: &Kit) -> El {
                                 76.0,
                                 k,
                                 |st| &mut st.tuning_inputs.tracked_active_poll_min_mins,
-                                |st| st.save_tracked_tuning(),
+                                |st, explicit| st.save_tracked_tuning(explicit),
                             ),
                             k,
                         ),
@@ -1135,7 +1105,7 @@ pub fn tracked_tuning_pane(s: &AppState, k: &Kit) -> El {
                                 76.0,
                                 k,
                                 |st| &mut st.tuning_inputs.tracked_active_poll_max_mins,
-                                |st| st.save_tracked_tuning(),
+                                |st, explicit| st.save_tracked_tuning(explicit),
                             ),
                             k,
                         ),
@@ -1152,7 +1122,7 @@ pub fn tracked_tuning_pane(s: &AppState, k: &Kit) -> El {
                                 76.0,
                                 k,
                                 |st| &mut st.tuning_inputs.tracked_slow_poll_min_mins,
-                                |st| st.save_tracked_tuning(),
+                                |st, explicit| st.save_tracked_tuning(explicit),
                             ),
                             k,
                         ),
@@ -1169,7 +1139,7 @@ pub fn tracked_tuning_pane(s: &AppState, k: &Kit) -> El {
                                 76.0,
                                 k,
                                 |st| &mut st.tuning_inputs.tracked_slow_poll_max_mins,
-                                |st| st.save_tracked_tuning(),
+                                |st, explicit| st.save_tracked_tuning(explicit),
                             ),
                             k,
                         ),
@@ -1186,7 +1156,7 @@ pub fn tracked_tuning_pane(s: &AppState, k: &Kit) -> El {
                                 76.0,
                                 k,
                                 |st| &mut st.tuning_inputs.tracked_manual_check_cooldown_secs,
-                                |st| st.save_tracked_tuning(),
+                                |st, explicit| st.save_tracked_tuning(explicit),
                             ),
                             k,
                         ),
@@ -1215,7 +1185,7 @@ pub fn tracked_tuning_pane(s: &AppState, k: &Kit) -> El {
                                 76.0,
                                 k,
                                 |st| &mut st.tuning_inputs.tracked_inactivity_days,
-                                |st| st.save_tracked_tuning(),
+                                |st, explicit| st.save_tracked_tuning(explicit),
                             ),
                             k,
                         ),
@@ -1230,7 +1200,7 @@ pub fn tracked_tuning_pane(s: &AppState, k: &Kit) -> El {
                                 76.0,
                                 k,
                                 |st| &mut st.tuning_inputs.tracked_max_age_days,
-                                |st| st.save_tracked_tuning(),
+                                |st, explicit| st.save_tracked_tuning(explicit),
                             ),
                             k,
                         ),
@@ -1239,9 +1209,8 @@ pub fn tracked_tuning_pane(s: &AppState, k: &Kit) -> El {
         )
 }
 
-pub fn providers_advanced_section(s: &AppState, k: &Kit) -> El {
-    let customized = s.tuning.gemini_http_timeout_secs != DEFAULT_GEMINI_HTTP_TIMEOUT_SECS;
-    let rows = if s.advanced_providers_expanded {
+pub fn append_providers_advanced_rows(rows: &mut Vec<El>, s: &AppState, k: &Kit) {
+    let adv_rows = if s.advanced_providers_expanded {
         vec![
             setting_row(
                 "Request timeout",
@@ -1254,7 +1223,7 @@ pub fn providers_advanced_section(s: &AppState, k: &Kit) -> El {
                     76.0,
                     k,
                     |st| &mut st.tuning_inputs.gemini_http_timeout_secs,
-                    |st| st.save_providers_advanced_tuning(),
+                    |st, explicit| st.save_providers_advanced_tuning(explicit),
                 ),
                 k,
             ),
@@ -1275,29 +1244,19 @@ pub fn providers_advanced_section(s: &AppState, k: &Kit) -> El {
         Vec::new()
     };
 
-    collapsible_advanced_section(
+    append_advanced_rows(
+        rows,
         "adv-providers-toggle",
-        "adv-providers-body",
-        "adv-providers-reset",
-        "adv-providers-save",
-        format!(
-            "Request timeout ({} s) · Reset data notice",
-            s.tuning.gemini_http_timeout_secs
-        ),
         s.advanced_providers_expanded,
-        customized,
         s.tuning_inputs.providers_error.as_deref(),
         k,
         |st| st.advanced_providers_expanded = !st.advanced_providers_expanded,
-        |st| st.reset_providers_advanced_tuning(),
-        |st| st.save_providers_advanced_tuning(),
-        rows,
-    )
+        adv_rows,
+    );
 }
 
-pub fn bridge_advanced_section(s: &AppState, k: &Kit) -> El {
-    let customized = s.tuning.bridge_prompt_max_chars != DEFAULT_BRIDGE_PROMPT_MAX_CHARS;
-    let rows = if s.advanced_bridge_expanded {
+pub fn append_bridge_advanced_rows(rows: &mut Vec<El>, s: &AppState, k: &Kit) {
+    let adv_rows = if s.advanced_bridge_expanded {
         vec![setting_row(
             "Prompt length limit",
             Some("Maximum characters sent through the browser bridge (2,000 to 100,000)"),
@@ -1309,7 +1268,7 @@ pub fn bridge_advanced_section(s: &AppState, k: &Kit) -> El {
                 92.0,
                 k,
                 |st| &mut st.tuning_inputs.bridge_prompt_max_chars,
-                |st| st.save_bridge_advanced_tuning(),
+                |st, explicit| st.save_bridge_advanced_tuning(explicit),
             ),
             k,
         )]
@@ -1317,76 +1276,46 @@ pub fn bridge_advanced_section(s: &AppState, k: &Kit) -> El {
         Vec::new()
     };
 
-    collapsible_advanced_section(
+    append_advanced_rows(
+        rows,
         "adv-bridge-toggle",
-        "adv-bridge-body",
-        "adv-bridge-reset",
-        "adv-bridge-save",
-        format!(
-            "Prompt length limit ({} characters)",
-            s.tuning.bridge_prompt_max_chars
-        ),
         s.advanced_bridge_expanded,
-        customized,
         s.tuning_inputs.bridge_error.as_deref(),
         k,
         |st| st.advanced_bridge_expanded = !st.advanced_bridge_expanded,
-        |st| st.reset_bridge_advanced_tuning(),
-        |st| st.save_bridge_advanced_tuning(),
-        rows,
-    )
+        adv_rows,
+    );
 }
 
-pub fn platform_advanced_section(s: &AppState, plat: Platform, k: &Kit) -> El {
-    let t = &s.tuning;
-    let (label, desc, input_key, edit, customized, summary) = match plat {
+pub fn append_platform_advanced_rows(rows: &mut Vec<El>, s: &AppState, plat: Platform, k: &Kit) {
+    let (label, desc, input_key, edit) = match plat {
         Platform::Mostaql => (
             "Proposal sync page limit",
             "Maximum Mostaql bid pages checked per sync (1 to 50)",
             "adv-plat-mostaql-pages",
             &s.tuning_inputs.mostaql_bids_max_pages,
-            t.mostaql_bids_max_pages != DEFAULT_MOSTAQL_BIDS_MAX_PAGES,
-            format!(
-                "Proposal sync page limit: {} pages",
-                t.mostaql_bids_max_pages
-            ),
         ),
         Platform::Nafezly => (
             "Proposal sync page limit",
             "Maximum Nafezly offer pages checked per sync (1 to 50)",
             "adv-plat-nafezly-pages",
             &s.tuning_inputs.nafezly_offers_max_pages,
-            t.nafezly_offers_max_pages != DEFAULT_NAFEZLY_OFFERS_MAX_PAGES,
-            format!(
-                "Proposal sync page limit: {} pages",
-                t.nafezly_offers_max_pages
-            ),
         ),
         Platform::Kafiil => (
             "Proposal sync page limit",
             "Maximum Kafiil bid pages checked per sync (1 to 50)",
             "adv-plat-kafiil-pages",
             &s.tuning_inputs.kafiil_bids_max_pages,
-            t.kafiil_bids_max_pages != DEFAULT_KAFIIL_BIDS_MAX_PAGES,
-            format!(
-                "Proposal sync page limit: {} pages",
-                t.kafiil_bids_max_pages
-            ),
         ),
         Platform::Khamsat => (
             "Request page limit",
             "Maximum Khamsat request pages inspected per sync (1 to 50)",
             "adv-plat-khamsat-pages",
             &s.tuning_inputs.khamsat_max_candidate_requests,
-            t.khamsat_max_candidate_requests != DEFAULT_KHAMSAT_MAX_CANDIDATE_REQUESTS,
-            format!(
-                "Proposal sync page limit: {} request pages",
-                t.khamsat_max_candidate_requests
-            ),
         ),
     };
 
-    let rows = if s.advanced_platform_expanded {
+    let adv_rows = if s.advanced_platform_expanded {
         let input = match plat {
             Platform::Mostaql => num_input(
                 input_key,
@@ -1396,7 +1325,7 @@ pub fn platform_advanced_section(s: &AppState, plat: Platform, k: &Kit) -> El {
                 76.0,
                 k,
                 |st| &mut st.tuning_inputs.mostaql_bids_max_pages,
-                move |st| st.save_platform_sync_cap(plat),
+                move |st, explicit| st.save_platform_sync_cap(plat, explicit),
             ),
             Platform::Nafezly => num_input(
                 input_key,
@@ -1406,7 +1335,7 @@ pub fn platform_advanced_section(s: &AppState, plat: Platform, k: &Kit) -> El {
                 76.0,
                 k,
                 |st| &mut st.tuning_inputs.nafezly_offers_max_pages,
-                move |st| st.save_platform_sync_cap(plat),
+                move |st, explicit| st.save_platform_sync_cap(plat, explicit),
             ),
             Platform::Kafiil => num_input(
                 input_key,
@@ -1416,7 +1345,7 @@ pub fn platform_advanced_section(s: &AppState, plat: Platform, k: &Kit) -> El {
                 76.0,
                 k,
                 |st| &mut st.tuning_inputs.kafiil_bids_max_pages,
-                move |st| st.save_platform_sync_cap(plat),
+                move |st, explicit| st.save_platform_sync_cap(plat, explicit),
             ),
             Platform::Khamsat => num_input(
                 input_key,
@@ -1426,7 +1355,7 @@ pub fn platform_advanced_section(s: &AppState, plat: Platform, k: &Kit) -> El {
                 76.0,
                 k,
                 |st| &mut st.tuning_inputs.khamsat_max_candidate_requests,
-                move |st| st.save_platform_sync_cap(plat),
+                move |st, explicit| st.save_platform_sync_cap(plat, explicit),
             ),
         };
         vec![setting_row(label, Some(desc), input, k)]
@@ -1434,26 +1363,19 @@ pub fn platform_advanced_section(s: &AppState, plat: Platform, k: &Kit) -> El {
         Vec::new()
     };
 
-    collapsible_advanced_section(
+    append_advanced_rows(
+        rows,
         "adv-platform-toggle",
-        "adv-platform-body",
-        "adv-platform-reset",
-        "adv-platform-save",
-        summary,
         s.advanced_platform_expanded,
-        customized,
         s.tuning_inputs.platform_sync_error.as_deref(),
         k,
         |st| st.advanced_platform_expanded = !st.advanced_platform_expanded,
-        move |st| st.reset_platform_sync_cap(plat),
-        move |st| st.save_platform_sync_cap(plat),
-        rows,
-    )
+        adv_rows,
+    );
 }
 
-pub fn drafting_advanced_section(s: &AppState, k: &Kit) -> El {
-    let customized = s.tuning.proposal_linter_min_chars != DEFAULT_PROPOSAL_LINTER_MIN_CHARS;
-    let rows = if s.advanced_drafting_expanded {
+pub fn append_drafting_advanced_rows(rows: &mut Vec<El>, s: &AppState, k: &Kit) {
+    let adv_rows = if s.advanced_drafting_expanded {
         vec![setting_row(
             "Short draft warning",
             Some("Minimum characters before warning a draft is too short (10 to 500)"),
@@ -1465,7 +1387,7 @@ pub fn drafting_advanced_section(s: &AppState, k: &Kit) -> El {
                 76.0,
                 k,
                 |st| &mut st.tuning_inputs.proposal_linter_min_chars,
-                |st| st.save_drafting_advanced_tuning(),
+                |st, explicit| st.save_drafting_advanced_tuning(explicit),
             ),
             k,
         )]
@@ -1473,29 +1395,19 @@ pub fn drafting_advanced_section(s: &AppState, k: &Kit) -> El {
         Vec::new()
     };
 
-    collapsible_advanced_section(
+    append_advanced_rows(
+        rows,
         "adv-drafting-toggle",
-        "adv-drafting-body",
-        "adv-drafting-reset",
-        "adv-drafting-save",
-        format!(
-            "Short draft warning ({} chars min)",
-            s.tuning.proposal_linter_min_chars
-        ),
         s.advanced_drafting_expanded,
-        customized,
         s.tuning_inputs.drafting_error.as_deref(),
         k,
         |st| st.advanced_drafting_expanded = !st.advanced_drafting_expanded,
-        |st| st.reset_drafting_advanced_tuning(),
-        |st| st.save_drafting_advanced_tuning(),
-        rows,
-    )
+        adv_rows,
+    );
 }
 
-pub fn general_advanced_section(s: &AppState, k: &Kit) -> El {
-    let customized = s.tuning.note_autosave_debounce_ms != DEFAULT_NOTE_AUTOSAVE_DEBOUNCE_MS;
-    let rows = if s.advanced_general_expanded {
+pub fn append_general_advanced_rows(rows: &mut Vec<El>, s: &AppState, k: &Kit) {
+    let adv_rows = if s.advanced_general_expanded {
         vec![setting_row(
             "Note auto-save delay",
             Some("Wait in milliseconds before saving private notes (100 to 5,000 ms)"),
@@ -1507,7 +1419,7 @@ pub fn general_advanced_section(s: &AppState, k: &Kit) -> El {
                 84.0,
                 k,
                 |st| &mut st.tuning_inputs.note_autosave_debounce_ms,
-                |st| st.save_general_advanced_tuning(),
+                |st, explicit| st.save_general_advanced_tuning(explicit),
             ),
             k,
         )]
@@ -1515,29 +1427,19 @@ pub fn general_advanced_section(s: &AppState, k: &Kit) -> El {
         Vec::new()
     };
 
-    collapsible_advanced_section(
+    append_advanced_rows(
+        rows,
         "adv-general-toggle",
-        "adv-general-body",
-        "adv-general-reset",
-        "adv-general-save",
-        format!(
-            "Note auto-save delay ({} ms)",
-            s.tuning.note_autosave_debounce_ms
-        ),
         s.advanced_general_expanded,
-        customized,
         s.tuning_inputs.general_error.as_deref(),
         k,
         |st| st.advanced_general_expanded = !st.advanced_general_expanded,
-        |st| st.reset_general_advanced_tuning(),
-        |st| st.save_general_advanced_tuning(),
-        rows,
-    )
+        adv_rows,
+    );
 }
 
-pub fn appearance_advanced_section(s: &AppState, k: &Kit) -> El {
-    let customized = (s.tuning.toast_duration_secs - DEFAULT_TOAST_DURATION_SECS).abs() > 0.001;
-    let rows = if s.advanced_appearance_expanded {
+pub fn append_appearance_advanced_rows(rows: &mut Vec<El>, s: &AppState, k: &Kit) {
+    let adv_rows = if s.advanced_appearance_expanded {
         vec![setting_row(
             "Toast duration",
             Some("Seconds before temporary messages fade out (1.0 to 30.0 s)"),
@@ -1549,7 +1451,7 @@ pub fn appearance_advanced_section(s: &AppState, k: &Kit) -> El {
                 76.0,
                 k,
                 |st| &mut st.tuning_inputs.toast_duration_secs,
-                |st| st.save_appearance_advanced_tuning(),
+                |st, explicit| st.save_appearance_advanced_tuning(explicit),
             ),
             k,
         )]
@@ -1557,29 +1459,19 @@ pub fn appearance_advanced_section(s: &AppState, k: &Kit) -> El {
         Vec::new()
     };
 
-    collapsible_advanced_section(
+    append_advanced_rows(
+        rows,
         "adv-appearance-toggle",
-        "adv-appearance-body",
-        "adv-appearance-reset",
-        "adv-appearance-save",
-        format!(
-            "Toast duration ({} s)",
-            fmt_toast(s.tuning.toast_duration_secs)
-        ),
         s.advanced_appearance_expanded,
-        customized,
         s.tuning_inputs.appearance_error.as_deref(),
         k,
         |st| st.advanced_appearance_expanded = !st.advanced_appearance_expanded,
-        |st| st.reset_appearance_advanced_tuning(),
-        |st| st.save_appearance_advanced_tuning(),
-        rows,
-    )
+        adv_rows,
+    );
 }
 
-pub fn inbox_advanced_section(s: &AppState, k: &Kit) -> El {
-    let customized = s.tuning.search_result_limit != DEFAULT_SEARCH_RESULT_LIMIT;
-    let rows = if s.advanced_inbox_expanded {
+pub fn append_inbox_advanced_rows(rows: &mut Vec<El>, s: &AppState, k: &Kit) {
+    let adv_rows = if s.advanced_inbox_expanded {
         vec![setting_row(
             "Search result limit",
             Some("Maximum jobs returned by a search (50 to 2,000)"),
@@ -1591,7 +1483,7 @@ pub fn inbox_advanced_section(s: &AppState, k: &Kit) -> El {
                 84.0,
                 k,
                 |st| &mut st.tuning_inputs.search_result_limit,
-                |st| st.save_inbox_advanced_tuning(),
+                |st, explicit| st.save_inbox_advanced_tuning(explicit),
             ),
             k,
         )]
@@ -1599,22 +1491,13 @@ pub fn inbox_advanced_section(s: &AppState, k: &Kit) -> El {
         Vec::new()
     };
 
-    collapsible_advanced_section(
+    append_advanced_rows(
+        rows,
         "adv-inbox-toggle",
-        "adv-inbox-body",
-        "adv-inbox-reset",
-        "adv-inbox-save",
-        format!(
-            "Search result limit ({} jobs)",
-            s.tuning.search_result_limit
-        ),
         s.advanced_inbox_expanded,
-        customized,
         s.tuning_inputs.inbox_error.as_deref(),
         k,
         |st| st.advanced_inbox_expanded = !st.advanced_inbox_expanded,
-        |st| st.reset_inbox_advanced_tuning(),
-        |st| st.save_inbox_advanced_tuning(),
-        rows,
-    )
+        adv_rows,
+    );
 }

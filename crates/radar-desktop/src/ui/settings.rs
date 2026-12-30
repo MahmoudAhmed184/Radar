@@ -121,12 +121,14 @@ fn time_input(
     edit: &TextEdit,
     k: &Kit,
     accessor: impl for<'a> Fn(&'a mut AppState) -> &'a mut TextEdit + 'static,
+    on_change: impl Fn(&mut AppState, &mut Tx) + 'static,
     on_submit: impl Fn(&mut AppState, &mut Tx) + 'static,
 ) -> El {
     TextInput::new(edit)
         .label(label)
         .width(Some(76.0))
         .on_edit(accessor)
+        .on_change(on_change)
         .on_submit(on_submit)
         .build(k)
         .key(key)
@@ -371,30 +373,19 @@ fn general_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         browser_rows.push(setting_row(
             "Custom browser path",
             Some("Program name or full path to the browser executable"),
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    TextInput::new(&s.preferred_browser_custom_input)
-                        .label("Custom browser executable or path")
-                        .placeholder("Custom path")
-                        .width(Some(180.0))
-                        .on_edit(|st: &mut AppState| &mut st.preferred_browser_custom_input)
-                        .on_submit(|st: &mut AppState, _| st.save_custom_preferred_browser())
-                        .build(k)
-                        .key("settings-preferred-browser-input"),
-                )
-                .child(
-                    Button::new("Save")
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|st: &mut AppState| st.save_custom_preferred_browser())
-                        .build(k)
-                        .key("settings-preferred-browser-save-btn"),
-                ),
+            TextInput::new(&s.preferred_browser_custom_input)
+                .label("Custom browser executable or path")
+                .placeholder("Custom path")
+                .width(Some(200.0))
+                .on_edit(|st: &mut AppState| &mut st.preferred_browser_custom_input)
+                .on_change(|st: &mut AppState, _| st.auto_save_custom_preferred_browser())
+                .on_submit(|st: &mut AppState, _| st.save_custom_preferred_browser())
+                .build(k)
+                .key("settings-preferred-browser-input"),
             k,
         ));
     }
+    crate::ui::settings_advanced::append_general_advanced_rows(&mut browser_rows, s, k);
 
     col()
         .w_full()
@@ -432,7 +423,6 @@ fn general_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .child(section_header("Browser", None, k))
                 .child(group_card(k, browser_rows)),
         )
-        .child(crate::ui::settings_advanced::general_advanced_section(s, k))
 }
 
 fn appearance_pane(s: &AppState, k: &Kit) -> El {
@@ -474,65 +464,52 @@ fn appearance_pane(s: &AppState, k: &Kit) -> El {
     })
     .build(theme_pill_k);
 
-    let custom_zoom_controls = row()
-        .gap(6.0)
-        .center_y()
-        .child(
-            TextInput::new(&s.ui_zoom_input)
-                .label("Custom UI zoom")
-                .placeholder("1.25")
-                .width(Some(72.0))
-                .invalid(s.ui_zoom_error.is_some())
-                .on_edit(|st: &mut AppState| &mut st.ui_zoom_input)
-                .on_change(|st: &mut AppState, _| st.ui_zoom_error = None)
-                .on_submit(|st: &mut AppState, _| st.save_ui_zoom_input())
-                .build(k)
-                .key("settings-ui-zoom-input"),
-        )
-        .child(
-            Button::new("Apply")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Regular)
-                .on_press(|st: &mut AppState| st.save_ui_zoom_input())
-                .build(k)
-                .key("settings-ui-zoom-save-btn"),
-        );
+    let custom_zoom_controls = TextInput::new(&s.ui_zoom_input)
+        .label("Custom UI zoom")
+        .placeholder("1.25")
+        .width(Some(72.0))
+        .invalid(s.ui_zoom_error.is_some())
+        .on_edit(|st: &mut AppState| &mut st.ui_zoom_input)
+        .on_change(|st: &mut AppState, _| {
+            st.ui_zoom_error = None;
+            st.auto_save_ui_zoom_input();
+        })
+        .on_submit(|st: &mut AppState, _| st.save_ui_zoom_input())
+        .build(k)
+        .key("settings-ui-zoom-input");
+
+    let mut interface_rows = vec![
+        setting_row(
+            "Theme",
+            Some("Auto follows your computer light or dark mode"),
+            theme_seg,
+            k,
+        ),
+        setting_row(
+            "UI zoom",
+            Some("Adjust text and control size (default 1.25×)"),
+            zoom_seg,
+            k,
+        ),
+        setting_row(
+            "Custom zoom",
+            Some(
+                s.ui_zoom_error
+                    .as_deref()
+                    .unwrap_or("Set any scale between 0.75× and 2.00×"),
+            ),
+            custom_zoom_controls,
+            k,
+        ),
+    ];
+    crate::ui::settings_advanced::append_appearance_advanced_rows(&mut interface_rows, s, k);
 
     col()
         .w_full()
         .min_w(0.0)
         .gap(12.0)
         .child(section_header("Interface", None, k))
-        .child(group_card(
-            k,
-            vec![
-                setting_row(
-                    "Theme",
-                    Some("Auto follows your computer light or dark mode"),
-                    theme_seg,
-                    k,
-                ),
-                setting_row(
-                    "UI zoom",
-                    Some("Adjust text and control size (default 1.25×)"),
-                    zoom_seg,
-                    k,
-                ),
-                setting_row(
-                    "Custom zoom",
-                    Some(
-                        s.ui_zoom_error
-                            .as_deref()
-                            .unwrap_or("Set any scale between 0.75× and 2.00×"),
-                    ),
-                    custom_zoom_controls,
-                    k,
-                ),
-            ],
-        ))
-        .child(crate::ui::settings_advanced::appearance_advanced_section(
-            s, k,
-        ))
+        .child(group_card(k, interface_rows))
 }
 
 fn inbox_pane(s: &AppState, k: &Kit) -> El {
@@ -550,29 +527,28 @@ fn inbox_pane(s: &AppState, k: &Kit) -> El {
         .on_toggle(|st: &mut AppState| st.toggle_inbox_show_deferred_banner())
         .build(k);
 
+    let mut reading_rows = vec![
+        setting_row(
+            "Mark read on open",
+            Some("Mark a job as read when you select it"),
+            auto_read_switch,
+            k,
+        ),
+        setting_row(
+            "Hold new jobs in a banner",
+            Some("Keep your place while reading or typing until you load new jobs"),
+            deferred_banner_switch,
+            k,
+        ),
+    ];
+    crate::ui::settings_advanced::append_inbox_advanced_rows(&mut reading_rows, s, k);
+
     col()
         .w_full()
         .min_w(0.0)
         .gap(12.0)
         .child(section_header("Reading", None, k))
-        .child(group_card(
-            k,
-            vec![
-                setting_row(
-                    "Mark read on open",
-                    Some("Mark a job as read when you select it"),
-                    auto_read_switch,
-                    k,
-                ),
-                setting_row(
-                    "Hold new jobs in a banner",
-                    Some("Keep your place while reading or typing until you load new jobs"),
-                    deferred_banner_switch,
-                    k,
-                ),
-            ],
-        ))
-        .child(crate::ui::settings_advanced::inbox_advanced_section(s, k))
+        .child(group_card(k, reading_rows))
 }
 
 fn analytics_pane(s: &AppState, k: &Kit) -> El {
@@ -661,29 +637,19 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
     };
 
     let batch_threshold_invalid = s.notification_batch_threshold_error.is_some();
-    let batch_threshold_controls = row()
-        .gap(6.0)
-        .center_y()
-        .child(
-            TextInput::new(&s.notification_batch_threshold_input)
-                .label("Group popups after")
-                .placeholder("4")
-                .width(Some(60.0))
-                .invalid(batch_threshold_invalid)
-                .on_edit(|st: &mut AppState| &mut st.notification_batch_threshold_input)
-                .on_change(|st: &mut AppState, _| st.notification_batch_threshold_error = None)
-                .on_submit(|st: &mut AppState, _| st.save_notification_batch_threshold())
-                .build(k)
-                .key("notif-batch-threshold-input"),
-        )
-        .child(
-            Button::new("Save")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Regular)
-                .on_press(|st: &mut AppState| st.save_notification_batch_threshold())
-                .build(k)
-                .key("notif-batch-threshold-save-btn"),
-        );
+    let batch_threshold_controls = TextInput::new(&s.notification_batch_threshold_input)
+        .label("Group popups after")
+        .placeholder("4")
+        .width(Some(60.0))
+        .invalid(batch_threshold_invalid)
+        .on_edit(|st: &mut AppState| &mut st.notification_batch_threshold_input)
+        .on_change(|st: &mut AppState, _| {
+            st.notification_batch_threshold_error = None;
+            st.auto_save_notification_batch_threshold();
+        })
+        .on_submit(|st: &mut AppState, _| st.save_notification_batch_threshold())
+        .build(k)
+        .key("notif-batch-threshold-input");
     let batch_threshold_desc = s
         .notification_batch_threshold_error
         .as_deref()
@@ -756,49 +722,29 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
                         setting_row(
                             "Quiet hours start",
                             Some("Time overnight silence begins (Cairo)"),
-                            row()
-                                .gap(6.0)
-                                .center_y()
-                                .child(time_input(
-                                    "quiet-start",
-                                    "Quiet hours start",
-                                    &s.quiet_start_input,
-                                    k,
-                                    |st| &mut st.quiet_start_input,
-                                    |st, _| st.save_quiet_hours(),
-                                ))
-                                .child(
-                                    Button::new("Save")
-                                        .variant(ButtonVariant::Neutral)
-                                        .control_size(ControlSize::Regular)
-                                        .on_press(|st: &mut AppState| st.save_quiet_hours())
-                                        .build(k)
-                                        .key("quiet-save"),
-                                ),
+                            time_input(
+                                "quiet-start",
+                                "Quiet hours start",
+                                &s.quiet_start_input,
+                                k,
+                                |st| &mut st.quiet_start_input,
+                                |st, _| st.auto_save_quiet_hours(),
+                                |st, _| st.save_quiet_hours(),
+                            ),
                             k,
                         ),
                         setting_row(
                             "Quiet hours end",
                             Some("Time overnight silence ends (Cairo)"),
-                            row()
-                                .gap(6.0)
-                                .center_y()
-                                .child(time_input(
-                                    "quiet-end",
-                                    "Quiet hours end",
-                                    &s.quiet_end_input,
-                                    k,
-                                    |st| &mut st.quiet_end_input,
-                                    |st, _| st.save_quiet_hours(),
-                                ))
-                                .child(
-                                    Button::new("Save")
-                                        .variant(ButtonVariant::Neutral)
-                                        .control_size(ControlSize::Regular)
-                                        .on_press(|st: &mut AppState| st.save_quiet_hours())
-                                        .build(k)
-                                        .key("quiet-end-save"),
-                                ),
+                            time_input(
+                                "quiet-end",
+                                "Quiet hours end",
+                                &s.quiet_end_input,
+                                k,
+                                |st| &mut st.quiet_end_input,
+                                |st, _| st.auto_save_quiet_hours(),
+                                |st, _| st.save_quiet_hours(),
+                            ),
                             k,
                         ),
                         setting_row(
@@ -972,7 +918,7 @@ fn server_pane(s: &AppState, k: &Kit) -> El {
             stack = stack.child(local_mode_section(s, k).key("local-mode-section"));
         }
     }
-    stack.child(crate::ui::settings_advanced::server_advanced_section(s, k))
+    stack
 }
 
 fn about_pane(s: &AppState, k: &Kit) -> El {
@@ -1168,7 +1114,10 @@ fn about_pane(s: &AppState, k: &Kit) -> El {
             .width(Some(240.0))
             .invalid(s.update_server_url_error.is_some())
             .on_edit(|st: &mut AppState| &mut st.update_server_url_input)
-            .on_change(|st: &mut AppState, _| st.update_server_url_error = None)
+            .on_change(|st: &mut AppState, _| {
+                st.update_server_url_error = None;
+                st.auto_save_update_server_url();
+            })
             .on_submit(|st: &mut AppState, _| st.save_update_server_url())
             .build(k)
             .key("updates-server-url-input"),
@@ -1176,30 +1125,18 @@ fn about_pane(s: &AppState, k: &Kit) -> El {
     )
     .key("updates-row-server-url");
 
-    let customized = !s.update_server_url.trim().is_empty();
-    let adv_summary = if customized {
-        "Custom update server URL active".to_string()
-    } else {
-        "Custom update server URL override".to_string()
-    };
     let adv_rows = if s.advanced_about_expanded {
         vec![adv_url_row]
     } else {
         Vec::new()
     };
-    let adv_section = crate::ui::settings_advanced::collapsible_advanced_section(
+    crate::ui::settings_advanced::append_advanced_rows(
+        &mut app_rows,
         "adv-about-toggle",
-        "adv-about-body",
-        "updates-server-url-clear-btn",
-        "updates-server-url-save-btn",
-        adv_summary,
         s.advanced_about_expanded,
-        customized,
         s.update_server_url_error.as_deref(),
         k,
         |st: &mut AppState| st.advanced_about_expanded = !st.advanced_about_expanded,
-        |st: &mut AppState| st.clear_update_server_url(),
-        |st: &mut AppState| st.save_update_server_url(),
         adv_rows,
     );
 
@@ -1242,7 +1179,6 @@ fn about_pane(s: &AppState, k: &Kit) -> El {
                 .child(section_header("App", None, k).key("updates-section-header"))
                 .child(group_card(k, app_rows).key("updates-card")),
         )
-        .child(adv_section)
         .child(
             col()
                 .w_full()
@@ -1365,94 +1301,74 @@ fn radar_server_section(s: &AppState, k: &Kit) -> El {
 
     let stack = col().w_full().gap(12.0);
 
-    stack.child(group_card(
-        k,
-        vec![
-            setting_row("Server address", Some(&url_desc), url_controls, k),
-            setting_row(
-                "Server scraping",
-                Some(if server_paused {
-                    "Scraping is currently paused"
-                } else {
-                    "Pause or resume checking sites on the server"
-                }),
-                Button::new(if server_paused {
-                    "Resume server"
-                } else {
-                    "Pause server"
-                })
-                .variant(if server_paused {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Neutral
-                })
-                .control_size(ControlSize::Regular)
-                .on_press(|st: &mut AppState| st.toggle_server_pause())
-                .build(k)
-                .key("server-pause-toggle"),
-                k,
-            ),
-            setting_row(
+    let mut server_rows = vec![
+        setting_row("Server address", Some(&url_desc), url_controls, k),
+        setting_row(
+            "Server scraping",
+            Some(if server_paused {
+                "Scraping is currently paused"
+            } else {
+                "Pause or resume checking sites on the server"
+            }),
+            Button::new(if server_paused {
+                "Resume server"
+            } else {
+                "Pause server"
+            })
+            .variant(if server_paused {
+                ButtonVariant::Contrast
+            } else {
+                ButtonVariant::Neutral
+            })
+            .control_size(ControlSize::Regular)
+            .on_press(|st: &mut AppState| st.toggle_server_pause())
+            .build(k)
+            .key("server-pause-toggle"),
+            k,
+        ),
+        setting_row(
+            "Schedule start (Cairo)",
+            Some("Daily time checking starts"),
+            time_input(
+                "server-start",
                 "Schedule start (Cairo)",
-                Some("Daily time checking starts"),
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(time_input(
-                        "server-start",
-                        "Schedule start (Cairo)",
-                        &s.server_start_input,
-                        k,
-                        |st| &mut st.server_start_input,
-                        |st, _| st.save_server_schedule(),
-                    ))
-                    .child(
-                        Button::new("Save")
-                            .variant(ButtonVariant::Neutral)
-                            .control_size(ControlSize::Regular)
-                            .on_press(|st: &mut AppState| st.save_server_schedule())
-                            .build(k)
-                            .key("server-schedule-save"),
-                    ),
+                &s.server_start_input,
                 k,
+                |st| &mut st.server_start_input,
+                |st, _| st.auto_save_server_schedule(),
+                |st, _| st.save_server_schedule(),
             ),
-            setting_row(
+            k,
+        ),
+        setting_row(
+            "Schedule end (Cairo)",
+            Some("Daily time checking stops"),
+            time_input(
+                "server-end",
                 "Schedule end (Cairo)",
-                Some("Daily time checking stops"),
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(time_input(
-                        "server-end",
-                        "Schedule end (Cairo)",
-                        &s.server_end_input,
-                        k,
-                        |st| &mut st.server_end_input,
-                        |st, _| st.save_server_schedule(),
-                    ))
-                    .child(
-                        Button::new("Save")
-                            .variant(ButtonVariant::Neutral)
-                            .control_size(ControlSize::Regular)
-                            .on_press(|st: &mut AppState| st.save_server_schedule())
-                            .build(k)
-                            .key("server-schedule-end-save"),
-                    ),
+                &s.server_end_input,
                 k,
+                |st| &mut st.server_end_input,
+                |st, _| st.auto_save_server_schedule(),
+                |st, _| st.save_server_schedule(),
             ),
-            setting_row(
-                "Local IP fallback",
-                Some("Choose which sites check from this computer inside Platforms"),
-                Button::new("Open Platforms")
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Small)
-                    .on_press(|st: &mut AppState| st.open_platform_settings(None))
-                    .build(k)
-                    .key("server-open-platforms-btn"),
-                k,
-            ),
-        ],
-    ))
+            k,
+        ),
+        setting_row(
+            "Local IP fallback",
+            Some("Choose which sites check from this computer inside Platforms"),
+            Button::new("Open Platforms")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|st: &mut AppState| st.open_platform_settings(None))
+                .build(k)
+                .key("server-open-platforms-btn"),
+            k,
+        ),
+    ];
+    crate::ui::settings_advanced::append_server_advanced_rows(&mut server_rows, s, k);
+
+    stack.child(group_card(k, server_rows))
 }
 
 fn local_mode_section(s: &AppState, k: &Kit) -> El {
@@ -1464,78 +1380,57 @@ fn local_mode_section(s: &AppState, k: &Kit) -> El {
             s.tuning.server.discovery_poll_min_secs, s.tuning.server.discovery_poll_max_secs
         )
     };
-    group_card(
-        k,
-        vec![
-            setting_row(
-                "Local scraping",
-                Some(&local_mode_desc),
-                Button::new(if s.local_paused {
-                    "Resume local"
-                } else {
-                    "Pause local"
-                })
-                .variant(if s.local_paused {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Neutral
-                })
-                .control_size(ControlSize::Regular)
-                .on_press(|st: &mut AppState| st.toggle_local_pause())
-                .build(k)
-                .key("local-pause-toggle"),
+    let mut local_rows = vec![
+        setting_row(
+            "Local scraping",
+            Some(&local_mode_desc),
+            Button::new(if s.local_paused {
+                "Resume local"
+            } else {
+                "Pause local"
+            })
+            .variant(if s.local_paused {
+                ButtonVariant::Contrast
+            } else {
+                ButtonVariant::Neutral
+            })
+            .control_size(ControlSize::Regular)
+            .on_press(|st: &mut AppState| st.toggle_local_pause())
+            .build(k)
+            .key("local-pause-toggle"),
+            k,
+        ),
+        setting_row(
+            "Schedule start (Cairo)",
+            Some("Daily time local checks start (00:00 to 00:00 runs all day)"),
+            time_input(
+                "local-start",
+                "Local schedule start (Cairo)",
+                &s.local_start_input,
                 k,
+                |st| &mut st.local_start_input,
+                |st, _| st.auto_save_local_window(),
+                |st, _| st.save_local_window(),
             ),
-            setting_row(
-                "Schedule start (Cairo)",
-                Some("Daily time local checks start (00:00 to 00:00 runs all day)"),
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(time_input(
-                        "local-start",
-                        "Local schedule start (Cairo)",
-                        &s.local_start_input,
-                        k,
-                        |st| &mut st.local_start_input,
-                        |st, _| st.save_local_window(),
-                    ))
-                    .child(
-                        Button::new("Save")
-                            .variant(ButtonVariant::Neutral)
-                            .control_size(ControlSize::Regular)
-                            .on_press(|st: &mut AppState| st.save_local_window())
-                            .build(k)
-                            .key("local-window-save"),
-                    ),
+            k,
+        ),
+        setting_row(
+            "Schedule end (Cairo)",
+            Some("Daily time local checks stop"),
+            time_input(
+                "local-end",
+                "Local schedule end (Cairo)",
+                &s.local_end_input,
                 k,
+                |st| &mut st.local_end_input,
+                |st, _| st.auto_save_local_window(),
+                |st, _| st.save_local_window(),
             ),
-            setting_row(
-                "Schedule end (Cairo)",
-                Some("Daily time local checks stop"),
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(time_input(
-                        "local-end",
-                        "Local schedule end (Cairo)",
-                        &s.local_end_input,
-                        k,
-                        |st| &mut st.local_end_input,
-                        |st, _| st.save_local_window(),
-                    ))
-                    .child(
-                        Button::new("Save")
-                            .variant(ButtonVariant::Neutral)
-                            .control_size(ControlSize::Regular)
-                            .on_press(|st: &mut AppState| st.save_local_window())
-                            .build(k)
-                            .key("local-window-end-save"),
-                    ),
-                k,
-            ),
-        ],
-    )
+            k,
+        ),
+    ];
+    crate::ui::settings_advanced::append_server_advanced_rows(&mut local_rows, s, k);
+    group_card(k, local_rows)
 }
 
 fn browser_fallback_card(s: &AppState, k: &Kit) -> El {
@@ -1605,29 +1500,16 @@ fn browser_fallback_card(s: &AppState, k: &Kit) -> El {
     } else {
         s.browser_fallback_status.summary()
     };
-    let path_controls = row()
-        .gap(6.0)
-        .center_y()
-        .child(
-            TextInput::new(&s.moli_path_input)
-                .label("moli binary path")
-                .placeholder("moli")
-                .width(Some(200.0))
-                .disabled(path_overridden)
-                .on_edit(|st: &mut AppState| &mut st.moli_path_input)
-                .on_submit(|st: &mut AppState, _| st.save_moli_settings())
-                .build(k)
-                .key("moli-path-input"),
-        )
-        .child(
-            Button::new("Save")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Regular)
-                .disabled(path_overridden)
-                .on_press(|st: &mut AppState| st.save_moli_settings())
-                .build(k)
-                .key("moli-path-save-btn"),
-        );
+    let path_controls = TextInput::new(&s.moli_path_input)
+        .label("moli binary path")
+        .placeholder("moli")
+        .width(Some(220.0))
+        .disabled(path_overridden)
+        .on_edit(|st: &mut AppState| &mut st.moli_path_input)
+        .on_change(|st: &mut AppState, _| st.auto_save_moli_settings())
+        .on_submit(|st: &mut AppState, _| st.save_moli_settings())
+        .build(k)
+        .key("moli-path-input");
     card_rows.push(
         row()
             .key("moli-row-path")
@@ -1677,20 +1559,15 @@ fn browser_fallback_card(s: &AppState, k: &Kit) -> El {
                         .width(Some(64.0))
                         .invalid(timeout_invalid)
                         .on_edit(|st: &mut AppState| &mut st.moli_readiness_timeout_input)
-                        .on_change(|st: &mut AppState, _| st.moli_timeout_error = None)
+                        .on_change(|st: &mut AppState, _| {
+                            st.moli_timeout_error = None;
+                            st.auto_save_moli_settings();
+                        })
                         .on_submit(|st: &mut AppState, _| st.save_moli_settings())
                         .build(k)
                         .key("moli-readiness-timeout-input"),
                 )
-                .child(text("sec").font(k.ty.small).color(k.c.text_faint))
-                .child(
-                    Button::new("Save")
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|st: &mut AppState| st.save_moli_settings())
-                        .build(k)
-                        .key("moli-timeouts-save-btn"),
-                ),
+                .child(text("sec").font(k.ty.small).color(k.c.text_faint)),
             k,
         )
         .key("moli-row-readiness-timeout"),
@@ -1709,20 +1586,15 @@ fn browser_fallback_card(s: &AppState, k: &Kit) -> El {
                         .width(Some(64.0))
                         .invalid(timeout_invalid)
                         .on_edit(|st: &mut AppState| &mut st.moli_process_timeout_input)
-                        .on_change(|st: &mut AppState, _| st.moli_timeout_error = None)
+                        .on_change(|st: &mut AppState, _| {
+                            st.moli_timeout_error = None;
+                            st.auto_save_moli_settings();
+                        })
                         .on_submit(|st: &mut AppState, _| st.save_moli_settings())
                         .build(k)
                         .key("moli-process-timeout-input"),
                 )
-                .child(text("sec").font(k.ty.small).color(k.c.text_faint))
-                .child(
-                    Button::new("Save")
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|st: &mut AppState| st.save_moli_settings())
-                        .build(k)
-                        .key("moli-process-timeout-save-btn"),
-                ),
+                .child(text("sec").font(k.ty.small).color(k.c.text_faint)),
             k,
         )
         .key("moli-row-process-timeout"),
@@ -1861,31 +1733,19 @@ fn proxy_settings_card(s: &AppState, k: &Kit) -> El {
         let url_desc = s.proxy_url_error.as_deref().unwrap_or(
             "HTTP, HTTPS, or SOCKS5 endpoint (e.g. http://127.0.0.1:7890 or socks5h://host:1080)",
         );
-        let url_controls = row()
-            .w_full()
-            .min_w(0.0)
-            .gap(6.0)
-            .center_y()
-            .child(
-                TextInput::new(&s.proxy_url_input)
-                    .label("Custom proxy URL")
-                    .placeholder("socks5h://127.0.0.1:1080")
-                    .width(Some(260.0))
-                    .invalid(s.proxy_url_error.is_some())
-                    .on_edit(|st: &mut AppState| &mut st.proxy_url_input)
-                    .on_change(|st: &mut AppState, _| st.proxy_url_error = None)
-                    .on_submit(|st: &mut AppState, _| st.save_proxy_settings())
-                    .build(k)
-                    .key("proxy-url-input"),
-            )
-            .child(
-                Button::new("Save")
-                    .variant(ButtonVariant::Contrast)
-                    .control_size(ControlSize::Regular)
-                    .on_press(|st: &mut AppState| st.save_proxy_settings())
-                    .build(k)
-                    .key("proxy-url-save-btn"),
-            );
+        let url_controls = TextInput::new(&s.proxy_url_input)
+            .label("Custom proxy URL")
+            .placeholder("socks5h://127.0.0.1:1080")
+            .width(Some(320.0))
+            .invalid(s.proxy_url_error.is_some())
+            .on_edit(|st: &mut AppState| &mut st.proxy_url_input)
+            .on_change(|st: &mut AppState, _| {
+                st.proxy_url_error = None;
+                st.auto_save_proxy_url();
+            })
+            .on_submit(|st: &mut AppState, _| st.save_proxy_settings())
+            .build(k)
+            .key("proxy-url-input");
         card_rows.push(
             col()
                 .key("proxy-row-url")
@@ -2541,6 +2401,8 @@ fn platforms_pane(s: &AppState, k: &Kit, now_ms: i64) -> El {
                     .placeholder("Not set")
                     .width(Some(88.0))
                     .on_edit(|st: &mut AppState| &mut st.quota_available_bids_input)
+                    .on_change(|st: &mut AppState, _| st.auto_save_manual_quota_override())
+                    .on_submit(|st: &mut AppState, _| st.save_manual_quota_override())
                     .build(k)
                     .key("quota-available-bids-input"),
                 k,
@@ -2553,6 +2415,8 @@ fn platforms_pane(s: &AppState, k: &Kit, now_ms: i64) -> El {
                     .placeholder("Not set")
                     .width(Some(88.0))
                     .on_edit(|st: &mut AppState| &mut st.quota_active_projects_input)
+                    .on_change(|st: &mut AppState, _| st.auto_save_manual_quota_override())
+                    .on_submit(|st: &mut AppState, _| st.save_manual_quota_override())
                     .build(k)
                     .key("quota-active-projects-input"),
                 k,
@@ -2677,14 +2541,7 @@ fn platforms_pane(s: &AppState, k: &Kit, now_ms: i64) -> El {
         Platform::Nafezly => "Nafezly automation and quota",
         Platform::Kafiil => "Kafiil automation and quota",
     };
-    let auto_action = (plat == Platform::Mostaql).then(|| {
-        Button::new("Save override")
-            .variant(ButtonVariant::Neutral)
-            .control_size(ControlSize::Small)
-            .on_press(|st: &mut AppState| st.save_manual_quota_override())
-            .build(k)
-            .key("quota-manual-save-btn")
-    });
+    crate::ui::settings_advanced::append_platform_advanced_rows(&mut auto_rows, s, plat, k);
 
     col()
         .w_full()
@@ -2704,12 +2561,9 @@ fn platforms_pane(s: &AppState, k: &Kit, now_ms: i64) -> El {
                 .w_full()
                 .min_w(0.0)
                 .gap(8.0)
-                .child(section_header(auto_title, auto_action, k))
+                .child(section_header(auto_title, None, k))
                 .child(group_card(k, auto_rows)),
         )
-        .child(crate::ui::settings_advanced::platform_advanced_section(
-            s, plat, k,
-        ))
 }
 
 fn maintenance_pane(s: &AppState, k: &Kit) -> El {
@@ -2810,20 +2664,15 @@ fn maintenance_pane(s: &AppState, k: &Kit) -> El {
                 .width(Some(64.0))
                 .invalid(s.backup_retention_error.is_some())
                 .on_edit(|st: &mut AppState| &mut st.backup_retention_input)
-                .on_change(|st: &mut AppState, _| st.backup_retention_error = None)
+                .on_change(|st: &mut AppState, _| {
+                    st.backup_retention_error = None;
+                    st.auto_save_backup_retention_input();
+                })
                 .on_submit(|st: &mut AppState, _| st.save_backup_retention_input())
                 .build(k)
                 .key("storage-backup-retention-input"),
         )
-        .child(text("copies").font(k.ty.small).color(k.c.text_faint))
-        .child(
-            Button::new("Save")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Regular)
-                .on_press(|st: &mut AppState| st.save_backup_retention_input())
-                .build(k)
-                .key("storage-backup-retention-save-btn"),
-        );
+        .child(text("copies").font(k.ty.small).color(k.c.text_faint));
 
     let has_custom_backup_dir = !s.backup_dir.trim().is_empty();
     let backup_dir_controls = row()
@@ -2953,20 +2802,15 @@ fn maintenance_pane(s: &AppState, k: &Kit) -> El {
                 .width(Some(64.0))
                 .invalid(s.cleanup_cutoff_error.is_some())
                 .on_edit(|st: &mut AppState| &mut st.cleanup_cutoff_input)
-                .on_change(|st: &mut AppState, _| st.cleanup_cutoff_error = None)
+                .on_change(|st: &mut AppState, _| {
+                    st.cleanup_cutoff_error = None;
+                    st.auto_save_cleanup_cutoff_input();
+                })
                 .on_submit(|st: &mut AppState, _| st.save_cleanup_cutoff_input())
                 .build(k)
                 .key("storage-cleanup-cutoff-input"),
         )
-        .child(text("days").font(k.ty.small).color(k.c.text_faint))
-        .child(
-            Button::new("Save")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Regular)
-                .on_press(|st: &mut AppState| st.save_cleanup_cutoff_input())
-                .build(k)
-                .key("storage-cleanup-cutoff-save-btn"),
-        );
+        .child(text("days").font(k.ty.small).color(k.c.text_faint));
 
     let auto_prune_seg = SegmentedControl::new(
         &["Off", "Daily", "Weekly"],
@@ -3005,20 +2849,15 @@ fn maintenance_pane(s: &AppState, k: &Kit) -> El {
                 .width(Some(72.0))
                 .invalid(s.tracked_event_retention_error.is_some())
                 .on_edit(|st: &mut AppState| &mut st.tracked_event_retention_input)
-                .on_change(|st: &mut AppState, _| st.tracked_event_retention_error = None)
+                .on_change(|st: &mut AppState, _| {
+                    st.tracked_event_retention_error = None;
+                    st.auto_save_tracked_event_retention_input();
+                })
                 .on_submit(|st: &mut AppState, _| st.save_tracked_event_retention_input())
                 .build(k)
                 .key("storage-tracked-retention-input"),
         )
-        .child(text("days").font(k.ty.small).color(k.c.text_faint))
-        .child(
-            Button::new("Save")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Regular)
-                .on_press(|st: &mut AppState| st.save_tracked_event_retention_input())
-                .build(k)
-                .key("storage-tracked-retention-save-btn"),
-        );
+        .child(text("days").font(k.ty.small).color(k.c.text_faint));
 
     let cleanup_btn = Button::new("Clean up")
         .icon(&ic::TRASH)
@@ -3733,14 +3572,6 @@ pub fn build_dialog(
     };
     let pane = col().key(pane_key).w_full().min_w(0.0).child(pane_content);
 
-    let header_badge = match s.settings_tab {
-        SettingsTab::Scoring => Some(("Rules only", BadgeVariant::Success)),
-        SettingsTab::Platforms => Some(("6 tabs to 1", BadgeVariant::Success)),
-        SettingsTab::Tracked => Some(("Moved from Sources", BadgeVariant::Success)),
-        SettingsTab::ScoreCheck => Some(("Moved from Scoring", BadgeVariant::Success)),
-        _ => None,
-    };
-
     let breadcrumb = row()
         .gap(8.0)
         .center_y()
@@ -3761,9 +3592,7 @@ pub fn build_dialog(
         .gap(12.0)
         .center_y()
         .child(breadcrumb);
-    if let Some((label, variant)) = header_badge {
-        header_row = header_row.child(Badge::new(label).variant(variant).build(k));
-    } else if s.settings_tab == SettingsTab::About {
+    if s.settings_tab == SettingsTab::About {
         header_row = header_row.child(
             Badge::new(format!("v{CURRENT_APP_VERSION}"))
                 .variant(BadgeVariant::Subtle)
