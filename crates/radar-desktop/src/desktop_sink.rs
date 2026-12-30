@@ -493,11 +493,22 @@ impl NotificationTraySink for RuneNotificationTraySink {
         body: &str,
         job_url: Option<&str>,
     ) -> Result<(), String> {
+        self.notify_prefill_failure_with_view(job_key, title, body, job_url, "inbox")
+    }
+
+    fn notify_prefill_failure_with_view(
+        &self,
+        job_key: &str,
+        title: &str,
+        body: &str,
+        job_url: Option<&str>,
+        view: &str,
+    ) -> Result<(), String> {
         let key = format!("prefill-error-{job_key}");
         let mut note = Notification::new(&key, title)
             .body(body)
             .info("job_key", job_key)
-            .info("view", "inbox")
+            .info("view", view)
             .urgency(Urgency::Normal)
             .sound(false);
         if let Some(raw_url) = job_url

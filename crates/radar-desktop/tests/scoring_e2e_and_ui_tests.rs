@@ -2064,10 +2064,13 @@ async fn scoring_refinement_respects_toggle_privacy_gates_all_three_modes_and_cl
 
     ui_state.score_job_now(dj_off.id);
     assert!(ui_state.gemini_privacy_dialog_open);
-    assert_eq!(ui_state.pending_scoring_job, Some(dj_off.id));
+    assert_eq!(
+        ui_state.pending_gemini_privacy_action,
+        Some(radar_desktop::ui::state::PendingGeminiPrivacyAction::ScoreJob(dj_off.id))
+    );
     ui_state.cancel_gemini_privacy_dialog();
     assert!(!ui_state.gemini_privacy_dialog_open);
-    assert!(ui_state.pending_scoring_job.is_none());
+    assert!(ui_state.pending_gemini_privacy_action.is_none());
 
     ui_state.score_job_now(dj_off.id);
     assert!(ui_state.gemini_privacy_dialog_open);

@@ -1,4 +1,5 @@
 pub mod actions;
+pub mod ai_pipeline;
 pub mod autostart;
 pub mod bridge;
 pub mod desktop_sink;

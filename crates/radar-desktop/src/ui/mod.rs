@@ -354,6 +354,20 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             },
         },
         CmdEntry {
+            key: "cmd-ai-prefill",
+            label: "AI Prefill",
+            glyph: &ic::PROMPT,
+            keys: &[],
+            action: |st| {
+                st.cmd_palette_open = false;
+                if let Some(id) = st.selected_job_id {
+                    st.trigger_ai_prefill(id);
+                } else {
+                    st.push_toast("Select a job to AI Prefill.", None);
+                }
+            },
+        },
+        CmdEntry {
             key: "cmd-open-composer",
             label: "Open Composer",
             glyph: &ic::PENCIL_LINE,
@@ -538,8 +552,15 @@ fn build_toasts(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let mut region = ToastRegion::new().pin(None, None, Some(16.0), Some(42.0));
     for entry in s.toasts.entries() {
         let tid = entry.id;
+        let toast_width = if entry.options.open_composer_for_job.is_some()
+            && entry.options.copy_and_open.is_some()
+        {
+            430.0
+        } else {
+            380.0
+        };
         let mut toast = Toast::new(format!("toast-{tid}"), entry.options.message.clone())
-            .width(380.0)
+            .width(toast_width)
             .wrap_title(true)
             .on_close(move |st: &mut AppState| st.dismiss_toast(tid));
         if let Some(undo_id) = entry.options.undo_job_id {

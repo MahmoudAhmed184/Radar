@@ -557,6 +557,16 @@ pub enum AlertDeliveryStatus {
     PausedAndQuietHours,
 }
 
+/// Action waiting on the one-time Gemini Free Tier privacy confirmation dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingGeminiPrivacyAction {
+    SaveKey(String),
+    OfferEstimate(i64),
+    AiPrefill(i64),
+    ScoreJob(i64),
+    ComposerGenerate,
+}
+
 /// Payload rendered by `rune_kit::Toast`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToastItem {
@@ -916,10 +926,7 @@ pub struct AppState {
     pub composer_persona_select: SelectState,
     pub composer_target_select: SelectState,
     pub gemini_privacy_dialog_open: bool,
-    pub pending_gemini_key_save: Option<String>,
-    pub pending_offer_ai_estimate: Option<i64>,
-    pub pending_ai_prefill: Option<i64>,
-    pub pending_scoring_job: Option<i64>,
+    pub pending_gemini_privacy_action: Option<PendingGeminiPrivacyAction>,
     pub gemini_key_configured: bool,
     pub gemini_key_input: TextEdit,
     pub gemini_base_url_input: TextEdit,
@@ -1066,9 +1073,8 @@ pub struct AppState {
     pub job_estimates: BTreeMap<i64, JobOfferEstimate>,
     pub estimating_job_id: Option<i64>,
     pub(crate) offer_estimate_async_result: Arc<Mutex<Option<OfferEstimateAsyncResult>>>,
-    pub ai_prefill_in_flight: BTreeMap<i64, crate::ui::ai_prefill::AiPrefillStage>,
-    pub(crate) ai_prefill_async_results:
-        Arc<Mutex<Vec<crate::ui::ai_prefill::AiPrefillAsyncResult>>>,
+    pub ai_prefill_in_flight: BTreeMap<i64, crate::ai_pipeline::AiPrefillStage>,
+    pub(crate) ai_prefill_async_events: Arc<Mutex<Vec<crate::ai_pipeline::AiPrefillPipelineEvent>>>,
 
     // Ordered Apply Rules & Guarded Auto-submit (#63, #166)
     pub apply_rules: Vec<ApplyRule>,
@@ -1389,10 +1395,7 @@ impl AppState {
             composer_persona_select: SelectState::default(),
             composer_target_select: SelectState::default(),
             gemini_privacy_dialog_open: false,
-            pending_gemini_key_save: None,
-            pending_offer_ai_estimate: None,
-            pending_ai_prefill: None,
-            pending_scoring_job: None,
+            pending_gemini_privacy_action: None,
             gemini_key_configured: false,
             gemini_key_input: TextEdit::new("").secure(),
             gemini_base_url_input: TextEdit::new(""),
@@ -1531,7 +1534,7 @@ impl AppState {
             estimating_job_id: None,
             offer_estimate_async_result: Arc::new(Mutex::new(None)),
             ai_prefill_in_flight: BTreeMap::new(),
-            ai_prefill_async_results: Arc::new(Mutex::new(Vec::new())),
+            ai_prefill_async_events: Arc::new(Mutex::new(Vec::new())),
             apply_rules: Vec::new(),
             default_apply_action: ApplyAction::default(),
             apply_rule_editor: None,
@@ -5966,21 +5969,46 @@ impl AppState {
 
         if !self.pending_toasts.is_empty() {
             let batch = std::mem::take(&mut self.pending_toasts);
-            if let Some(latest) = batch.into_iter().last() {
+            let mut to_show: Vec<ToastItem> = Vec::new();
+            let mut last_transient: Option<ToastItem> = None;
+            for item in batch {
+                if item.persistent {
+                    to_show.push(item);
+                } else {
+                    last_transient = Some(item);
+                }
+            }
+            if let Some(t) = last_transient {
+                to_show.push(t);
+            }
+
+            // Preserve active persistent recovery toasts when transient toasts arrive.
+            let non_persistent_ids: Vec<u64> = self
+                .toasts
+                .entries()
+                .iter()
+                .filter(|e| !e.options.persistent)
+                .map(|e| e.id)
+                .collect();
+            for id in non_persistent_ids {
                 let _ = self.toasts.step(ToastEvent::Dismissed {
-                    id: None,
+                    id: Some(id),
                     now: self.last_clock,
                 });
+            }
+
+            for item in to_show {
                 let key = format!(
-                    "{}:{}:{}",
-                    latest.message,
-                    latest.undo_job_id.unwrap_or(0),
-                    latest.persistent as u8
+                    "{}:{}:{}:{:?}",
+                    item.message,
+                    item.undo_job_id.unwrap_or(0),
+                    item.persistent as u8,
+                    item.open_composer_for_job
                 );
-                let secs = (!latest.persistent).then_some(self.tuning.toast_duration_secs);
+                let secs = (!item.persistent).then_some(self.tuning.toast_duration_secs);
                 let effects = self.toasts.step(ToastEvent::Shown {
                     key,
-                    options: latest,
+                    options: item,
                     secs,
                     now: self.last_clock,
                 });
@@ -6081,6 +6109,11 @@ impl AppState {
                 self.selected_job_detail = Some(full);
                 self.sync_note_editor_for_selection();
             }
+        }
+        if view == Some("composer")
+            && let Some(job_id) = self.selected_job_id
+        {
+            self.open_composer_for_job(job_id);
         }
     }
 

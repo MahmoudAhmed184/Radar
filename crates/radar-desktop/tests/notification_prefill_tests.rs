@@ -1296,6 +1296,33 @@ fn notification_prefill_returns_ai_generate_and_prefill_when_no_saved_draft_exis
         transport.calls.lock().unwrap().is_empty(),
         "AiGenerateAndPrefill must hand off instead of falling back to static template"
     );
+
+    // Direct Gemini API mode without privacy consent must return NeedsGeminiPrivacy so main.rs
+    // raises the window to ask for confirmation instead of silently failing from the tray.
+    let mut ai = store.get_ai_settings().unwrap_or_default();
+    ai.drafting.mode = radar_core::ExecutionMode::DirectApi;
+    ai.gemini_privacy_confirmed = false;
+    store.update_ai_settings(&ai).unwrap();
+    let needs_privacy = handle_notification_prefill(&deps, "mostaql:16501", None);
+    assert_eq!(
+        needs_privacy,
+        NotificationPrefillOutcome::NeedsGeminiPrivacy {
+            job_id,
+            job_key: "mostaql:16501".to_string(),
+        }
+    );
+
+    ai.gemini_privacy_confirmed = true;
+    store.update_ai_settings(&ai).unwrap();
+    let confirmed = handle_notification_prefill(&deps, "mostaql:16501", None);
+    assert_eq!(
+        confirmed,
+        NotificationPrefillOutcome::AiGenerateAndPrefill {
+            job_id,
+            job_key: "mostaql:16501".to_string(),
+            auto_submit_requested: false,
+        }
+    );
 }
 
 #[test]

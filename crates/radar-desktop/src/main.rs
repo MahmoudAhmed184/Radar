@@ -362,7 +362,13 @@ fn start_background_services(
     let click_engine = prep.engine.clone();
     let click_bridge = prep.bridge_server.clone();
     let click_sync_tx = prep.proposal_sync_tx.clone();
+    let click_secrets = deps.secrets.clone();
+    let click_http_transport =
+        Arc::clone(&prep.ai_http_transport) as Arc<dyn radar_core::HttpTransport>;
     let click_rt_handle = deps.rt_handle.clone();
+    let spawn_rt_handle = deps.rt_handle.clone();
+    let notif_ai_prefill_active: Arc<Mutex<std::collections::BTreeSet<i64>>> =
+        Arc::new(Mutex::new(std::collections::BTreeSet::new()));
     rune_notify::on_click(move |click: Click| {
         let default_click_action = click_engine.notification_preferences().default_click_action;
         let route = radar_desktop::classify_notification_click_with_action(
@@ -395,6 +401,10 @@ fn start_background_services(
                 let engine = click_engine.clone();
                 let bridge = click_bridge.clone();
                 let sync_tx = click_sync_tx.clone();
+                let secrets = click_secrets.clone();
+                let http_transport = Arc::clone(&click_http_transport);
+                let spawn_rt = spawn_rt_handle.clone();
+                let active_set = Arc::clone(&notif_ai_prefill_active);
                 let form_limits_cache = bridge.form_limits_cache();
                 let ui_handle = click_handle.clone();
                 click_rt_handle.spawn_blocking(move || {
@@ -441,29 +451,271 @@ fn start_background_services(
                                 ui_handle.open();
                             }
                         }
+                        radar_desktop::NotificationPrefillOutcome::NeedsGeminiPrivacy {
+                            job_id,
+                            job_key: open_key,
+                        } => {
+                            ui_handle.update(move |s: &mut AppState, _: &mut Tx| {
+                                s.on_window_opened();
+                                s.open_from_notification(Some(&open_key), None);
+                                s.pending_gemini_privacy_action = Some(
+                                    radar_desktop::ui::state::PendingGeminiPrivacyAction::AiPrefill(
+                                        job_id,
+                                    ),
+                                );
+                                s.gemini_privacy_dialog_open = true;
+                            });
+                            if let Some(tok) = activation_token {
+                                ui_handle.activate(tok);
+                            } else {
+                                ui_handle.open();
+                            }
+                        }
                         radar_desktop::NotificationPrefillOutcome::AiGenerateAndPrefill {
+                            job_id,
                             job_key: open_key,
                             auto_submit_requested,
-                            ..
                         } => {
-                            let open_window = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                            let open_window_cb = Arc::clone(&open_window);
+                            if !active_set
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(job_id)
+                            {
+                                return;
+                            }
+                            let Ok(Some(job)) = engine.store.get_job_by_id(job_id) else {
+                                active_set
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&job_id);
+                                return;
+                            };
+                            let Ok(resolved) = engine.store.resolve_apply_settings_for_job(&job)
+                            else {
+                                active_set
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&job_id);
+                                return;
+                            };
+                            let seq = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_nanos() as u64)
+                                .unwrap_or(1);
+                            let gemini_key = secrets
+                                .read_gemini_api_key()
+                                .ok()
+                                .flatten()
+                                .filter(|k| !k.trim().is_empty());
+                            let input = radar_desktop::ai_pipeline::build_ai_prefill_input_from_store(
+                                seq,
+                                &job,
+                                &resolved,
+                                &engine.store,
+                                engine.clone(),
+                                gemini_key,
+                                Some(http_transport),
+                                bridge.clone(),
+                                Some(sync_tx),
+                                auto_submit_requested,
+                            );
+                            let initial_stage = if matches!(
+                                input.meta.mode,
+                                radar_core::ExecutionMode::WebBridge
+                                    | radar_core::ExecutionMode::Prefill
+                            ) && bridge.ai_bridge_busy()
+                            {
+                                radar_desktop::ai_pipeline::AiPrefillStage::Queued { seq }
+                            } else {
+                                radar_desktop::ai_pipeline::AiPrefillStage::Generating { seq }
+                            };
+                            let stage_init = initial_stage.clone();
                             ui_handle.update(move |s: &mut AppState, _: &mut Tx| {
-                                if s.open_from_notification_to_ai_prefill(
-                                    &open_key,
-                                    auto_submit_requested,
-                                ) {
-                                    s.on_window_opened();
-                                    open_window_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+                                s.ai_prefill_in_flight
+                                    .entry(job_id)
+                                    .or_insert(stage_init);
+                            });
+
+                            let active_done = Arc::clone(&active_set);
+                            let ui_ev = ui_handle.clone();
+                            let sink_ev = engine.sink();
+                            let open_key_ev = open_key.clone();
+                            spawn_rt.spawn(async move {
+                                let outcome = radar_desktop::ai_pipeline::run_ai_prefill_pipeline(
+                                    input,
+                                    move |ev| {
+                                        ui_ev.update(move |s: &mut AppState, _: &mut Tx| {
+                                            s.handle_ai_prefill_event(ev);
+                                        });
+                                    },
+                                )
+                                .await;
+                                active_done
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&job_id);
+                                match outcome {
+                                    radar_desktop::ai_pipeline::AiPrefillPipelineOutcome::GenerationFailed { reason, .. }
+                                    | radar_desktop::ai_pipeline::AiPrefillPipelineOutcome::DraftSaveFailed { reason } => {
+                                        let _ = sink_ev.notify_prefill_failure_with_view(
+                                            &open_key_ev,
+                                            "AI Prefill failed",
+                                            &reason,
+                                            None,
+                                            "composer",
+                                        );
+                                    }
+                                    radar_desktop::ai_pipeline::AiPrefillPipelineOutcome::PrefillBuildFailed {
+                                        proposal_text,
+                                        job_url,
+                                        reason,
+                                        ..
+                                    } => {
+                                        let clip = radar_desktop::SystemClipboard;
+                                        let _ = radar_desktop::ClipboardPort::copy_text(&clip, &proposal_text);
+                                        let launcher = radar_desktop::SystemUrlLauncher;
+                                        let _ = radar_desktop::UrlLauncher::open_url_with_token(
+                                            &launcher,
+                                            &job_url,
+                                            activation_token.as_deref(),
+                                        );
+                                        let _ = sink_ev.notify_prefill_failure_with_view(
+                                            &open_key_ev,
+                                            "AI Prefill — draft saved, prefill failed",
+                                            &reason,
+                                            None,
+                                            "composer",
+                                        );
+                                    }
+                                    radar_desktop::ai_pipeline::AiPrefillPipelineOutcome::AlreadyBid {
+                                        reason,
+                                        ..
+                                    } => {
+                                        let _ = sink_ev.notify_prefill_failure_with_view(
+                                            &open_key_ev,
+                                            "Already submitted a bid",
+                                            &reason,
+                                            None,
+                                            "inbox",
+                                        );
+                                    }
+                                    radar_desktop::ai_pipeline::AiPrefillPipelineOutcome::PrefillCompleted {
+                                        proposal_text,
+                                        job_url,
+                                        outcome: prefill_out,
+                                        submit_sent,
+                                        auto_submit_failure_reasons,
+                                        ..
+                                    } => match prefill_out {
+                                        radar_desktop::AutofillDispatchOutcome::Submitted { .. } => {}
+                                        radar_desktop::AutofillDispatchOutcome::SubmitBlocked {
+                                            message,
+                                            ..
+                                        } => {
+                                            let _ = sink_ev.notify_prefill_failure_with_view(
+                                                &open_key_ev,
+                                                "Auto-submit stopped (form prefilled)",
+                                                &message,
+                                                None,
+                                                "inbox",
+                                            );
+                                        }
+                                        radar_desktop::AutofillDispatchOutcome::Prefilled { .. } => {
+                                            if !submit_sent && !auto_submit_failure_reasons.is_empty() {
+                                                let _ = sink_ev.notify_prefill_failure_with_view(
+                                                    &open_key_ev,
+                                                    "Auto-submit stopped (form prefilled)",
+                                                    &auto_submit_failure_reasons.join("; "),
+                                                    None,
+                                                    "inbox",
+                                                );
+                                            }
+                                        }
+                                        radar_desktop::AutofillDispatchOutcome::Partial { summary, .. } => {
+                                            let _ = sink_ev.notify_prefill_failure_with_view(
+                                                &open_key_ev,
+                                                "Prefill partially filled",
+                                                &format!("{summary} Review and submit manually."),
+                                                None,
+                                                "inbox",
+                                            );
+                                        }
+                                        radar_desktop::AutofillDispatchOutcome::AlreadyBid { reason, .. }
+                                        | radar_desktop::AutofillDispatchOutcome::Rejected {
+                                            status: radar_core::AutofillStatus::AlreadyBid,
+                                            reason,
+                                            ..
+                                        } => {
+                                            let _ = sink_ev.notify_prefill_failure_with_view(
+                                                &open_key_ev,
+                                                "Already submitted a bid",
+                                                &reason,
+                                                None,
+                                                "inbox",
+                                            );
+                                        }
+                                        radar_desktop::AutofillDispatchOutcome::Disconnected { .. }
+                                        | radar_desktop::AutofillDispatchOutcome::Expired { .. }
+                                            if submit_sent =>
+                                        {
+                                            let _ = sink_ev.notify_prefill_failure_with_view(
+                                                &open_key_ev,
+                                                "Auto-submit outcome unknown",
+                                                "Check the open tab before retrying.",
+                                                None,
+                                                "inbox",
+                                            );
+                                        }
+                                        radar_desktop::AutofillDispatchOutcome::Disconnected { ref reason, .. }
+                                        | radar_desktop::AutofillDispatchOutcome::Expired { ref reason, .. }
+                                        | radar_desktop::AutofillDispatchOutcome::Rejected { ref reason, .. } => {
+                                            if submit_sent {
+                                                let _ = sink_ev.notify_prefill_failure_with_view(
+                                                    &open_key_ev,
+                                                    "Auto-submit failed",
+                                                    reason,
+                                                    None,
+                                                    "composer",
+                                                );
+                                            } else {
+                                                let already_opened = matches!(
+                                                    prefill_out,
+                                                    radar_desktop::AutofillDispatchOutcome::Rejected {
+                                                        tab_url: Some(_),
+                                                        ..
+                                                    }
+                                                );
+                                                let clip = radar_desktop::SystemClipboard;
+                                                let copied = radar_desktop::ClipboardPort::copy_text(&clip, &proposal_text).is_ok();
+                                                let opened = if already_opened {
+                                                    false
+                                                } else {
+                                                    let launcher = radar_desktop::SystemUrlLauncher;
+                                                    radar_desktop::UrlLauncher::open_url_with_token(
+                                                        &launcher,
+                                                        &job_url,
+                                                        activation_token.as_deref(),
+                                                    )
+                                                    .is_ok()
+                                                };
+                                                let suffix = match (copied, opened) {
+                                                    (true, true) => " Draft copied and project opened.",
+                                                    (true, false) => " Draft copied to clipboard.",
+                                                    (false, true) => " Project opened in browser.",
+                                                    (false, false) => "",
+                                                };
+                                                let _ = sink_ev.notify_prefill_failure_with_view(
+                                                    &open_key_ev,
+                                                    "AI Prefill — draft saved, browser prefill failed",
+                                                    &format!("{reason}{suffix}"),
+                                                    None,
+                                                    "composer",
+                                                );
+                                            }
+                                        }
+                                    },
                                 }
                             });
-                            if open_window.load(std::sync::atomic::Ordering::SeqCst) {
-                                if let Some(tok) = activation_token {
-                                    ui_handle.activate(tok);
-                                } else {
-                                    ui_handle.open();
-                                }
-                            }
                         }
                         radar_desktop::NotificationPrefillOutcome::Dispatched {
                             outcome:
@@ -1031,21 +1283,6 @@ fn main() {
                 s.theme_mode = ThemeMode::Light;
                 s.settings_open = false;
                 s.filter_form_open = false;
-            }),
-            ("inbox-prefill-menu", |s: &mut AppState| {
-                s.seed_demo_data();
-                s.settings_open = false;
-                s.filter_form_open = false;
-                s.cmd_palette_open = false;
-                s.apply_menu_open = true;
-            }),
-            ("inbox-prefill-menu-light", |s: &mut AppState| {
-                s.seed_demo_data();
-                s.theme_mode = ThemeMode::Light;
-                s.settings_open = false;
-                s.filter_form_open = false;
-                s.cmd_palette_open = false;
-                s.apply_menu_open = true;
             }),
             ("inbox-apply-menu", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -1844,12 +2081,15 @@ fn main() {
                 s.selected_job_id = Some(2);
                 s.dismiss_all_toasts();
                 s.push_toast_item(radar_desktop::ui::state::ToastItem {
-                    message: "AI Generate & Prefill failed: Companion disconnected mid-flight."
+                    message: "Draft saved, but prefill failed: Companion disconnected mid-flight."
                         .to_string(),
                     undo_job_id: None,
                     undo_proposal_id: None,
                     persistent: true,
-                    copy_and_open: None,
+                    copy_and_open: Some((
+                        "Demo draft proposal text".to_string(),
+                        "https://mostaql.com/project/2".to_string(),
+                    )),
                     open_templates_tab: false,
                     coverage_warning_platform: None,
                     open_composer_for_job: Some((2, None)),

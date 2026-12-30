@@ -226,6 +226,18 @@ pub trait NotificationTraySink: Send + Sync {
     ) -> Result<(), String> {
         Ok(())
     }
+    /// Variant allowing callers to specify the target UI view (for example `"composer"` on
+    /// AI Prefill failure notifications) when the user clicks the OS notification.
+    fn notify_prefill_failure_with_view(
+        &self,
+        job_key: &str,
+        title: &str,
+        body: &str,
+        job_url: Option<&str>,
+        _view: &str,
+    ) -> Result<(), String> {
+        self.notify_prefill_failure(job_key, title, body, job_url)
+    }
     fn notify_test(&self) -> Result<(), String>;
     fn set_unread_badge(&self, count: u32);
     /// Synchronizes OS system tray menu items whenever monitoring mode, scraper pause state,
