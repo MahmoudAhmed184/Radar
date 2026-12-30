@@ -441,6 +441,26 @@ fn start_background_services(
                                 ui_handle.open();
                             }
                         }
+                        radar_desktop::NotificationPrefillOutcome::AiGenerateAndPrefill {
+                            job_key: open_key,
+                            ..
+                        } => {
+                            let open_window = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                            let open_window_cb = Arc::clone(&open_window);
+                            ui_handle.update(move |s: &mut AppState, _: &mut Tx| {
+                                if s.open_from_notification_to_ai_prefill(&open_key) {
+                                    s.on_window_opened();
+                                    open_window_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+                                }
+                            });
+                            if open_window.load(std::sync::atomic::Ordering::SeqCst) {
+                                if let Some(tok) = activation_token {
+                                    ui_handle.activate(tok);
+                                } else {
+                                    ui_handle.open();
+                                }
+                            }
+                        }
                         radar_desktop::NotificationPrefillOutcome::Dispatched {
                             outcome:
                                 radar_desktop::AutofillDispatchOutcome::AlreadyBid { reason, .. },
@@ -475,6 +495,7 @@ fn start_background_services(
                                     copy_and_open: Some((proposal_text, job_url)),
                                     open_templates_tab: false,
                                     coverage_warning_platform: None,
+                                    open_composer_for_job: None,
                                 });
                             });
                         }
@@ -1750,6 +1771,50 @@ fn main() {
                 if let Some(id) = s.apply_rules.first().map(|r| r.id) {
                     s.open_edit_apply_rule_editor(id);
                 }
+            }),
+            ("apply-menu-ai-prefill", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.default_apply_action = radar_core::ApplyAction::AiGenerateAndPrefill;
+                s.selected_job_id = Some(2);
+                s.dismiss_all_toasts();
+                s.apply_menu_open = true;
+            }),
+            ("ai-prefill-progress", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.selected_job_id = Some(2);
+                s.dismiss_all_toasts();
+                s.ai_prefill_in_flight.insert(
+                    2,
+                    radar_desktop::ui::ai_prefill::AiPrefillStage::Generating { seq: 1 },
+                );
+            }),
+            ("ai-prefill-progress-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                s.selected_job_id = Some(2);
+                s.dismiss_all_toasts();
+                s.ai_prefill_in_flight.insert(
+                    2,
+                    radar_desktop::ui::ai_prefill::AiPrefillStage::Prefilling {
+                        request_id: "demo-req".into(),
+                    },
+                );
+            }),
+            ("ai-prefill-fallback-toast", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.selected_job_id = Some(2);
+                s.dismiss_all_toasts();
+                s.push_toast_item(radar_desktop::ui::state::ToastItem {
+                    message: "AI Generate & Prefill failed: Companion disconnected mid-flight."
+                        .to_string(),
+                    undo_job_id: None,
+                    undo_proposal_id: None,
+                    persistent: true,
+                    copy_and_open: None,
+                    open_templates_tab: false,
+                    coverage_warning_platform: None,
+                    open_composer_for_job: Some((2, None)),
+                });
             }),
             ("settings-prefill", |s: &mut AppState| {
                 s.seed_demo_data();

@@ -58,6 +58,10 @@ pub enum NotificationPrefillOutcome {
     /// No saved draft existed and the resolved Apply Rule / default action is `open_propose`.
     /// Caller raises Radar directly to Composer for this job without running any background AI call.
     OpenComposer { job_id: i64, job_key: String },
+    /// No saved draft existed and the resolved Apply Rule / default action is
+    /// `ai_generate_and_prefill`. Caller runs non-blocking AI generation + prefill with the
+    /// resolved Apply Rules stack (`#165`).
+    AiGenerateAndPrefill { job_id: i64, job_key: String },
     /// No draft or default template existed; marked read, refreshed badge, opened job URL directly.
     NoProposalOpenedBrowser { job_id: i64, job_url: String },
     /// Dispatched to the `#14` bridge and completed (`Prefilled`, `Partial`, or `AlreadyBid`).
@@ -276,6 +280,9 @@ fn schedule_post_prefill_sync(deps: &NotificationPrefillDeps<'_>, platform: Plat
 /// 2. Otherwise resolves effective settings through the shared Apply Rules resolver:
 ///    - If `apply_action == open_propose`, returns [`NotificationPrefillOutcome::OpenComposer`] so
 ///      Radar opens directly to Composer for the job without running any background AI call.
+///    - If `apply_action == ai_generate_and_prefill`, returns
+///      [`NotificationPrefillOutcome::AiGenerateAndPrefill`] so Radar generates a draft in the
+///      background using resolved rule settings and prefills the browser form (`#165`).
 ///    - If `apply_action == prefill_template`, prefills using the resolved static template and
 ///      rule-stacked `price_position_pct` / `extra_days` without raising Radar.
 ///
@@ -375,6 +382,16 @@ pub fn handle_notification_prefill(
             "notification Prefill resolved to open_propose; opening Radar Composer without AI call"
         );
         return NotificationPrefillOutcome::OpenComposer {
+            job_id: job.id,
+            job_key: job.job.composite_key(),
+        };
+    } else if resolved.apply_action.value == ApplyAction::AiGenerateAndPrefill {
+        tracing::info!(
+            job_key = %job_key,
+            summary = %resolved.summary_all(),
+            "notification Prefill resolved to ai_generate_and_prefill; launching background AI generation & prefill"
+        );
+        return NotificationPrefillOutcome::AiGenerateAndPrefill {
             job_id: job.id,
             job_key: job.job.composite_key(),
         };

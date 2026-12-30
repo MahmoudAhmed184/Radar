@@ -390,20 +390,21 @@ fn preview_sample_jobs(s: &AppState) -> Vec<DesktopJob> {
     list
 }
 
-/// Settings -> Apply Rules pane (`#63`):
-/// - Global default Apply action (`Prefill` | `Open Composer`)
+/// Settings -> Apply Rules pane (`#63`, `#165`):
+/// - Global default Apply action (`Prefill` | `Open Composer` | `AI Prefill`)
 /// - Ordered Apply Rules list with create, edit, enable/disable, Move up/down, delete
 /// - Live Quick Preview resolving all 8 effective settings on a sample job
 pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let seg_k = pill_kit(k, 28.0, 14.0);
     let default_action_seg = SegmentedControl::new(
-        &["Prefill", "Open Composer"],
+        &["Prefill", "Open Composer", "AI Prefill"],
         Some(s.default_apply_action.index()),
     )
     .key("settings-default-apply-action-seg")
     .label("Default Apply action")
     .segment_key(0, "default-apply-prefill")
     .segment_key(1, "default-apply-composer")
+    .segment_key(2, "default-apply-ai-prefill")
     .fit()
     .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
         st.set_default_apply_action_now(ApplyAction::from_index(i));
@@ -1139,11 +1140,17 @@ pub fn build_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         None => 0,
         Some(ApplyAction::PrefillTemplate) => 1,
         Some(ApplyAction::OpenPropose) => 2,
+        Some(ApplyAction::AiGenerateAndPrefill) => 3,
     };
     let action_seg = filter_segmented(
         "ar-apply-action",
-        &["Inherit", "Prefill", "Open Composer"],
-        &["ar-act-inherit", "ar-act-prefill", "ar-act-composer"],
+        &["Inherit", "Prefill", "Open Composer", "AI Prefill"],
+        &[
+            "ar-act-inherit",
+            "ar-act-prefill",
+            "ar-act-composer",
+            "ar-act-ai-prefill",
+        ],
         action_idx,
         k,
         |st: &mut AppState, i| {
@@ -1151,6 +1158,7 @@ pub fn build_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 e.apply_action = match i {
                     1 => Some(ApplyAction::PrefillTemplate),
                     2 => Some(ApplyAction::OpenPropose),
+                    3 => Some(ApplyAction::AiGenerateAndPrefill),
                     _ => None,
                 };
             }
@@ -1450,22 +1458,16 @@ pub fn build_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             k,
         ))
         .child(
-            el().w_full()
-                .min_w(0.0)
-                .grid_columns(&[GridTrack::new(0.0, 1.0), GridTrack::new(0.0, 1.0)])
-                .gap(10.0)
-                .child(
-                    Field::new()
-                        .label("Apply action")
-                        .control(action_seg)
-                        .build(k),
-                )
-                .child(
-                    Field::new()
-                        .label("Style examples")
-                        .control(style_seg)
-                        .build(k),
-                ),
+            Field::new()
+                .label("Apply action")
+                .control(action_seg)
+                .build(k),
+        )
+        .child(
+            Field::new()
+                .label("Style examples")
+                .control(style_seg)
+                .build(k),
         )
         .child(
             el().w_full()
@@ -1565,7 +1567,7 @@ pub fn build_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 }
 
 impl AppState {
-    /// Persists the global default Apply action (`prefill_template` | `open_propose`) (`#63`).
+    /// Persists the global default Apply action (`prefill_template` | `open_propose` | `ai_generate_and_prefill`) (`#63`, `#165`).
     pub fn set_default_apply_action_now(&mut self, action: ApplyAction) {
         if let Some(engine) = &self.engine
             && let Err(err) = engine.store.set_default_apply_action(action)

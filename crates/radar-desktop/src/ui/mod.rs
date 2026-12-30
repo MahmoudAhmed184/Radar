@@ -1,4 +1,5 @@
 pub mod ai_actions;
+pub mod ai_prefill;
 pub mod analytics;
 pub mod applications;
 pub mod composer;
@@ -248,6 +249,7 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let ai_drained = s.drain_ai_async_result();
     let analytics_drained = s.drain_analytics_async_result();
     let bridge_drained = s.drain_bridge_async_result();
+    let ai_prefill_drained = s.drain_ai_prefill_async_results();
     let prefill_drained = s.drain_prefill_async_results();
     let offer_estimate_drained = s.drain_offer_estimate_async_result();
     let detect_drained = s.drain_profile_detect_result();
@@ -282,6 +284,7 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         || ai_drained
         || analytics_drained
         || bridge_drained
+        || ai_prefill_drained
         || prefill_drained
         || offer_estimate_drained
         || detect_drained
@@ -547,6 +550,16 @@ fn build_toasts(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         if let Some(undo_pid) = entry.options.undo_proposal_id {
             toast = toast.action(k, "Undo", true, move |st: &mut AppState, _| {
                 st.restore_sent_proposal(undo_pid);
+            });
+        }
+        if let Some((job_id, draft_id)) = entry.options.open_composer_for_job {
+            toast = toast.action(k, "Open in Composer", true, move |st: &mut AppState, _| {
+                st.dismiss_toast(tid);
+                if let Some(did) = draft_id {
+                    st.open_composer_for_job_draft(job_id, did);
+                } else {
+                    st.open_composer_for_job(job_id);
+                }
             });
         }
         if let Some((ref body, ref url)) = entry.options.copy_and_open {

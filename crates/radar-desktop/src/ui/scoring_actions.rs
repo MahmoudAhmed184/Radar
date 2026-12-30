@@ -1228,6 +1228,7 @@ impl AppState {
                                 copy_and_open: None,
                                 open_templates_tab: false,
                                 coverage_warning_platform: None,
+                                open_composer_for_job: None,
                             });
                         }
                     }

@@ -295,6 +295,7 @@ struct JobCardCtx<'a> {
     show_stop_reason: bool,
     decision: Option<&'a ApplyDecisionRecord>,
     policy: &'a ApplyPolicy,
+    ai_prefill_stage: Option<&'a crate::ui::ai_prefill::AiPrefillStage>,
 }
 
 fn job_card(item: &DesktopJob, ctx: JobCardCtx<'_>, k: &Kit) -> El {
@@ -305,6 +306,7 @@ fn job_card(item: &DesktopJob, ctx: JobCardCtx<'_>, k: &Kit) -> El {
         show_stop_reason,
         decision,
         policy,
+        ai_prefill_stage,
     } = ctx;
     let job_id = item.id;
     let unread = !item.is_read;
@@ -480,30 +482,37 @@ fn job_card(item: &DesktopJob, ctx: JobCardCtx<'_>, k: &Kit) -> El {
                 .shrink_by(0.0),
         );
 
-    list_card_shell(
-        col()
-            .key(format!("job-row-{job_id}"))
-            .px(12.0)
-            .pt(10.0)
-            .pb(8.0)
-            .gap(6.0)
-            .on_press(move |s: &mut AppState| {
-                s.select_job(job_id);
-            })
-            .child(top)
-            .child(
-                text(item.job.title.clone())
-                    .font(title_style)
-                    .color(title_color)
-                    .w_full()
-                    .wrap()
-                    .max_lines(2)
-                    .dir(Direction::Auto),
-            )
-            .child(foot),
-        selected,
-        k,
-    )
+    let mut card = col()
+        .key(format!("job-row-{job_id}"))
+        .px(12.0)
+        .pt(10.0)
+        .pb(8.0)
+        .gap(6.0)
+        .on_press(move |s: &mut AppState| {
+            s.select_job(job_id);
+        })
+        .child(top)
+        .child(
+            text(item.job.title.clone())
+                .font(title_style)
+                .color(title_color)
+                .w_full()
+                .wrap()
+                .max_lines(2)
+                .dir(Direction::Auto),
+        );
+    if let Some(stage) = ai_prefill_stage {
+        card = card.child(
+            row().w_full().center_y().child(
+                Badge::new(stage.label())
+                    .icon(&ic::PROMPT)
+                    .variant(BadgeVariant::Neutral)
+                    .build(k)
+                    .key(format!("job-ai-prefill-status-{job_id}")),
+            ),
+        );
+    }
+    list_card_shell(card.child(foot), selected, k)
 }
 
 pub fn view(
@@ -960,6 +969,7 @@ pub fn view(
                             show_stop_reason: st.sidebar_view == SidebarView::Tracked,
                             decision: st.apply_decisions.get(&item.id),
                             policy: &st.apply_policy,
+                            ai_prefill_stage: st.ai_prefill_in_flight.get(&item.id),
                         },
                         kit_ref,
                     )
@@ -1206,6 +1216,16 @@ pub fn view(
                 None => badge_el,
             };
             sub_row = sub_row.child(badge_el);
+        }
+        let detail_ai_prefill = s.ai_prefill_in_flight.get(&item_id);
+        if let Some(stage) = detail_ai_prefill {
+            sub_row = sub_row.child(
+                Badge::new(stage.detail_label())
+                    .icon(&ic::PROMPT)
+                    .variant(BadgeVariant::Neutral)
+                    .build(k)
+                    .key("detail-ai-prefill-status"),
+            );
         }
         // Compact Stage 2 detail status chip (#29): Failed / Deferred / Unsupported or Ready age.
         match item.detail_status {
@@ -1465,6 +1485,7 @@ pub fn view(
         let has_sub_chips = compact
             || matched_profile.is_some()
             || s.apply_decisions.contains_key(&item_id)
+            || detail_ai_prefill.is_some()
             || item.detail_status != DetailFetchStatus::Ready
             || item.detail_fetched_at.is_some();
 

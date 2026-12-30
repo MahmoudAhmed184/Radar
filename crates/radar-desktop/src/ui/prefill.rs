@@ -49,6 +49,7 @@ pub struct PrefillPreviewState {
 pub enum ApplyAlreadyAppliedMode {
     SavedDraft { draft_id: i64 },
     Template { override_template_id: Option<i64> },
+    AiGenerateAndPrefill,
 }
 
 /// Pending confirmation when triggering Apply/Prefill on an already-applied job (`is_applied == true`).
@@ -86,7 +87,7 @@ pub(crate) struct OfferEstimateAsyncResult {
     pub result: Result<JobOfferEstimate, String>,
 }
 
-fn map_offer_estimate_bridge_outcome(
+pub(crate) fn map_offer_estimate_bridge_outcome(
     outcome: BridgeDispatchResult,
     target: radar_core::BridgeTarget,
     job_id: i64,
@@ -126,43 +127,52 @@ fn map_offer_estimate_bridge_outcome(
     }
 }
 
-/// Renders the unified **Apply** split button placed in the Inbox reading pane top bar (`#63`).
+/// Renders the unified **Apply** split button placed in the Inbox reading pane top bar (`#63`, `#165`).
 ///
 /// - Main click reuses a saved draft if one exists, otherwise follows the resolved `apply_action`
-///   (`Prefill with template` or `Open Composer`).
+///   (`Prefill with template`, `Open Composer`, or `AI Generate & Prefill`).
+/// - While **AI Generate & Prefill** is running in the background for this job, the main segment
+///   displays inline progress (`Generating…` / `Prefilling…`) and is disabled.
 /// - `▾` menu always offers every option: `Prefill saved draft` (when a draft exists),
-///   `Prefill with template`, `Preview template…`, `Open Composer…`, and `Edit Apply Rules…`.
+///   `AI Prefill`, `Prefill with template`, `Preview template…`, `Open Composer…`, and
+///   `Edit Apply Rules…`.
 pub fn split_button(s: &AppState, job: &DesktopJob, k: &Kit, layer: &mut Vec<El>) -> El {
     let job_id = job.id;
     let has_saved_draft = s.reusable_draft_for_job(job).is_some();
+    let in_flight = s.ai_prefill_in_flight.get(&job_id);
     let resolved = s.resolve_apply_settings_for_job(job);
-    let opens_composer =
-        !has_saved_draft && resolved.apply_action.value == ApplyAction::OpenPropose;
+    let resolved_action = resolved.apply_action.value;
 
     let palette = SplitButtonPalette::success(k, true);
-    let main_icon = if opens_composer {
-        &ic::PENCIL_LINE
+    let (main_label, main_icon, main_help) = if let Some(stage) = in_flight {
+        (stage.label(), &ic::PROMPT, stage.detail_label())
+    } else if has_saved_draft {
+        ("Apply", &ic::CIRCLE_CHECK, "Apply: Prefill saved draft (A)")
     } else {
-        &ic::CIRCLE_CHECK
-    };
-    let main_help = if has_saved_draft {
-        "Apply: Prefill saved draft (A)"
-    } else if opens_composer {
-        "Apply: Open Composer (A)"
-    } else {
-        "Apply: Prefill with template (A)"
+        match resolved_action {
+            ApplyAction::OpenPropose => ("Apply", &ic::PENCIL_LINE, "Apply: Open Composer (A)"),
+            ApplyAction::AiGenerateAndPrefill => {
+                ("Apply", &ic::PROMPT, "Apply: AI Generate & Prefill (A)")
+            }
+            ApplyAction::PrefillTemplate => (
+                "Apply",
+                &ic::CIRCLE_CHECK,
+                "Apply: Prefill with template (A)",
+            ),
+        }
     };
 
-    let main_el = Button::new("Apply")
+    let main_el = Button::new(main_label)
         .icon(main_icon)
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Regular)
         .help(main_help)
+        .disabled(in_flight.is_some())
         .skin_with(move |skin| apply_split_segment_skin(skin, palette))
         .on_press(move |st: &mut AppState| st.trigger_apply(job_id))
         .build(k)
         .key("apply-btn")
-        .label("Apply")
+        .label(main_label)
         .radius(0.0);
 
     let menu_open = s.apply_menu_open;
@@ -197,6 +207,23 @@ pub fn split_button(s: &AppState, job: &DesktopJob, k: &Kit, layer: &mut Vec<El>
             ));
         }
         menu_body = menu_body
+            .child(
+                split_menu_item(
+                    "apply-menu-ai-prefill",
+                    if let Some(stage) = in_flight {
+                        stage.label()
+                    } else {
+                        "AI Prefill"
+                    },
+                    &ic::PROMPT,
+                    k,
+                    move |st: &mut AppState| {
+                        st.apply_menu_open = false;
+                        st.trigger_ai_prefill(job_id);
+                    },
+                )
+                .disabled(in_flight.is_some()),
+            )
             .child(split_menu_item(
                 "apply-menu-prefill-template",
                 "Prefill with template",
@@ -628,6 +655,9 @@ pub fn build_already_applied_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) 
                             override_template_id,
                         } => {
                             st.execute_prefill_template(job_id, false, true, override_template_id);
+                        }
+                        ApplyAlreadyAppliedMode::AiGenerateAndPrefill => {
+                            st.start_ai_generate_and_prefill(job_id, true);
                         }
                     }
                 })
@@ -1127,59 +1157,8 @@ impl AppState {
 
             let gemini_timeout =
                 std::time::Duration::from_secs(self.tuning.gemini_http_timeout_secs);
-            if mode == EstimateExecutionMode::GeminiDecisions {
-                let mut dreq = build_offer_estimate_decision_request(
-                    api_key.clone(),
-                    est_cfg.effective_decisions_model_id(),
-                    base_url.clone(),
-                    &scraped,
-                    historical_stats.as_ref(),
-                    observed_prices.as_ref(),
-                    form_limits,
-                );
-                dreq.timeout = gemini_timeout;
-                rt.spawn(async move {
-                    let res = match create_gemini_decision(transport.as_ref(), &dreq).await {
-                        Ok(resp) => {
-                            parse_decision_offer_estimate(&resp, job_id, &scraped, form_limits, now)
-                        }
-                        Err(err)
-                            if matches!(
-                                err.category,
-                                GeminiErrorCategory::RateLimit | GeminiErrorCategory::Provider
-                            ) =>
-                        {
-                            run_direct_gemini_offer_estimate(
-                                transport.as_ref(),
-                                api_key,
-                                base_url,
-                                &est_cfg,
-                                job_id,
-                                &scraped,
-                                historical_stats.as_ref(),
-                                observed_prices.as_ref(),
-                                form_limits,
-                                now,
-                                gemini_timeout,
-                            )
-                            .await
-                        }
-                        Err(err) => Err(err.to_string()),
-                    };
-                    *slot.lock().expect("offer estimate result mutex") =
-                        Some(OfferEstimateAsyncResult {
-                            job_id,
-                            result: res,
-                        });
-                    if let Some(eng) = engine_opt {
-                        eng.notify_ui();
-                    }
-                });
-                return;
-            }
-
             rt.spawn(async move {
-                let res = run_direct_gemini_offer_estimate(
+                let res = execute_direct_offer_estimate(
                     transport.as_ref(),
                     api_key,
                     base_url,
@@ -1396,11 +1375,13 @@ impl AppState {
     }
 
     /// Unified **Apply** entry point shared by the reading-pane Apply button, `A` shortcut,
-    /// and command palette (`#63`):
+    /// and command palette (`#63`, `#165`):
     /// 1. If a reusable saved draft (`queued -> final -> draft`) exists for the job, reuses it.
     /// 2. Otherwise resolves Apply Rules / global default:
     ///    - `ApplyAction::OpenPropose` -> opens Composer with resolved settings.
     ///    - `ApplyAction::PrefillTemplate` -> prefills with the resolved static template.
+    ///    - `ApplyAction::AiGenerateAndPrefill` -> generates an AI draft in the background with
+    ///      the resolved rule settings, saves it, and prefills the browser form.
     pub fn trigger_apply(&mut self, job_id: i64) {
         let Some(job) = self.resolve_full_job(job_id) else {
             return;
@@ -1415,6 +1396,7 @@ impl AppState {
             ApplyAction::PrefillTemplate => {
                 self.execute_prefill_template(job_id, false, false, None)
             }
+            ApplyAction::AiGenerateAndPrefill => self.start_ai_generate_and_prefill(job_id, false),
         }
     }
 
@@ -1956,6 +1938,20 @@ impl AppState {
 
         let target_platform = matched_draft_meta.map(|(_, p)| p).unwrap_or(platform);
         let target_job_id = job_id.or_else(|| matched_draft_meta.and_then(|(jid, _)| jid));
+        let from_ai_prefill = target_job_id.is_some_and(|jid| {
+            let matches = matches!(
+                self.ai_prefill_in_flight.get(&jid),
+                Some(crate::ui::ai_prefill::AiPrefillStage::Prefilling { request_id: active })
+                    if active == request_id
+            );
+            if matches {
+                self.ai_prefill_in_flight.remove(&jid);
+            }
+            matches
+        });
+        let composer_fallback = from_ai_prefill
+            .then(|| target_job_id.map(|jid| (jid, draft_id)))
+            .flatten();
 
         if is_already_bid {
             if let Some(jid) = target_job_id {
@@ -2005,13 +2001,28 @@ impl AppState {
                     undo_job_id: None,
                     undo_proposal_id: None,
                     persistent: true,
-                    copy_and_open: Some((proposal_text.to_string(), job_url.to_string())),
+                    copy_and_open: (!from_ai_prefill)
+                        .then(|| (proposal_text.to_string(), job_url.to_string())),
                     open_templates_tab: false,
                     coverage_warning_platform: None,
+                    open_composer_for_job: composer_fallback,
                 });
             }
             AutofillDispatchOutcome::Expired { reason, .. } => {
-                self.push_toast(reason, None);
+                if from_ai_prefill {
+                    self.push_toast_item(ToastItem {
+                        message: reason,
+                        undo_job_id: None,
+                        undo_proposal_id: None,
+                        persistent: true,
+                        copy_and_open: None,
+                        open_templates_tab: false,
+                        coverage_warning_platform: None,
+                        open_composer_for_job: composer_fallback,
+                    });
+                } else {
+                    self.push_toast(reason, None);
+                }
             }
             AutofillDispatchOutcome::Rejected { reason, .. } => {
                 self.push_toast_item(ToastItem {
@@ -2019,9 +2030,11 @@ impl AppState {
                     undo_job_id: None,
                     undo_proposal_id: None,
                     persistent: true,
-                    copy_and_open: Some((proposal_text.to_string(), job_url.to_string())),
+                    copy_and_open: (!from_ai_prefill)
+                        .then(|| (proposal_text.to_string(), job_url.to_string())),
                     open_templates_tab: false,
                     coverage_warning_platform: None,
+                    open_composer_for_job: composer_fallback,
                 });
             }
         }
@@ -2037,6 +2050,7 @@ impl AppState {
             copy_and_open: None,
             open_templates_tab: true,
             coverage_warning_platform: None,
+            open_composer_for_job: None,
         });
     }
 
@@ -2074,6 +2088,74 @@ impl AppState {
             Some(norm)
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_direct_offer_estimate(
+    transport: &dyn radar_core::HttpTransport,
+    api_key: String,
+    base_url: Option<String>,
+    est_cfg: &EstimateModelConfig,
+    job_id: i64,
+    scraped: &ScrapedJob,
+    historical_stats: Option<&HistoricalDurationStats>,
+    observed_prices: Option<&ObservedPlatformPriceStats>,
+    form_limits: PrefillFormLimits,
+    now: chrono::DateTime<Utc>,
+    gemini_timeout: std::time::Duration,
+) -> Result<JobOfferEstimate, String> {
+    if est_cfg.mode == EstimateExecutionMode::GeminiDecisions {
+        let mut dreq = build_offer_estimate_decision_request(
+            api_key.clone(),
+            est_cfg.effective_decisions_model_id(),
+            base_url.clone(),
+            scraped,
+            historical_stats,
+            observed_prices,
+            form_limits,
+        );
+        dreq.timeout = gemini_timeout;
+        return match create_gemini_decision(transport, &dreq).await {
+            Ok(resp) => parse_decision_offer_estimate(&resp, job_id, scraped, form_limits, now),
+            Err(err)
+                if matches!(
+                    err.category,
+                    GeminiErrorCategory::RateLimit | GeminiErrorCategory::Provider
+                ) =>
+            {
+                run_direct_gemini_offer_estimate(
+                    transport,
+                    api_key,
+                    base_url,
+                    est_cfg,
+                    job_id,
+                    scraped,
+                    historical_stats,
+                    observed_prices,
+                    form_limits,
+                    now,
+                    gemini_timeout,
+                )
+                .await
+            }
+            Err(err) => Err(err.to_string()),
+        };
+    }
+
+    run_direct_gemini_offer_estimate(
+        transport,
+        api_key,
+        base_url,
+        est_cfg,
+        job_id,
+        scraped,
+        historical_stats,
+        observed_prices,
+        form_limits,
+        now,
+        gemini_timeout,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1583,6 +1583,7 @@ impl AppState {
             copy_and_open: None,
             open_templates_tab: false,
             coverage_warning_platform: None,
+            open_composer_for_job: None,
         });
     }
 
@@ -1898,6 +1899,9 @@ impl AppState {
         if let Some(job_id) = self.pending_offer_ai_estimate.take() {
             self.start_job_offer_ai_estimate(job_id);
         }
+        if let Some(job_id) = self.pending_ai_prefill.take() {
+            self.start_ai_generate_and_prefill(job_id, false);
+        }
         if let Some(job_id) = self.pending_scoring_job.take() {
             self.start_score_job_now(job_id);
         }
@@ -1907,6 +1911,7 @@ impl AppState {
         self.gemini_privacy_dialog_open = false;
         self.pending_gemini_key_save = None;
         self.pending_offer_ai_estimate = None;
+        self.pending_ai_prefill = None;
         self.pending_scoring_job = None;
     }
 

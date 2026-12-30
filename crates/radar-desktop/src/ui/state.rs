@@ -523,7 +523,7 @@ impl SettingsTab {
                 "scoring pause automatic apply draft thresholds high mid low score bands weights client trust fit budget client screening hiring rate account age new clients missing stats budget workload limits open in-progress conversations offers safety limits daily action limit cairo cooldown minimum bids remaining maximum active projects job preferences skills languages excluded keywords khamsat platform quotas quota_stale_hours staleness decision history audit refinement mode gemini decisions api gemini-decision-2 fallback bridge target claude chatgpt thinking level temperature max output tokens detect auto-detect connected accounts profile"
             }
             SettingsTab::ApplyRules => {
-                "apply rules default action prefill open composer match conditions overrides priority order reorder template persona system prompt prompt template style examples price position extra days preview"
+                "apply rules default action prefill open composer ai generate ai prefill match conditions overrides priority order reorder template persona system prompt prompt template style examples price position extra days preview"
             }
             SettingsTab::Prefill => {
                 "prefill templates static plain-text default template category detect auto-detect connected accounts profile"
@@ -567,6 +567,7 @@ pub struct ToastItem {
     pub copy_and_open: Option<(String, String)>,
     pub open_templates_tab: bool,
     pub coverage_warning_platform: Option<Platform>,
+    pub open_composer_for_job: Option<(i64, Option<i64>)>,
 }
 
 /// Editable draft form state backing the Filter Profile modal dialog.
@@ -917,6 +918,7 @@ pub struct AppState {
     pub gemini_privacy_dialog_open: bool,
     pub pending_gemini_key_save: Option<String>,
     pub pending_offer_ai_estimate: Option<i64>,
+    pub pending_ai_prefill: Option<i64>,
     pub pending_scoring_job: Option<i64>,
     pub gemini_key_configured: bool,
     pub gemini_key_input: TextEdit,
@@ -1064,6 +1066,9 @@ pub struct AppState {
     pub job_estimates: BTreeMap<i64, JobOfferEstimate>,
     pub estimating_job_id: Option<i64>,
     pub(crate) offer_estimate_async_result: Arc<Mutex<Option<OfferEstimateAsyncResult>>>,
+    pub ai_prefill_in_flight: BTreeMap<i64, crate::ui::ai_prefill::AiPrefillStage>,
+    pub(crate) ai_prefill_async_results:
+        Arc<Mutex<Vec<crate::ui::ai_prefill::AiPrefillAsyncResult>>>,
 
     // Ordered Apply Rules (#63)
     pub apply_rules: Vec<ApplyRule>,
@@ -1381,6 +1386,7 @@ impl AppState {
             gemini_privacy_dialog_open: false,
             pending_gemini_key_save: None,
             pending_offer_ai_estimate: None,
+            pending_ai_prefill: None,
             pending_scoring_job: None,
             gemini_key_configured: false,
             gemini_key_input: TextEdit::new("").secure(),
@@ -1519,6 +1525,8 @@ impl AppState {
             job_estimates: BTreeMap::new(),
             estimating_job_id: None,
             offer_estimate_async_result: Arc::new(Mutex::new(None)),
+            ai_prefill_in_flight: BTreeMap::new(),
+            ai_prefill_async_results: Arc::new(Mutex::new(Vec::new())),
             apply_rules: Vec::new(),
             default_apply_action: ApplyAction::default(),
             apply_rule_editor: None,
@@ -2645,6 +2653,7 @@ impl AppState {
         }
         self.drain_ai_async_result();
         self.drain_bridge_async_result();
+        self.drain_ai_prefill_async_results();
         self.drain_gemini_test_async_result();
         self.drain_proposal_sync_results();
         if load_config {
@@ -5891,6 +5900,7 @@ impl AppState {
             copy_and_open: None,
             open_templates_tab: false,
             coverage_warning_platform: None,
+            open_composer_for_job: None,
         });
     }
 
@@ -5939,6 +5949,7 @@ impl AppState {
                     copy_and_open: None,
                     open_templates_tab: false,
                     coverage_warning_platform: Some(cw.platform),
+                    open_composer_for_job: None,
                 });
             }
         }
