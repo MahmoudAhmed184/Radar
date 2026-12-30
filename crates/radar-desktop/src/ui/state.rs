@@ -210,9 +210,6 @@ pub struct AnalyticsState {
     pub skill_hover: Option<usize>,
     pub speed_hover: Option<usize>,
     pub avg_offer_hover: Option<usize>,
-    pub kafiil_price_hover: Option<usize>,
-    pub kafiil_duration_hover: Option<usize>,
-    pub comms_hover: Option<usize>,
 }
 
 impl AnalyticsState {
@@ -245,9 +242,6 @@ impl AnalyticsState {
             skill_hover: None,
             speed_hover: None,
             avg_offer_hover: None,
-            kafiil_price_hover: None,
-            kafiil_duration_hover: None,
-            comms_hover: None,
         }
     }
 
@@ -8877,9 +8871,6 @@ impl AppState {
         self.analytics.skill_hover = None;
         self.analytics.speed_hover = None;
         self.analytics.avg_offer_hover = None;
-        self.analytics.kafiil_price_hover = None;
-        self.analytics.kafiil_duration_hover = None;
-        self.analytics.comms_hover = None;
     }
 
     pub fn toggle_analytics_filter_menu(&mut self) {
