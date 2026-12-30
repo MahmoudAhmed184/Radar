@@ -132,6 +132,12 @@ pub struct BridgeServer {
     secrets: SecretStore,
     connected_notify: Arc<Notify>,
     form_limits_cache: PrefillFormLimitsCache,
+    /// Serializes Web Bridge `ai_generate` calls so concurrent callers do not fight over
+    /// active chat tabs or Claude/ChatGPT single-response UI locks.
+    ai_bridge_gate: Arc<tokio::sync::Semaphore>,
+    /// Serializes cold-launching the browser so concurrent callers never spawn duplicate windows.
+    /// Lock ordering invariant: `ai_bridge_gate` -> `launch_gate`.
+    launch_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl BridgeServer {
@@ -163,7 +169,14 @@ impl BridgeServer {
             secrets,
             connected_notify: Arc::new(Notify::new()),
             form_limits_cache: PrefillFormLimitsCache::new(),
+            ai_bridge_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            launch_gate: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+
+    /// Returns `true` when another Web Bridge `ai_generate` call currently holds the gate.
+    pub fn ai_bridge_busy(&self) -> bool {
+        self.ai_bridge_gate.available_permits() == 0
     }
 
     /// Returns a handle to the shared live `PrefillFormLimitsCache` updated by autofill results (`#88`).
@@ -271,6 +284,10 @@ impl BridgeServer {
     /// `initial_url` when closed (or after a short 2s reconnect grace period when already open).
     /// Returns `(connected, launched_tab)`.
     pub async fn ensure_connected_or_launch(&self, initial_url: &str) -> (bool, bool) {
+        if self.is_connected() {
+            return (true, false);
+        }
+        let _launch_guard = self.launch_gate.lock().await;
         if self.is_connected() {
             return (true, false);
         }
@@ -463,6 +480,9 @@ impl BridgeServer {
         prompt: &str,
         auto_click: bool,
     ) -> (BridgeDispatchResult, bool) {
+        let Ok(_permit) = self.ai_bridge_gate.acquire().await else {
+            return (BridgeDispatchResult::Offline, false);
+        };
         if self.is_connected() {
             let res = self
                 .dispatch_ai_generate_async(request_id, target, prompt, auto_click, false)

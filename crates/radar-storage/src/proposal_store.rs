@@ -2313,8 +2313,64 @@ impl DesktopStore {
             .map_err(StorageError::from)
     }
 
+    /// Inserts a draft while atomically clearing any optional foreign-key IDs whose referenced
+    /// rows were deleted while an async AI generation was in flight (preserving `persona_name`).
+    pub fn create_draft_fk_safe(&self, d: &ProposalDraft) -> Result<ProposalDraft, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let row_exists_i64 = |table: &str, id: i64| -> Result<bool, StorageError> {
+            let sql = format!("SELECT 1 FROM {table} WHERE id = ?1 LIMIT 1");
+            Ok(conn
+                .query_row(&sql, params![id], |r| r.get::<_, i64>(0))
+                .optional()?
+                .is_some())
+        };
+        let row_exists_str = |table: &str, id: &str| -> Result<bool, StorageError> {
+            let sql = format!("SELECT 1 FROM {table} WHERE id = ?1 LIMIT 1");
+            Ok(conn
+                .query_row(&sql, params![id], |r| r.get::<_, i64>(0))
+                .optional()?
+                .is_some())
+        };
+
+        let mut sanitized = d.clone();
+        if let Some(id) = sanitized.job_id
+            && !row_exists_i64("jobs", id)?
+        {
+            sanitized.job_id = None;
+        }
+        if let Some(id) = sanitized.system_prompt_id
+            && !row_exists_i64("system_prompts", id)?
+        {
+            sanitized.system_prompt_id = None;
+        }
+        if let Some(id) = sanitized.template_id
+            && !row_exists_i64("default_templates", id)?
+        {
+            sanitized.template_id = None;
+        }
+        if let Some(id) = sanitized.prompt_template_id
+            && !row_exists_i64("prompt_templates", id)?
+        {
+            sanitized.prompt_template_id = None;
+        }
+        if let Some(ref pid) = sanitized.persona_id
+            && !row_exists_str("freelancer_personas", pid)?
+        {
+            sanitized.persona_id = None;
+        }
+
+        Self::insert_draft_locked(&conn, &sanitized)
+    }
+
     pub fn create_draft(&self, d: &ProposalDraft) -> Result<ProposalDraft, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        Self::insert_draft_locked(&conn, d)
+    }
+
+    fn insert_draft_locked(
+        conn: &Connection,
+        d: &ProposalDraft,
+    ) -> Result<ProposalDraft, StorageError> {
         let now = now_utc_str();
         let style_json = serde_json::to_string(&d.style_example_ids)?;
         let flags_json = serde_json::to_string(&d.linter_flags)?;
