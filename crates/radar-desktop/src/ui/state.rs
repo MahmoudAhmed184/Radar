@@ -87,6 +87,7 @@ pub const NOTE_AUTOSAVE_DEBOUNCE_SECS: f64 = 0.6;
 const TOAST_WAKE_KEY: WakeKey = WakeKey::new(0x5241_4441_5200_0001);
 const NOTE_WAKE_KEY: WakeKey = WakeKey::new(0x5241_4441_5200_0002);
 const PROPOSAL_NOTE_WAKE_KEY: WakeKey = WakeKey::new(0x5241_4441_5200_0003);
+const WINDOW_STATE_WAKE_KEY: WakeKey = WakeKey::new(0x5241_4441_5200_0004);
 
 /// Completed background result for a manual/automatic proposal sync run (`#13`).
 pub enum ProposalSyncAsyncEvent {
@@ -849,6 +850,7 @@ pub struct AppState {
     pub selected_note_ref: Option<NoteEntryRef>,
     has_loaded_initial_jobs: bool,
     pub window_open: bool,
+    pub window_state: crate::window_state::WindowStateController,
     pending_wake_domains: u8,
     static_store_loaded: bool,
 
@@ -1340,6 +1342,7 @@ impl AppState {
             selected_note_ref: None,
             has_loaded_initial_jobs: false,
             window_open: true,
+            window_state: crate::window_state::WindowStateController::disabled(),
             pending_wake_domains: 0,
             static_store_loaded: false,
             theme_mode: ThemeMode::Auto,
@@ -2481,16 +2484,19 @@ impl AppState {
     /// minimized/closed to the system tray.
     pub fn on_window_opened(&mut self) {
         self.window_open = true;
+        self.window_state
+            .on_window_opened(std::time::Instant::now());
         let pending = std::mem::take(&mut self.pending_wake_domains);
         if pending != 0 {
             self.reload_domains(pending, false);
         }
     }
 
-    /// Flushes active job and proposal note buffers before hiding the window to the system tray.
+    /// Flushes active job/proposal note buffers and pending window geometry before hiding to tray.
     pub fn on_window_closed(&mut self) {
         let _ = self.flush_active_note();
         let _ = self.flush_active_proposal_note();
+        self.window_state.flush_now();
         self.window_open = false;
     }
 
@@ -3154,15 +3160,17 @@ impl AppState {
         self.settings_open = true;
     }
 
-    /// Handles a window/session quit request, flushing both note buffers on `SessionEnd`
-    /// and running the full interactive quit guard otherwise.
+    /// Handles a window/session quit request, flushing both note buffers and window state on
+    /// `SessionEnd` and running the full interactive quit guard otherwise.
     pub fn handle_quit_request(&mut self, reason: rune::QuitReason) -> rune::QuitResponse {
         if reason == rune::QuitReason::SessionEnd {
             let _ = self.flush_active_note();
             let _ = self.flush_active_proposal_note();
+            self.window_state.flush_now();
             return rune::QuitResponse::Quit;
         }
         if self.prepare_quit() {
+            self.window_state.flush_now();
             rune::QuitResponse::Quit
         } else {
             rune::QuitResponse::Defer
@@ -6060,6 +6068,26 @@ impl AppState {
             now: self.last_clock,
         });
         self.pending_toasts.clear();
+    }
+
+    /// Flushes debounced window geometry/placement changes once their debounce window elapses.
+    pub fn poll_window_state(&mut self, now: f64, tx: &mut Tx) {
+        if now.is_finite() {
+            self.last_clock = now;
+        }
+        self.schedule_window_state_flush(tx);
+    }
+
+    /// Evaluates the window state debounce deadline and arms or cancels `WINDOW_STATE_WAKE_KEY`.
+    pub fn schedule_window_state_flush(&mut self, tx: &mut Tx) {
+        if let Some(remaining) = self.window_state.flush_if_due(std::time::Instant::now()) {
+            tx.wake_at_key(
+                WINDOW_STATE_WAKE_KEY,
+                self.last_clock + remaining.as_secs_f64(),
+            );
+        } else {
+            tx.cancel_wake(WINDOW_STATE_WAKE_KEY);
+        }
     }
 
     /// Drives pending toasts and auto-dismiss deadlines on Rune's clock.

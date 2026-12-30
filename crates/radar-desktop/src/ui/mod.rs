@@ -260,6 +260,7 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let updater_outcome = s.poll_updater();
     let toasts_dirty = s.poll_toasts(now, tx);
     let note_dirty = s.poll_note_autosave(now, tx);
+    s.poll_window_state(now, tx);
     if let Some(mode) = s.take_pending_color_scheme() {
         tx.set_color_scheme(theme::theme_mode_to_color_scheme(mode));
     }
