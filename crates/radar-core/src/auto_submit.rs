@@ -4,8 +4,8 @@ use crate::prefill::{PrefillFormLimits, PrefillPricingConfig, platform_min_bid_u
 use crate::proposal_sync::ProposalSyncState;
 use crate::schedule::is_within_cairo_window;
 use crate::scoring::{
-    ApplyPolicy, FreelancerProfile, LinterFlag, lint_proposal_draft_with_min_chars,
-    score_job_static,
+    ApplyDecisionKind, ApplyPolicy, FreelancerProfile, LinterFlag, Stage1Context,
+    Stage1GateFailure, evaluate_stage1_gates, lint_proposal_draft_with_min_chars, score_job_static,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -71,6 +71,7 @@ pub enum AutoSubmitGuardrailFailure {
     RuleDisabled,
     ActionNotEligible { action: ApplyAction },
     AlreadyApplied,
+    Stage1ScreeningFailed { reasons: Vec<String> },
     MinScoreNotMet { actual: u8, required: u8 },
     DailyCapReached { used: u32, cap: u32 },
     CreditBalanceMissing,
@@ -95,6 +96,7 @@ impl AutoSubmitGuardrailFailure {
             AutoSubmitGuardrailFailure::RuleDisabled => "rule_disabled",
             AutoSubmitGuardrailFailure::ActionNotEligible { .. } => "action_not_eligible",
             AutoSubmitGuardrailFailure::AlreadyApplied => "already_applied",
+            AutoSubmitGuardrailFailure::Stage1ScreeningFailed { .. } => "stage1_screening_failed",
             AutoSubmitGuardrailFailure::MinScoreNotMet { .. } => "min_score_not_met",
             AutoSubmitGuardrailFailure::DailyCapReached { .. } => "daily_cap_reached",
             AutoSubmitGuardrailFailure::CreditBalanceMissing => "credit_balance_missing",
@@ -136,6 +138,9 @@ impl AutoSubmitGuardrailFailure {
             }
             AutoSubmitGuardrailFailure::AlreadyApplied => {
                 "Job is already marked under Applications".into()
+            }
+            AutoSubmitGuardrailFailure::Stage1ScreeningFailed { reasons } => {
+                format!("Skipped by screening rules: {}", reasons.join("; "))
             }
             AutoSubmitGuardrailFailure::MinScoreNotMet { actual, required } => {
                 format!("Job score {actual} is below auto-submit minimum {required}")
@@ -236,34 +241,76 @@ struct AccountGuardrailArgs<'a> {
     now: DateTime<Utc>,
 }
 
-/// Evaluates score threshold, Cairo daily cap, and Mostaql/Kafiil bid quota floor/staleness
-/// fail-closed (regardless of `policy.enforce_account_guardrails`), shared by click auto-submit
-/// (`#166`) and arrival pre-flight (`#167`).
+/// Evaluates Stage 1 screening gates (account age, hiring rate, client caps, exclusions,
+/// skill/language/budget/offer gates), decision != `Skip`, score threshold, Cairo daily cap,
+/// and Mostaql/Kafiil bid quota floor/staleness fail-closed (regardless of
+/// `policy.enforce_account_guardrails`), shared by click auto-submit (`#166`) and arrival
+/// pre-flight (`#167`).
 fn evaluate_account_guardrails(
     args: &AccountGuardrailArgs<'_>,
 ) -> (Option<u8>, Vec<AutoSubmitGuardrailFailure>) {
     let mut failures = Vec::new();
     let platform = args.job.platform;
 
+    // 1. Stage 1 deterministic screening gates (skip PolicyPaused/daily-cap/cooldown/quota here
+    //    because those have dedicated structured failure variants below and in callers).
+    let stage1 = evaluate_stage1_gates(
+        args.job,
+        None,
+        args.profile,
+        args.policy,
+        &Stage1Context {
+            now: args.now,
+            platform_enabled: true,
+            sync_state: None,
+            cairo_day_actions_count: 0,
+            last_action_at: None,
+            enforce_account_guardrails: false,
+        },
+    );
+    let screening_reasons: Vec<String> = stage1
+        .failures
+        .iter()
+        .filter(|f| !matches!(f, Stage1GateFailure::PolicyPaused { .. }))
+        .map(Stage1GateFailure::summary)
+        .collect();
+    let stage1_screening_passed = screening_reasons.is_empty();
+    if !stage1_screening_passed {
+        failures.push(AutoSubmitGuardrailFailure::Stage1ScreeningFailed {
+            reasons: screening_reasons,
+        });
+    }
+
+    // 2. Score check and decision != Skip (reuse cached score or compute inline deterministically).
     let effective_score = args.cached_score.or_else(|| {
-        args.policy.auto_submit_min_score.map(|_| {
+        Some(
             score_job_static(
                 args.job,
                 None,
                 args.profile,
                 args.policy,
                 args.pricing,
-                None,
+                Some(&stage1),
                 args.now,
             )
-            .score
-        })
+            .score,
+        )
     });
     if let Some(required) = args.policy.auto_submit_min_score {
         let actual = effective_score.unwrap_or(0);
         if actual < required {
             failures.push(AutoSubmitGuardrailFailure::MinScoreNotMet { actual, required });
         }
+    } else if stage1_screening_passed
+        && let Some(actual) = effective_score
+        && args.policy.derive_decision(true, actual) == ApplyDecisionKind::Skip
+    {
+        failures.push(AutoSubmitGuardrailFailure::Stage1ScreeningFailed {
+            reasons: vec![format!(
+                "Decision is Skip (score {actual} below draft threshold {})",
+                args.policy.draft_threshold
+            )],
+        });
     }
 
     if args.policy.daily_cap_cairo > 0
@@ -517,6 +564,7 @@ pub enum ArrivalPreflightFailure {
     AlreadyApplied,
     AlreadyDrafted,
     StaleListing,
+    Stage1ScreeningFailed { reasons: Vec<String> },
     MinScoreNotMet { actual: u8, required: u8 },
     DailyCapReached { used: u32, cap: u32 },
     CreditBalanceMissing,
@@ -541,6 +589,7 @@ impl ArrivalPreflightFailure {
             ArrivalPreflightFailure::AlreadyApplied => "already_applied",
             ArrivalPreflightFailure::AlreadyDrafted => "already_drafted",
             ArrivalPreflightFailure::StaleListing => "stale_listing",
+            ArrivalPreflightFailure::Stage1ScreeningFailed { .. } => "stage1_screening_failed",
             ArrivalPreflightFailure::MinScoreNotMet { .. } => "min_score_not_met",
             ArrivalPreflightFailure::DailyCapReached { .. } => "daily_cap_reached",
             ArrivalPreflightFailure::CreditBalanceMissing => "credit_balance_missing",
@@ -586,6 +635,9 @@ impl ArrivalPreflightFailure {
                 "An active draft already exists for this job".into()
             }
             ArrivalPreflightFailure::StaleListing => "Skipped stale marketplace listing".into(),
+            ArrivalPreflightFailure::Stage1ScreeningFailed { reasons } => {
+                format!("Skipped by screening rules: {}", reasons.join("; "))
+            }
             ArrivalPreflightFailure::MinScoreNotMet { actual, required } => {
                 format!("Job score {actual} is below minimum {required}")
             }
@@ -735,6 +787,9 @@ pub fn evaluate_arrival_preflight(input: &ArrivalPreflightInput<'_>) -> ArrivalP
     });
     for f in account_failures {
         let mapped = match f {
+            AutoSubmitGuardrailFailure::Stage1ScreeningFailed { reasons } => {
+                ArrivalPreflightFailure::Stage1ScreeningFailed { reasons }
+            }
             AutoSubmitGuardrailFailure::MinScoreNotMet { actual, required } => {
                 ArrivalPreflightFailure::MinScoreNotMet { actual, required }
             }
@@ -1316,6 +1371,216 @@ mod tests {
                 .failures
                 .iter()
                 .any(|f| f.code() == "platform_unsupported")
+        );
+    }
+
+    #[test]
+    fn honors_stage1_screening_gates_and_skip_decision_even_with_high_score() {
+        use crate::model::{ClientMetrics, MetricValue};
+
+        let mut job = sample_job(Platform::Mostaql);
+        job.client_metrics_json = Some(
+            serde_json::to_string(&ClientMetrics {
+                client_joined: Some("2026-12-29".into()),
+                client_joined_at: Some(Utc.with_ymd_and_hms(2026, 12, 29, 0, 0, 0).unwrap()),
+                hiring_rate: MetricValue::NotCalculated,
+                open_projects: MetricValue::Value(1),
+                in_progress_projects: MetricValue::Value(0),
+                ongoing_communications: MetricValue::Value(0),
+                ..ClientMetrics::default()
+            })
+            .unwrap(),
+        );
+        let policy = ApplyPolicy {
+            auto_submit_mode: AutoSubmitMode::RulesOnly,
+            auto_submit_min_score: Some(75),
+            auto_apply_on_arrival_enabled: true,
+            min_account_age_days: 30,
+            min_hiring_rate: 40.0,
+            allow_new_client_metrics: true,
+            daily_cap_cairo: 3,
+            credit_floor: 5,
+            quota_stale_hours: 24,
+            ..ApplyPolicy::default()
+        };
+        let resolved = armed_resolved(&job, ApplyAction::PrefillTemplate);
+        let sync = fresh_sync(Platform::Mostaql, Some(10));
+        let quiet_off = QuietHoursConfig::default();
+
+        // Mirrors screenshot: High score (81) >= min_score (75), but client account age 1d < 30d!
+        let sub_verdict = evaluate_auto_submit_guardrails(&AutoSubmitGuardrailInput {
+            job: &job,
+            is_applied: false,
+            policy: &policy,
+            profile: &FreelancerProfile::default(),
+            resolved: &resolved,
+            platform_auto_submit_enabled: true,
+            source: AutoSubmitSource::Template,
+            proposal_text: GOOD_PROPOSAL,
+            generation_error: None,
+            bid_usd: Some(150.0),
+            delivery_days: Some(7),
+            form_limits: PrefillFormLimits::default(),
+            recurring_form: false,
+            cached_score: Some(81),
+            sync_state: Some(&sync),
+            cairo_day_actions_count: 0,
+            linter_min_chars: 40,
+            pricing: PrefillPricingConfig::default(),
+            precheck_already_bid: false,
+            precheck_login_required: false,
+            precheck_challenge_detected: false,
+            now: now_ts(),
+        });
+        assert!(!sub_verdict.allow_submit);
+        assert!(sub_verdict.allow_prefill);
+        assert!(
+            sub_verdict
+                .failures
+                .iter()
+                .any(|f| f.code() == "stage1_screening_failed"
+                    && f.summary().contains("Client account age")),
+            "got {:?}",
+            sub_verdict.failures
+        );
+
+        let arr_resolved = {
+            let ctx = ApplyRuleMatchContext::from_job(&job, Some(81), &[]);
+            let rule = ApplyRule {
+                id: 1,
+                name: "Arrival Rust".into(),
+                enabled: true,
+                apply_action: Some(ApplyAction::AiGenerateAndPrefill),
+                auto_apply_on_arrival: Some(true),
+                ..ApplyRule::default()
+            };
+            let defaults = ApplyResolutionDefaults {
+                default_apply_action: ApplyAction::AiGenerateAndPrefill,
+                auto_submit_mode: AutoSubmitMode::RulesOnly,
+                default_templates: &[],
+                personas: &[],
+                system_prompts: &[],
+                prompt_templates: &[],
+                last_used_prompt_template_id: None,
+                default_include_style_examples: false,
+                prefill_pricing: PrefillPricingConfig::default(),
+            };
+            resolve_apply_settings(&[rule], &ctx, &defaults)
+        };
+        let arr_verdict = evaluate_arrival_preflight(&ArrivalPreflightInput {
+            job: &job,
+            is_applied: false,
+            has_active_draft: false,
+            is_stale_listing: false,
+            policy: &policy,
+            profile: &FreelancerProfile::default(),
+            resolved: &arr_resolved,
+            platform_auto_apply_enabled: true,
+            quiet_hours: &quiet_off,
+            cached_score: Some(81),
+            sync_state: Some(&sync),
+            cairo_day_actions_count: 0,
+            pricing: PrefillPricingConfig::default(),
+            bridge_enabled: true,
+            bridge_connected: true,
+            uses_direct_gemini: false,
+            gemini_privacy_confirmed: false,
+            has_gemini_api_key: false,
+            now: now_ts(),
+        });
+        assert!(!arr_verdict.allow_run);
+        assert!(
+            arr_verdict
+                .failures
+                .iter()
+                .any(|f| f.code() == "stage1_screening_failed"
+                    && f.summary().contains("Client account age")),
+            "got {:?}",
+            arr_verdict.failures
+        );
+
+        // Low hiring rate (10% < 40%) also fails screening even with score 85.
+        let mut low_hire = sample_job(Platform::Mostaql);
+        low_hire.client_metrics_json = Some(
+            serde_json::to_string(&ClientMetrics {
+                client_joined_at: Some(Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap()),
+                hiring_rate: MetricValue::Value(10.0),
+                ..ClientMetrics::default()
+            })
+            .unwrap(),
+        );
+        let lh_verdict = evaluate_auto_submit_guardrails(&AutoSubmitGuardrailInput {
+            job: &low_hire,
+            is_applied: false,
+            policy: &policy,
+            profile: &FreelancerProfile::default(),
+            resolved: &resolved,
+            platform_auto_submit_enabled: true,
+            source: AutoSubmitSource::Template,
+            proposal_text: GOOD_PROPOSAL,
+            generation_error: None,
+            bid_usd: Some(150.0),
+            delivery_days: Some(7),
+            form_limits: PrefillFormLimits::default(),
+            recurring_form: false,
+            cached_score: Some(85),
+            sync_state: Some(&sync),
+            cairo_day_actions_count: 0,
+            linter_min_chars: 40,
+            pricing: PrefillPricingConfig::default(),
+            precheck_already_bid: false,
+            precheck_login_required: false,
+            precheck_challenge_detected: false,
+            now: now_ts(),
+        });
+        assert!(!lh_verdict.allow_submit);
+        assert!(
+            lh_verdict
+                .failures
+                .iter()
+                .any(|f| f.code() == "stage1_screening_failed"
+                    && f.summary().contains("Hiring rate")),
+            "got {:?}",
+            lh_verdict.failures
+        );
+
+        // Stage 1 passes, but score < draft_threshold (decision == Skip) blocks when min_score is unset.
+        let mut no_min_policy = policy.clone();
+        no_min_policy.auto_submit_min_score = None;
+        no_min_policy.draft_threshold = 65;
+        let skip_verdict = evaluate_auto_submit_guardrails(&AutoSubmitGuardrailInput {
+            job: &sample_job(Platform::Mostaql),
+            is_applied: false,
+            policy: &no_min_policy,
+            profile: &FreelancerProfile::default(),
+            resolved: &resolved,
+            platform_auto_submit_enabled: true,
+            source: AutoSubmitSource::Template,
+            proposal_text: GOOD_PROPOSAL,
+            generation_error: None,
+            bid_usd: Some(150.0),
+            delivery_days: Some(7),
+            form_limits: PrefillFormLimits::default(),
+            recurring_form: false,
+            cached_score: Some(55),
+            sync_state: Some(&sync),
+            cairo_day_actions_count: 0,
+            linter_min_chars: 40,
+            pricing: PrefillPricingConfig::default(),
+            precheck_already_bid: false,
+            precheck_login_required: false,
+            precheck_challenge_detected: false,
+            now: now_ts(),
+        });
+        assert!(!skip_verdict.allow_submit);
+        assert!(
+            skip_verdict
+                .failures
+                .iter()
+                .any(|f| f.code() == "stage1_screening_failed"
+                    && f.summary().contains("Decision is Skip")),
+            "got {:?}",
+            skip_verdict.failures
         );
     }
 }
