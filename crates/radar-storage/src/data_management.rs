@@ -1230,6 +1230,8 @@ impl DesktopStore {
             notification_apply_action: sync.notification_apply_action,
             app_apply_auto_submit: sync.app_apply_auto_submit,
             notification_apply_auto_submit: sync.notification_apply_auto_submit,
+            app_apply_override_rules: sync.app_apply_override_rules,
+            notification_apply_override_rules: sync.notification_apply_override_rules,
             apply_rules,
             auto_submit_mode: apply_policy.auto_submit_mode,
             auto_submit_min_score: apply_policy.auto_submit_min_score,
@@ -1353,7 +1355,9 @@ impl DesktopStore {
                  app_apply_action = ?33,
                  notification_apply_action = ?34,
                  app_apply_auto_submit = ?35,
-                 notification_apply_auto_submit = ?36
+                 notification_apply_auto_submit = ?36,
+                 app_apply_override_rules = ?37,
+                 notification_apply_override_rules = ?38
              WHERE id = 1",
             params![
                 export.theme_mode.as_str(),
@@ -1392,6 +1396,8 @@ impl DesktopStore {
                 export.notification_apply_action.as_str(),
                 export.app_apply_auto_submit as i64,
                 export.notification_apply_auto_submit as i64,
+                export.app_apply_override_rules as i64,
+                export.notification_apply_override_rules as i64,
             ],
         )?;
         let d = export.drafting_model_config.normalized();

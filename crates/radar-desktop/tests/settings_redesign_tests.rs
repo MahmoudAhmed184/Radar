@@ -267,6 +267,7 @@ fn all_25_settings_tabs_have_no_ampersand_render_expected_controls_and_route_sea
                 "notif-click-action-seg",
                 "notif-apply-action-select-trigger",
                 "notif-apply-auto-submit-toggle",
+                "notif-apply-override-rules-toggle",
             ],
         ),
         (
@@ -339,6 +340,7 @@ fn all_25_settings_tabs_have_no_ampersand_render_expected_controls_and_route_sea
             &[
                 "scoring-app-apply-action-select-trigger",
                 "scoring-app-apply-auto-submit-toggle",
+                "scoring-app-apply-override-rules-toggle",
                 "scoring-status-row",
                 "scoring-open-guardrails-btn",
                 "pol-min-score-input",

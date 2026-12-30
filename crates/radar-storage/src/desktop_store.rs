@@ -155,6 +155,8 @@ pub struct SyncState {
     pub notification_apply_action: ApplyAction,
     pub app_apply_auto_submit: bool,
     pub notification_apply_auto_submit: bool,
+    pub app_apply_override_rules: bool,
+    pub notification_apply_override_rules: bool,
 }
 
 impl SyncState {
@@ -1787,6 +1789,44 @@ impl DesktopStore {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         conn.execute(
             "UPDATE sync_state SET notification_apply_auto_submit = ?1 WHERE id = 1",
+            params![enabled as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_app_apply_override_rules(&self) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let raw: i64 = conn.query_row(
+            "SELECT app_apply_override_rules FROM sync_state WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(raw != 0)
+    }
+
+    pub fn set_app_apply_override_rules(&self, enabled: bool) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET app_apply_override_rules = ?1 WHERE id = 1",
+            params![enabled as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_notification_apply_override_rules(&self) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let raw: i64 = conn.query_row(
+            "SELECT notification_apply_override_rules FROM sync_state WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(raw != 0)
+    }
+
+    pub fn set_notification_apply_override_rules(&self, enabled: bool) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET notification_apply_override_rules = ?1 WHERE id = 1",
             params![enabled as i64],
         )?;
         Ok(())
@@ -3804,7 +3844,8 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
                 backup_dir, last_auto_backup_at,
                 update_channel, update_auto_check, update_server_url, tuning_json,
                 default_apply_action, app_apply_action, notification_apply_action,
-                app_apply_auto_submit, notification_apply_auto_submit
+                app_apply_auto_submit, notification_apply_auto_submit,
+                app_apply_override_rules, notification_apply_override_rules
          FROM sync_state WHERE id = 1",
     )?;
     stmt.query_row([], |r| {
@@ -3839,6 +3880,8 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
         let notification_apply_action_raw = crate::col_str(r, 46)?;
         let app_apply_auto_submit = r.get::<_, i64>(47)? != 0;
         let notification_apply_auto_submit = r.get::<_, i64>(48)? != 0;
+        let app_apply_override_rules = r.get::<_, i64>(49)? != 0;
+        let notification_apply_override_rules = r.get::<_, i64>(50)? != 0;
         let tuning = TuningSettings::from_json_clamped(&tuning_json);
         let (readiness_secs, process_secs) = clamp_moli_timeouts(
             u64::try_from(readiness_raw).unwrap_or(DEFAULT_MOLI_READINESS_TIMEOUT_SECS),
@@ -3927,6 +3970,8 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
                 .unwrap_or(ApplyAction::PrefillTemplate),
             app_apply_auto_submit,
             notification_apply_auto_submit,
+            app_apply_override_rules,
+            notification_apply_override_rules,
         })
     })
     .map_err(StorageError::from)

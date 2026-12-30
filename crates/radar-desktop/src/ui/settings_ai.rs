@@ -1670,10 +1670,17 @@ pub fn scoring_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .iter()
         .filter(|p| p.platform.supports_auto_submit() && p.auto_submit_enabled)
         .count();
+    let app_action_desc = if s.app_apply_override_rules {
+        "Action when clicking Apply in Radar with no saved draft (overriding Apply Rules)"
+    } else {
+        "Default action when clicking Apply in Radar when no saved draft exists (Apply Rules can override per job)"
+    };
     let app_auto_submit_desc = if app_is_composer {
         "Unavailable while Apply button opens Composer"
     } else if s.app_apply_auto_submit && enabled_auto_submit_sites == 0 {
         "Turn on at least one site in Platforms for auto-submit to fire"
+    } else if s.app_apply_override_rules {
+        "Attempt guarded auto-submit when clicking Apply in Radar (overriding Apply Rules)"
     } else {
         "Attempt guarded auto-submit when clicking Apply in Radar (Apply Rules can override per job)"
     };
@@ -1704,9 +1711,7 @@ pub fn scoring_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         vec![
             setting_row(
                 "Apply button action",
-                Some(
-                    "Default action when clicking Apply in Radar when no saved draft exists (Apply Rules can override per job)",
-                ),
+                Some(app_action_desc),
                 app_action_select,
                 k,
             ),
@@ -1714,6 +1719,21 @@ pub fn scoring_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 "Auto-submit on Apply",
                 Some(app_auto_submit_desc),
                 app_auto_submit_ctrl,
+                k,
+            ),
+            setting_row(
+                "Override Apply Rules",
+                Some(
+                    "Ignore all Apply Rule overrides for this button and always use the action and auto-submit settings above",
+                ),
+                Switch::new(s.app_apply_override_rules)
+                    .key("scoring-app-apply-override-rules-toggle")
+                    .label("Override Apply Rules")
+                    .hide_label()
+                    .on_toggle(|st: &mut AppState| {
+                        st.set_app_apply_override_rules_now(!st.app_apply_override_rules)
+                    })
+                    .build(k),
                 k,
             ),
         ],

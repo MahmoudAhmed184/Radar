@@ -244,9 +244,9 @@ pub(crate) fn migrate_v41_to_v42(conn: &mut Connection) -> Result<(), StorageErr
 }
 
 /// Additive `v43 -> v44` migration:
-/// - Adds separate App Apply button and Notification Prefill button defaults + auto-submit
-///   toggles to `sync_state` (keeping `default_apply_action` intact and seeding the two new
-///   action columns from it on upgrade).
+/// - Adds separate App Apply button and Notification Prefill button defaults, auto-submit
+///   toggles, and rule-override toggles to `sync_state` (keeping `default_apply_action` intact
+///   and seeding the two new action columns from it on upgrade).
 /// - Adds separate per-button action and auto-submit override columns (`NULL` = inherit) to
 ///   `apply_rules`.
 pub(crate) fn migrate_v43_to_v44(conn: &mut Connection) -> Result<(), StorageError> {
@@ -280,6 +280,18 @@ pub(crate) fn migrate_v43_to_v44(conn: &mut Connection) -> Result<(), StorageErr
             "sync_state",
             "notification_apply_auto_submit",
             "ALTER TABLE sync_state ADD COLUMN notification_apply_auto_submit INTEGER NOT NULL DEFAULT 0 CHECK (notification_apply_auto_submit IN (0, 1))",
+        )?;
+        ensure_column(
+            &tx,
+            "sync_state",
+            "app_apply_override_rules",
+            "ALTER TABLE sync_state ADD COLUMN app_apply_override_rules INTEGER NOT NULL DEFAULT 0 CHECK (app_apply_override_rules IN (0, 1))",
+        )?;
+        ensure_column(
+            &tx,
+            "sync_state",
+            "notification_apply_override_rules",
+            "ALTER TABLE sync_state ADD COLUMN notification_apply_override_rules INTEGER NOT NULL DEFAULT 0 CHECK (notification_apply_override_rules IN (0, 1))",
         )?;
         if added_app {
             tx.execute(
@@ -876,6 +888,8 @@ impl DesktopStore {
             notification_apply_action: sync.notification_apply_action,
             app_apply_auto_submit: sync.app_apply_auto_submit,
             notification_apply_auto_submit: sync.notification_apply_auto_submit,
+            app_apply_override_rules: sync.app_apply_override_rules,
+            notification_apply_override_rules: sync.notification_apply_override_rules,
             auto_submit_mode: apply_policy.auto_submit_mode,
             default_templates: &default_templates,
             personas: &personas,

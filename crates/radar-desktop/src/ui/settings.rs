@@ -697,10 +697,17 @@ fn notifications_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .iter()
         .filter(|p| p.platform.supports_auto_submit() && p.auto_submit_enabled)
         .count();
+    let notif_action_desc = if s.notification_apply_override_rules {
+        "Action when clicking Prefill on a job popup with no saved draft (overriding Apply Rules)"
+    } else {
+        "Default action when clicking Prefill on a job popup when no saved draft exists (Apply Rules can override per job)"
+    };
     let notif_auto_submit_desc = if notif_is_composer {
         "Unavailable while Popup Prefill button opens Composer"
     } else if s.notification_apply_auto_submit && enabled_auto_submit_sites == 0 {
         "Turn on at least one site in Platforms for auto-submit to fire"
+    } else if s.notification_apply_override_rules {
+        "Attempt guarded auto-submit when clicking Prefill on a job popup (overriding Apply Rules)"
     } else {
         "Attempt guarded auto-submit when clicking Prefill on a job popup (Apply Rules can override per job)"
     };
@@ -938,9 +945,7 @@ fn notifications_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                         ),
                         setting_row(
                             "Popup Prefill button",
-                            Some(
-                                "Default action when clicking Prefill on a job popup when no saved draft exists (Apply Rules can override per job)",
-                            ),
+                            Some(notif_action_desc),
                             notif_action_select,
                             k,
                         ),
@@ -948,6 +953,23 @@ fn notifications_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             "Auto-submit on popup Prefill",
                             Some(notif_auto_submit_desc),
                             notif_auto_submit_ctrl,
+                            k,
+                        ),
+                        setting_row(
+                            "Override Apply Rules",
+                            Some(
+                                "Ignore all Apply Rule overrides for this button and always use the action and auto-submit settings above",
+                            ),
+                            Switch::new(s.notification_apply_override_rules)
+                                .key("notif-apply-override-rules-toggle")
+                                .label("Override Apply Rules")
+                                .hide_label()
+                                .on_toggle(|st: &mut AppState| {
+                                    st.set_notification_apply_override_rules_now(
+                                        !st.notification_apply_override_rules,
+                                    )
+                                })
+                                .build(k),
                             k,
                         ),
                     ],

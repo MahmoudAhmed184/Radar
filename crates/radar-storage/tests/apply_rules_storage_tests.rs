@@ -110,6 +110,8 @@ fn v43_to_v44_migration_seeds_per_button_defaults_and_persists_rule_overrides() 
              ALTER TABLE sync_state DROP COLUMN notification_apply_action;
              ALTER TABLE sync_state DROP COLUMN app_apply_auto_submit;
              ALTER TABLE sync_state DROP COLUMN notification_apply_auto_submit;
+             ALTER TABLE sync_state DROP COLUMN app_apply_override_rules;
+             ALTER TABLE sync_state DROP COLUMN notification_apply_override_rules;
              ALTER TABLE apply_rules DROP COLUMN app_apply_action;
              ALTER TABLE apply_rules DROP COLUMN notification_apply_action;
              ALTER TABLE apply_rules DROP COLUMN app_apply_auto_submit;
@@ -134,15 +136,21 @@ fn v43_to_v44_migration_seeds_per_button_defaults_and_persists_rule_overrides() 
     );
     assert!(!reopened.get_app_apply_auto_submit().unwrap());
     assert!(!reopened.get_notification_apply_auto_submit().unwrap());
+    assert!(!reopened.get_app_apply_override_rules().unwrap());
+    assert!(!reopened.get_notification_apply_override_rules().unwrap());
 
     reopened
         .set_app_apply_action(ApplyAction::OpenPropose)
         .unwrap();
     reopened.set_app_apply_auto_submit(true).unwrap();
+    reopened.set_app_apply_override_rules(true).unwrap();
     reopened
         .set_notification_apply_action(ApplyAction::PrefillTemplate)
         .unwrap();
     reopened.set_notification_apply_auto_submit(false).unwrap();
+    reopened
+        .set_notification_apply_override_rules(true)
+        .unwrap();
 
     let rule = reopened
         .create_apply_rule(&ApplyRule {
@@ -168,11 +176,21 @@ fn v43_to_v44_migration_seeds_per_button_defaults_and_persists_rule_overrides() 
     let parsed = parse_settings_import_json(json.as_bytes()).unwrap();
     assert_eq!(parsed.app_apply_action, ApplyAction::OpenPropose);
     assert!(parsed.app_apply_auto_submit);
+    assert!(parsed.app_apply_override_rules);
     assert_eq!(
         parsed.notification_apply_action,
         ApplyAction::PrefillTemplate
     );
     assert!(!parsed.notification_apply_auto_submit);
+    assert!(parsed.notification_apply_override_rules);
+
+    // Import into a fresh DB and confirm override toggles round-trip.
+    let dst_dir = TempDir::new().unwrap();
+    let dst = DesktopStore::open(dst_dir.path().join("dst.db")).unwrap();
+    dst.import_settings(&parsed, SettingsImportMode::Replace)
+        .unwrap();
+    assert!(dst.get_app_apply_override_rules().unwrap());
+    assert!(dst.get_notification_apply_override_rules().unwrap());
 }
 
 #[test]
