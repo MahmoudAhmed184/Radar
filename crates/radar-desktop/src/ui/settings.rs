@@ -276,6 +276,7 @@ fn tab_icon(tab: SettingsTab) -> &'static rune::Icon {
         SettingsTab::Drafting => &ic::EDIT,
         SettingsTab::Estimates => &ic::SLIDERS,
         SettingsTab::Scoring => &ic::STATUS,
+        SettingsTab::ApplyRules => &ic::CHECKLIST,
         SettingsTab::Prefill => &ic::FILE_DOCUMENT,
         SettingsTab::Applications => &ic::OUTLINE_LIST_CHANGELOG,
         SettingsTab::Sources => &ic::GLOBE,
@@ -3143,6 +3144,7 @@ pub fn build_dialog(
             "Workflow",
             &[
                 SettingsTab::Scoring,
+                SettingsTab::ApplyRules,
                 SettingsTab::Prefill,
                 SettingsTab::Applications,
             ],
@@ -3168,6 +3170,7 @@ pub fn build_dialog(
         SettingsTab::Drafting => "settings-tab-drafting",
         SettingsTab::Estimates => "settings-tab-estimates",
         SettingsTab::Scoring => "settings-tab-scoring",
+        SettingsTab::ApplyRules => "settings-tab-apply-rules",
         SettingsTab::Prefill => "settings-tab-prefill",
         SettingsTab::Applications => "settings-tab-applications",
         SettingsTab::Sources => "settings-tab-sources",
@@ -3183,7 +3186,7 @@ pub fn build_dialog(
             .role("tab")
             .label(tab.label())
             .w_full()
-            .h(28.0)
+            .h(26.0)
             .px(10.0)
             .gap(10.0)
             .center_y()
@@ -3239,8 +3242,8 @@ pub fn build_dialog(
                     .font(k.ty.caption())
                     .color(k.c.text_faint)
                     .px(10.0)
-                    .pt(if group_idx == 0 { 3.0 } else { 7.0 })
-                    .pb(2.0),
+                    .pt(if group_idx == 0 { 2.0 } else { 5.0 })
+                    .pb(1.0),
             );
         }
         for tab in visible_tabs {
@@ -3252,8 +3255,8 @@ pub fn build_dialog(
             nav_list = nav_list.child(
                 col()
                     .w_full()
-                    .pt(5.0)
-                    .pb(4.0)
+                    .pt(4.0)
+                    .pb(3.0)
                     .child(Divider::horizontal().build(k)),
             );
         }
@@ -3276,8 +3279,8 @@ pub fn build_dialog(
         .h_full()
         .fill(k.c.page)
         .px(12.0)
-        .py(14.0)
-        .gap(12.0)
+        .py(12.0)
+        .gap(10.0)
         .child(search_bar)
         .child(
             col()
@@ -3312,6 +3315,9 @@ pub fn build_dialog(
         }
         SettingsTab::Scoring => {
             crate::ui::settings_ai::scoring_pane(s, k, now_ms, layer).key("settings-pane-scoring")
+        }
+        SettingsTab::ApplyRules => {
+            crate::ui::settings_apply_rules::pane(s, k, layer).key("settings-pane-apply-rules")
         }
         SettingsTab::Prefill => {
             crate::ui::settings_templates::pane(s, k).key("settings-pane-prefill")

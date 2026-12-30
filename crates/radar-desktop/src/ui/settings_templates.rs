@@ -1065,17 +1065,6 @@ impl AppState {
             .or_else(|| self.personas.first())
     }
 
-    /// Picks the default Composer persona matching the job's detected language when one exists,
-    /// preferring the global default among matches before falling back to [`Self::default_persona`].
-    pub fn default_persona_for_job(&self, job: &ScrapedJob) -> Option<&FreelancerPersona> {
-        let lang = radar_core::detect_job_language(job);
-        self.personas
-            .iter()
-            .find(|p| p.language == lang && p.is_default)
-            .or_else(|| self.personas.iter().find(|p| p.language == lang))
-            .or_else(|| self.default_persona())
-    }
-
     pub fn open_new_persona_editor(&mut self) {
         if self.is_persona_editor_dirty()
             && let Err(err) = self.try_save_persona_editor()

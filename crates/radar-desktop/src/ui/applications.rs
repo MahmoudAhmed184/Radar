@@ -1719,7 +1719,8 @@ pub fn view(
             let regenerating = job_id.is_some_and(|jid| s.scoring_in_flight_jobs.contains(&jid));
 
             let computed_nums = linked_job.map(|j| {
-                compute_prefill_numbers(&j.job, s.prefill_settings, s.form_limits_for_job(&j.job))
+                let pricing = s.resolve_apply_settings_for_job(j).pricing_config();
+                compute_prefill_numbers(&j.job, pricing, s.form_limits_for_job(&j.job))
             });
             let eff_bid_text = d
                 .suggested_bid
@@ -2023,7 +2024,7 @@ pub fn view(
                 "applications-drafts-empty",
                 &ic::EDIT,
                 "No drafts yet",
-                "Open any job in the Inbox and click Propose to generate or write a reply.",
+                "Open any job in the Inbox and click Apply (or press P) to generate or write a reply.",
                 k,
             )
         }

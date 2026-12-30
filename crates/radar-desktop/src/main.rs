@@ -427,6 +427,20 @@ fn start_background_services(
                     // Keep Radar closed in tray: update state silently without open()/activate().
                     match outcome {
                         radar_desktop::NotificationPrefillOutcome::NoOp { .. } => {}
+                        radar_desktop::NotificationPrefillOutcome::OpenComposer {
+                            job_key: open_key,
+                            ..
+                        } => {
+                            ui_handle.update(move |s: &mut AppState, _: &mut Tx| {
+                                s.on_window_opened();
+                                s.open_from_notification_to_composer(&open_key);
+                            });
+                            if let Some(tok) = activation_token {
+                                ui_handle.activate(tok);
+                            } else {
+                                ui_handle.open();
+                            }
+                        }
                         radar_desktop::NotificationPrefillOutcome::Dispatched {
                             outcome:
                                 radar_desktop::AutofillDispatchOutcome::AlreadyBid { reason, .. },
@@ -998,7 +1012,7 @@ fn main() {
                 s.settings_open = false;
                 s.filter_form_open = false;
                 s.cmd_palette_open = false;
-                s.prefill_menu_open = true;
+                s.apply_menu_open = true;
             }),
             ("inbox-prefill-menu-light", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -1006,7 +1020,22 @@ fn main() {
                 s.settings_open = false;
                 s.filter_form_open = false;
                 s.cmd_palette_open = false;
-                s.prefill_menu_open = true;
+                s.apply_menu_open = true;
+            }),
+            ("inbox-apply-menu", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.settings_open = false;
+                s.filter_form_open = false;
+                s.cmd_palette_open = false;
+                s.apply_menu_open = true;
+            }),
+            ("inbox-apply-menu-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                s.settings_open = false;
+                s.filter_form_open = false;
+                s.cmd_palette_open = false;
+                s.apply_menu_open = true;
             }),
             ("inbox-notes", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -1689,6 +1718,38 @@ fn main() {
                 s.ai_settings.scoring.bridge_target = radar_core::BridgeTarget::Chatgpt;
                 s.dismiss_all_toasts();
                 s.open_settings(SettingsTab::Scoring);
+            }),
+            ("settings-apply-rules", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.seed_demo_apply_rules();
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::ApplyRules);
+            }),
+            ("settings-apply-rules-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.seed_demo_apply_rules();
+                s.theme_mode = ThemeMode::Light;
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::ApplyRules);
+            }),
+            ("apply-rule-editor", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.seed_demo_apply_rules();
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::ApplyRules);
+                if let Some(id) = s.apply_rules.first().map(|r| r.id) {
+                    s.open_edit_apply_rule_editor(id);
+                }
+            }),
+            ("apply-rule-editor-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.seed_demo_apply_rules();
+                s.theme_mode = ThemeMode::Light;
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::ApplyRules);
+                if let Some(id) = s.apply_rules.first().map(|r| r.id) {
+                    s.open_edit_apply_rule_editor(id);
+                }
             }),
             ("settings-prefill", |s: &mut AppState| {
                 s.seed_demo_data();

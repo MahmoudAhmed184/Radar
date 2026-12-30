@@ -7,11 +7,11 @@ use crate::form_limits::{
 };
 use crate::proposal_sync::{AuthFetchPort, ProposalSyncTrigger};
 use radar_core::{
-    AutofillStatus, Clock, DeliveryEstimateInput, NotificationClickAction, NotificationTraySink,
-    PREFILL_NOTIFICATION_ACTION_ID, Platform, PrefillFormLimits, PrefillRequest, generate_uuid_v4,
-    validate_prefill_url,
+    ApplyAction, AutofillStatus, Clock, DeliveryEstimateInput, NotificationClickAction,
+    NotificationTraySink, PREFILL_NOTIFICATION_ACTION_ID, Platform, PrefillFormLimits,
+    PrefillRequest, generate_uuid_v4, validate_prefill_url,
 };
-use radar_storage::{DesktopStore, PrefillProposalLookup};
+use radar_storage::DesktopStore;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -55,6 +55,9 @@ pub enum NotificationClickRoute {
 pub enum NotificationPrefillOutcome {
     /// Job was missing, invalid key, disabled platform, or failed URL validation; no side effects.
     NoOp { reason: String },
+    /// No saved draft existed and the resolved Apply Rule / default action is `open_propose`.
+    /// Caller raises Radar directly to Composer for this job without running any background AI call.
+    OpenComposer { job_id: i64, job_key: String },
     /// No draft or default template existed; marked read, refreshed badge, opened job URL directly.
     NoProposalOpenedBrowser { job_id: i64, job_url: String },
     /// Dispatched to the `#14` bridge and completed (`Prefilled`, `Partial`, or `AlreadyBid`).
@@ -265,14 +268,19 @@ fn schedule_post_prefill_sync(deps: &NotificationPrefillDeps<'_>, platform: Plat
     });
 }
 
-/// Reusable tray-preserving Prefill handler invoked by the OS notification **Prefill**
-/// action button (`#16`).
+/// Reusable notification **Prefill** handler invoked by the OS notification action button (`#16`, `#63`).
 ///
-/// Never raises the Radar window, leaves `is_applied` and `is_hidden` untouched, marks the job
-/// read and refreshes the unread badge idempotently, resolves proposals in order
-/// `queued -> final -> draft -> #19 default_templates`, computes `#19/#32` `bid_usd` and
-/// `delivery_days`, dispatches via `#14` `autofill_proposal`, and surfaces an actionable OS
-/// notification + clipboard/browser fallback on bridge failure.
+/// Consistent with app **Apply**:
+/// 1. If a reusable saved draft (`queued -> final -> draft`) already exists for the job, reuses it
+///    immediately via the `#14` bridge without raising Radar.
+/// 2. Otherwise resolves effective settings through the shared Apply Rules resolver:
+///    - If `apply_action == open_propose`, returns [`NotificationPrefillOutcome::OpenComposer`] so
+///      Radar opens directly to Composer for the job without running any background AI call.
+///    - If `apply_action == prefill_template`, prefills using the resolved static template and
+///      rule-stacked `price_position_pct` / `extra_days` without raising Radar.
+///
+/// Always marks the job read and refreshes the unread badge idempotently, leaving `is_applied`
+/// and `is_hidden` untouched.
 pub fn handle_notification_prefill(
     deps: &NotificationPrefillDeps<'_>,
     job_key: &str,
@@ -325,19 +333,54 @@ pub fn handle_notification_prefill(
         deps.sink.set_unread_badge(unread);
     }
 
-    let lookup = match deps.store.lookup_prefill_proposal(&job) {
+    let resolved = match deps.store.resolve_apply_settings_for_job(&job) {
+        Ok(r) => r,
+        Err(err) => {
+            tracing::warn!(
+                job_key = %job_key,
+                error = %err,
+                "failed to resolve Apply Rules during notification Prefill"
+            );
+            return NotificationPrefillOutcome::NoOp {
+                reason: format!("Failed to resolve Apply Rules: {err}"),
+            };
+        }
+    };
+
+    let reusable_draft = match deps.store.find_reusable_draft_for_job(&job) {
         Ok(found) => found,
         Err(err) => {
             tracing::warn!(
                 job_key = %job_key,
                 error = %err,
-                "proposal lookup failed during notification Prefill"
+                "saved draft lookup failed during notification Prefill"
             );
-            PrefillProposalLookup::None
+            None
         }
     };
-    let proposal_source = lookup.proposal_source();
-    let Some(proposal_text) = lookup.proposal_text().map(ToOwned::to_owned) else {
+
+    let (proposal_source, proposal_text, draft_bid, draft_days) = if let Some(draft) =
+        reusable_draft
+    {
+        (
+            "draft",
+            draft.draft_text.trim().to_string(),
+            draft.suggested_bid.filter(|v| v.is_finite() && *v > 0.0),
+            draft.suggested_days.filter(|d| *d > 0),
+        )
+    } else if resolved.apply_action.value == ApplyAction::OpenPropose {
+        tracing::info!(
+            job_key = %job_key,
+            summary = %resolved.summary_all(),
+            "notification Prefill resolved to open_propose; opening Radar Composer without AI call"
+        );
+        return NotificationPrefillOutcome::OpenComposer {
+            job_id: job.id,
+            job_key: job.job.composite_key(),
+        };
+    } else if let Some(tpl) = resolved.default_template.as_ref() {
+        ("template", tpl.value.body.trim().to_string(), None, None)
+    } else {
         tracing::info!(
             job_key = %job_key,
             "no draft or default template found for notification Prefill; opening project URL"
@@ -359,7 +402,7 @@ pub fn handle_notification_prefill(
         };
     };
 
-    let pricing = deps.store.get_prefill_settings().unwrap_or_default();
+    let pricing = resolved.pricing_config();
     let historical_stats = deps
         .store
         .estimate_historical_duration_for_job(&job.job)
@@ -438,6 +481,12 @@ pub fn handle_notification_prefill(
             };
         }
     };
+    if let Some(bid) = draft_bid {
+        req.amount = Some(bid);
+    }
+    if let Some(days) = draft_days {
+        req.delivery_days = Some(days);
+    }
     if let Some(ref pre) = precheck {
         apply_precheck_to_prefill_request(&mut req, job.job.platform, pre);
     }

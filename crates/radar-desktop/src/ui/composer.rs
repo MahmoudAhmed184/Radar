@@ -3,9 +3,9 @@ use crate::ui::theme::{pill_kit, platform_tile};
 use radar_core::{BridgeTarget, ExecutionMode};
 use rune::{Direction, El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, Dialog, Divider, IconButton, IconButtonVariant,
-    Kit, Placement, ScrollBar, SegmentedControl, Select, SelectAppearance, SelectOption, Switch,
-    TextArea, TextInput,
+    Badge, BadgeVariant, Button, ButtonVariant, Checkbox, ControlSize, Dialog, Divider, IconButton,
+    IconButtonVariant, Kit, Placement, ScrollBar, SegmentedControl, Select, SelectAppearance,
+    SelectOption, Switch, TextArea, TextInput,
 };
 use rune_theme_opencode::icons as ic;
 
@@ -144,16 +144,33 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
                 .key("composer-close-btn"),
         );
 
-    let job_strip = row().w_full().px(20.0).py(12.0).child(
-        text(comp.job_title.clone())
-            .font(k.ty.ui_medium)
-            .color(k.c.text_base)
-            .grow(1.0)
-            .min_w(0.0)
-            .wrap()
-            .max_lines(2)
-            .dir(Direction::Auto),
-    );
+    let rule_variant = if comp.rule_summary == "Defaults" {
+        BadgeVariant::Subtle
+    } else {
+        BadgeVariant::Success
+    };
+    let job_strip = row()
+        .w_full()
+        .px(20.0)
+        .py(12.0)
+        .gap(10.0)
+        .center_y()
+        .child(
+            text(comp.job_title.clone())
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap()
+                .max_lines(2)
+                .dir(Direction::Auto),
+        )
+        .child(
+            Badge::new(comp.rule_summary.clone())
+                .variant(rule_variant)
+                .build(k)
+                .key("composer-rule-summary"),
+        );
 
     // Row 1: Editable Bid (USD), Delivery (days), and plain text Estimate button.
     let bid_label_row = row()

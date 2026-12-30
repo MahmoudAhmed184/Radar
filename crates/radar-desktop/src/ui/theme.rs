@@ -77,6 +77,13 @@ pub static FILTER_LINES: Icon = Icon {
     body: r#"<path d="M2.5 4.25H13.5M4.75 8H11.25M6.75 11.75H9.25" stroke-width="1.35" stroke-linecap="round" stroke="currentColor" fill="none"/>"#,
 };
 
+/// Crisp 16×16 downward arrow matching OpenCode's `ARROW_UP` rotated 180° (`#63`).
+pub static ARROW_DOWN: Icon = Icon {
+    name: "arrow-down",
+    view: 16.0,
+    body: r#"<g transform="rotate(180 8 8)"><path d="M8 12.5V3.5M11.5 7L8 3.5L4.5 7" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/></g>"#,
+};
+
 /// Shared tab pill button with an optional trailing monospace count/quota badge,
 /// used consistently across **Applications**, **Inbox**, **Tracked**, and **Analytics**.
 pub fn tab_pill<S: 'static>(

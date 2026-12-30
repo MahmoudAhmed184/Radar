@@ -12,6 +12,7 @@ pub mod scoring_actions;
 pub mod settings;
 pub mod settings_advanced;
 pub mod settings_ai;
+pub mod settings_apply_rules;
 pub mod settings_templates;
 pub mod state;
 pub mod theme;
@@ -79,8 +80,8 @@ pub const SHORTCUT_CMD_N: &[&str] = platform_keybind(&["⌘N"], &["Ctrl+N"]);
 pub const SHORTCUT_CMD_COMMA: &[&str] = platform_keybind(&["⌘,"], &["Ctrl+,"]);
 pub const SHORTCUT_SIDEBAR_TOGGLE: &str = platform_shortcut_label("⇧⌘B", "Ctrl+Shift+B");
 
-/// Handles single-key reading shortcuts (`J`, `K`, `B`, `O`, `A`, `T`) and `Escape`
-/// overlay dismissal without needing a window `Tx` handle (#21).
+/// Handles single-key reading shortcuts (`J`, `K`, `B`, `O`, `A`, `P`, `T`, `N`) and `Escape`
+/// overlay dismissal without needing a window `Tx` handle (#21, #63).
 pub fn handle_shortcut_key(s: &mut AppState, ev: &KeyEvent) -> bool {
     if matches!(ev.key, Key::Escape) {
         if ev.mods.ctrl || ev.mods.alt || ev.mods.cmd || ev.mods.logo || ev.mods.shift {
@@ -106,7 +107,17 @@ pub fn handle_shortcut_key(s: &mut AppState, ev: &KeyEvent) -> bool {
                 return false;
             }
             if let Some(id) = s.selected_job_id {
-                s.trigger_prefill(id);
+                s.trigger_apply(id);
+                return true;
+            }
+            false
+        }
+        Key::Text(ch) if ch.eq_ignore_ascii_case("p") => {
+            if ev.mods.shift || !in_job_view {
+                return false;
+            }
+            if let Some(id) = s.selected_job_id {
+                s.open_composer_for_job(id);
                 return true;
             }
             false
@@ -326,17 +337,41 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     }
     let entries = [
         CmdEntry {
-            key: "cmd-prefill",
-            label: "Prefill",
+            key: "cmd-apply",
+            label: "Apply",
             glyph: &ic::CIRCLE_CHECK,
             keys: &["A"],
             action: |st| {
                 st.cmd_palette_open = false;
                 if let Some(id) = st.selected_job_id {
-                    st.trigger_prefill(id);
+                    st.trigger_apply(id);
                 } else {
-                    st.push_toast("Select a job to run Prefill.", None);
+                    st.push_toast("Select a job to Apply.", None);
                 }
+            },
+        },
+        CmdEntry {
+            key: "cmd-open-composer",
+            label: "Open Composer",
+            glyph: &ic::PENCIL_LINE,
+            keys: &["P"],
+            action: |st| {
+                st.cmd_palette_open = false;
+                if let Some(id) = st.selected_job_id {
+                    st.open_composer_for_job(id);
+                } else {
+                    st.push_toast("Select a job to open Composer.", None);
+                }
+            },
+        },
+        CmdEntry {
+            key: "cmd-apply-rules",
+            label: "Edit Apply Rules…",
+            glyph: &ic::CHECKLIST,
+            keys: &[],
+            action: |st| {
+                st.cmd_palette_open = false;
+                st.open_settings(SettingsTab::ApplyRules);
             },
         },
         CmdEntry {
@@ -1142,6 +1177,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     settings_templates::build_editor_dialog(s, k, &mut layer);
     settings_templates::build_delete_default_dialog(s, k, &mut layer);
     settings_templates::build_persona_editor_dialog(s, k, &mut layer);
+    settings_apply_rules::build_editor_dialog(s, k, &mut layer);
     prefill::build_preview_dialog(s, k, &mut layer);
     prefill::build_already_applied_dialog(s, k, &mut layer);
     prefill::build_overwrite_user_edited_dialog(s, k, &mut layer);

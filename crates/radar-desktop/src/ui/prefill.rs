@@ -6,31 +6,32 @@ use crate::ui::theme::{
 };
 use chrono::{Duration, Utc};
 use radar_core::{
-    BidEstimateSource, DEFAULT_TEMPLATE_MAX_CHARS, DeliveryEstimateConfidence,
-    DeliveryEstimateInput, DeliveryEstimateSource, DraftStatus, EstimateExecutionMode,
-    EstimateModelConfig, ExecutionMode, GeminiErrorCategory, GeminiRequest, HistoricalDurationKind,
-    HistoricalDurationSample, HistoricalDurationStats, JobOfferEstimate,
-    MIN_HISTORICAL_DURATION_SAMPLES, MIN_OBSERVED_PRICE_SAMPLES, ObservedPlatformPriceSample,
-    ObservedPlatformPriceStats, PREFILL_TTL_SECS, Platform, PrefillEstimate, PrefillFormLimits,
+    ApplyAction, ApplySettingSource, BidEstimateSource, DEFAULT_TEMPLATE_MAX_CHARS,
+    DefaultTemplate, DeliveryEstimateConfidence, DeliveryEstimateInput, DeliveryEstimateSource,
+    DesktopJob, DraftStatus, EstimateExecutionMode, EstimateModelConfig, ExecutionMode,
+    GeminiErrorCategory, GeminiRequest, HistoricalDurationKind, HistoricalDurationSample,
+    HistoricalDurationStats, JobOfferEstimate, MIN_HISTORICAL_DURATION_SAMPLES,
+    MIN_OBSERVED_PRICE_SAMPLES, ObservedPlatformPriceSample, ObservedPlatformPriceStats,
+    PREFILL_TTL_SECS, Platform, PrefillEstimate, PrefillFormLimits, PrefillPricingConfig,
     PrefillRequest, ProjectStatus, ProjectType, ProposalOutcome, ProposalStatus,
-    ResolvedDefaultTemplate, ScrapedJob, TemplateMatchReason,
-    build_offer_estimate_decision_request, build_offer_estimate_prompt,
-    compute_historical_duration_stats, compute_observed_platform_price_stats,
-    compute_prefill_numbers_with_estimate, create_gemini_decision, generate_uuid_v4,
-    generate_with_gemini, job_category_lookup_keys, normalize_custom_base_url,
+    ResolvedApplySettings, ScrapedJob, build_offer_estimate_decision_request,
+    build_offer_estimate_prompt, compute_historical_duration_stats,
+    compute_observed_platform_price_stats, compute_prefill_numbers_with_estimate,
+    create_gemini_decision, generate_uuid_v4, generate_with_gemini, normalize_custom_base_url,
     normalize_template_category, offer_estimate_response_schema, parse_ai_offer_estimate,
     parse_decision_offer_estimate, usd_budget_midpoint, validate_prefill_url,
 };
 use radar_storage::{QueuePrefillDraftParams, QueuePrefillResult};
-use rune::{Direction, El, ScrollSpec, TextEdit, col, el, icon, row, spacer, text};
+use rune::{Direction, El, ScrollSpec, TextEdit, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Divider, Kit, Placement,
-    Popover, ScrollBar,
+    Popover, ScrollBar, Select, SelectAppearance, SelectOption,
 };
 use rune_theme_opencode::icons as ic;
 use std::collections::HashSet;
 
-/// Pure read-only preview modal state for Prefill (`#19`, `#32`, `#62`).
+/// Pure preview modal state for Prefill (`#19`, `#32`, `#62`, `#63`).
+/// One-time template selection stays strictly scoped to this preview session.
 #[derive(Debug, Clone)]
 pub struct PrefillPreviewState {
     pub job_id: i64,
@@ -38,14 +39,24 @@ pub struct PrefillPreviewState {
     pub platform: radar_core::Platform,
     pub job_url: String,
     pub estimate: PrefillEstimate,
-    pub resolved: ResolvedDefaultTemplate,
+    pub resolved: ResolvedApplySettings,
+    pub selected_template: DefaultTemplate,
+    pub selected_template_is_override: bool,
 }
 
-/// Pending confirmation when triggering Prefill on an already-applied job (`is_applied == true`).
+/// Which apply mode is waiting on the "Already in Applications" confirmation dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyAlreadyAppliedMode {
+    SavedDraft { draft_id: i64 },
+    Template { override_template_id: Option<i64> },
+}
+
+/// Pending confirmation when triggering Apply/Prefill on an already-applied job (`is_applied == true`).
 #[derive(Debug, Clone)]
 pub struct PrefillAlreadyAppliedDialog {
     pub job_id: i64,
     pub job_title: String,
+    pub mode: ApplyAlreadyAppliedMode,
 }
 
 /// Pending confirmation when an active `queued` draft has `user_edited = 1`.
@@ -53,6 +64,7 @@ pub struct PrefillAlreadyAppliedDialog {
 pub struct PrefillOverwriteDialog {
     pub job_id: i64,
     pub job_title: String,
+    pub override_template_id: Option<i64>,
 }
 
 /// Background completion event delivered from the `#14` bridge transport.
@@ -114,140 +126,184 @@ fn map_offer_estimate_bridge_outcome(
     }
 }
 
-/// Resolves the best matching static `DefaultTemplate` from the in-memory list when no engine
-/// is attached (demo / headless scenes), matching `DesktopStore::resolve_default_template_for_job`.
-pub fn resolve_template_in_memory(
-    templates: &[radar_core::DefaultTemplate],
-    platform: radar_core::Platform,
-    raw_category: Option<&str>,
-) -> Option<ResolvedDefaultTemplate> {
-    for key in job_category_lookup_keys(platform, raw_category) {
-        if let Some(tpl) = templates
-            .iter()
-            .find(|t| t.normalized_category.as_deref() == Some(key.as_str()))
-        {
-            return Some(ResolvedDefaultTemplate {
-                template: tpl.clone(),
-                reason: TemplateMatchReason::CategoryMatch,
-            });
-        }
-    }
-    templates
-        .iter()
-        .find(|t| t.is_default)
-        .cloned()
-        .map(|template| ResolvedDefaultTemplate {
-            template,
-            reason: TemplateMatchReason::GlobalDefault,
-        })
-}
+/// Renders the unified **Apply** split button placed in the Inbox reading pane top bar (`#63`).
+///
+/// - Main click reuses a saved draft if one exists, otherwise follows the resolved `apply_action`
+///   (`Prefill with template` or `Open Composer`).
+/// - `▾` menu always offers every option: `Prefill saved draft` (when a draft exists),
+///   `Prefill with template`, `Preview template…`, `Open Composer…`, and `Edit Apply Rules…`.
+pub fn split_button(s: &AppState, job: &DesktopJob, k: &Kit, layer: &mut Vec<El>) -> El {
+    let job_id = job.id;
+    let has_saved_draft = s.reusable_draft_for_job(job).is_some();
+    let resolved = s.resolve_apply_settings_for_job(job);
+    let opens_composer =
+        !has_saved_draft && resolved.apply_action.value == ApplyAction::OpenPropose;
 
-/// Renders the **Prefill** split button placed in the Inbox reading pane top bar.
-pub fn split_button(
-    s: &AppState,
-    job_id: i64,
-    _platform: radar_core::Platform,
-    k: &Kit,
-    layer: &mut Vec<El>,
-) -> El {
     let palette = SplitButtonPalette::success(k, true);
+    let main_icon = if opens_composer {
+        &ic::PENCIL_LINE
+    } else {
+        &ic::CIRCLE_CHECK
+    };
+    let main_help = if has_saved_draft {
+        "Apply: Prefill saved draft (A)"
+    } else if opens_composer {
+        "Apply: Open Composer (A)"
+    } else {
+        "Apply: Prefill with template (A)"
+    };
 
-    let main_el = Button::new("Prefill")
-        .icon(&ic::CIRCLE_CHECK)
+    let main_el = Button::new("Apply")
+        .icon(main_icon)
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Regular)
+        .help(main_help)
         .skin_with(move |skin| apply_split_segment_skin(skin, palette))
-        .on_press(move |st: &mut AppState| st.trigger_prefill(job_id))
+        .on_press(move |st: &mut AppState| st.trigger_apply(job_id))
         .build(k)
-        .key("prefill-btn")
-        .label("Prefill")
+        .key("apply-btn")
+        .label("Apply")
         .radius(0.0);
 
-    let menu_open = s.prefill_menu_open;
+    let menu_open = s.apply_menu_open;
     let chev_el = Button::new("")
         .icon(&ic::CHEVRON_DOWN)
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Regular)
         .skin_with(move |skin| apply_split_segment_skin(skin, palette))
         .on_press(move |st: &mut AppState| {
-            st.prefill_menu_open = !st.prefill_menu_open;
+            st.apply_menu_open = !st.apply_menu_open;
         })
         .build(k)
-        .key("prefill-menu-btn")
-        .label("Prefill options")
+        .key("apply-menu-btn")
+        .label("Apply options")
         .expanded(menu_open)
         .w(26.0)
         .px(0.0)
         .radius(0.0);
 
     if menu_open {
-        let menu_body = col()
-            .key("prefill-menu-list")
-            .w_full()
-            .gap(2.0)
+        let mut menu_body = col().key("apply-menu-list").w_full().gap(2.0);
+        if has_saved_draft {
+            menu_body = menu_body.child(split_menu_item(
+                "apply-menu-prefill-draft",
+                "Prefill saved draft",
+                &ic::CIRCLE_CHECK,
+                k,
+                move |st: &mut AppState| {
+                    st.apply_menu_open = false;
+                    st.trigger_prefill_saved_draft(job_id);
+                },
+            ));
+        }
+        menu_body = menu_body
             .child(split_menu_item(
-                "prefill-menu-preview",
+                "apply-menu-prefill-template",
+                "Prefill with template",
+                &ic::FILE_DOCUMENT,
+                k,
+                move |st: &mut AppState| {
+                    st.apply_menu_open = false;
+                    st.trigger_prefill_template(job_id);
+                },
+            ))
+            .child(split_menu_item(
+                "apply-menu-preview-template",
                 "Preview template…",
                 &ic::OUTLINE_EYE,
                 k,
                 move |st: &mut AppState| {
-                    st.prefill_menu_open = false;
+                    st.apply_menu_open = false;
                     st.open_prefill_preview(job_id);
+                },
+            ))
+            .child(split_menu_item(
+                "apply-menu-open-composer",
+                "Open Composer… (P)",
+                &ic::PENCIL_LINE,
+                k,
+                move |st: &mut AppState| {
+                    st.apply_menu_open = false;
+                    st.open_composer_for_job(job_id);
                 },
             ))
             .child(el().py(2.0).child(Divider::horizontal().build(k)))
             .child(split_menu_item(
-                "prefill-menu-manage",
-                "Manage templates…",
-                &ic::SLIDERS,
+                "apply-menu-edit-rules",
+                "Edit Apply Rules…",
+                &ic::CHECKLIST,
                 k,
                 |st: &mut AppState| {
-                    st.prefill_menu_open = false;
-                    st.open_settings(SettingsTab::Prefill);
+                    st.apply_menu_open = false;
+                    st.open_settings(SettingsTab::ApplyRules);
                 },
             ));
 
-        Popover::new("prefill-menu")
+        Popover::new("apply-menu")
             .open(true)
-            .anchor_key("prefill-split")
+            .anchor_key("apply-split")
             .placement(Placement::BottomEnd)
             .gutter(4.0)
             .padding(4.0)
-            .min_width(188.0)
-            .max_width(280.0)
-            .label("Prefill options")
+            .min_width(210.0)
+            .max_width(290.0)
+            .label("Apply options")
             .close_on_escape(true)
-            .exclude_dismiss_key("prefill-menu-btn")
-            .on_close(|st: &mut AppState| st.prefill_menu_open = false)
+            .exclude_dismiss_key("apply-menu-btn")
+            .on_close(|st: &mut AppState| st.apply_menu_open = false)
             .child(menu_body)
             .build_overlay(k, layer);
     }
 
     split_button_shell(
-        "prefill-split",
+        "apply-split",
         main_el,
-        "prefill-split-divider",
+        "apply-split-divider",
         chev_el,
         palette,
         k,
     )
 }
 
-/// Renders the pure read-only **Prefill Preview** modal showing the resolved static template,
-/// match reason, computed bid and delivery days with provenance/rationale, and `Direction::Auto` body preview.
+/// Renders the **Prefill Preview** modal showing the resolved static template, winning Apply Rules
+/// summary, optional one-time template switch, computed bid and delivery days with provenance,
+/// `Direction::Auto` body preview, and **Edit in Composer** handoff (`#19`, `#32`, `#62`, `#63`).
 pub fn build_preview_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let Some(ref preview) = s.prefill_preview else {
         return;
     };
     let job_id = preview.job_id;
+    let selected_tpl_id = preview.selected_template.id;
     let est = &preview.estimate;
-    let match_badge = match preview.resolved.reason {
-        TemplateMatchReason::CategoryMatch => Badge::new("Category match")
-            .variant(BadgeVariant::Success)
-            .build(k),
-        TemplateMatchReason::GlobalDefault => Badge::new("Global default")
-            .variant(BadgeVariant::Subtle)
-            .build(k),
+    let match_badge = if preview.selected_template_is_override {
+        Badge::new("One-time selection")
+            .variant(BadgeVariant::Neutral)
+            .build(k)
+    } else {
+        match preview
+            .resolved
+            .default_template
+            .as_ref()
+            .map(|r| &r.source)
+        {
+            Some(ApplySettingSource::Rule { rule_name, .. }) => {
+                Badge::new(format!("Rule: {rule_name}"))
+                    .variant(BadgeVariant::Success)
+                    .build(k)
+            }
+            Some(ApplySettingSource::CategoryDefault) => Badge::new("Category match")
+                .variant(BadgeVariant::Success)
+                .build(k),
+            _ => Badge::new("Global default")
+                .variant(BadgeVariant::Subtle)
+                .build(k),
+        }
+    };
+    let rule_summary = preview.resolved.summary_for_prefill();
+    let rule_summary_variant = if rule_summary == "Defaults" {
+        BadgeVariant::Subtle
+    } else {
+        BadgeVariant::Success
     };
     let (bid_label, bid_variant) = match (est.numbers.bid_usd, est.numbers.bid_skip_reason) {
         (Some(bid), _) => {
@@ -337,23 +393,68 @@ pub fn build_preview_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         );
     }
 
+    let mut title_meta_row = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            text(preview.selected_template.name.clone())
+                .font(k.ty.body_medium)
+                .color(k.c.text_base)
+                .dir(Direction::Auto),
+        )
+        .child(match_badge)
+        .child(
+            Badge::new(rule_summary)
+                .variant(rule_summary_variant)
+                .build(k)
+                .key("prefill-preview-rule-summary"),
+        )
+        .child(spacer());
+
+    if s.default_templates.len() > 1 {
+        let tpl_opts: Vec<SelectOption> = s
+            .default_templates
+            .iter()
+            .filter(|t| !t.body.trim().is_empty())
+            .map(|t| SelectOption::new(t.id.to_string(), t.name.clone()))
+            .collect();
+        let cur_id = selected_tpl_id.to_string();
+        title_meta_row = title_meta_row.child(
+            Select::options("prefill-preview-tpl-select", tpl_opts)
+                .label("Template for this prefill")
+                .appearance(SelectAppearance::Field)
+                .control_size(ControlSize::Small)
+                .width(172.0)
+                .current(Some(cur_id.as_str()))
+                .open_state(&s.prefill_preview_tpl_select, |st: &mut AppState| {
+                    &mut st.prefill_preview_tpl_select
+                })
+                .on_choose(|st: &mut AppState, id, _: &mut Tx| {
+                    if let Ok(tid) = id.parse::<i64>() {
+                        st.set_prefill_preview_template(tid);
+                    }
+                })
+                .build(k, layer),
+        );
+    }
+    title_meta_row = title_meta_row.child(
+        Button::new("Manage templates")
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(|st: &mut AppState| {
+                st.prefill_preview = None;
+                st.open_settings(SettingsTab::Prefill);
+            })
+            .build(k)
+            .key("prefill-preview-manage-btn"),
+    );
+
     let header_meta = col()
         .w_full()
         .gap(6.0)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .flex_wrap()
-                .child(
-                    text(preview.resolved.template.name.clone())
-                        .font(k.ty.body_medium)
-                        .color(k.c.text_base)
-                        .dir(Direction::Auto),
-                )
-                .child(match_badge),
-        )
+        .child(title_meta_row)
         .child(
             text(preview.job_title.clone())
                 .font(k.ty.small)
@@ -385,7 +486,7 @@ pub fn build_preview_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         })
         .child(
             col().w_full().padding(14.0).child(
-                text(preview.resolved.template.body.clone())
+                text(preview.selected_template.body.clone())
                     .font(k.ty.ui)
                     .color(k.c.text_base)
                     .w_full()
@@ -401,7 +502,7 @@ pub fn build_preview_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .center_y()
         .child(icon(&ic::INFO, 13.0).color(k.c.icon_faint))
         .child(
-            text("Static plain text — no {placeholder} interpolation. Prefill only; you review and submit manually.")
+            text("Static plain text — no {placeholder} interpolation. One-time template choice applies only to this action.")
                 .font(k.ty.small)
                 .color(k.c.text_faint)
                 .wrap(),
@@ -415,18 +516,23 @@ pub fn build_preview_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .child(body_box)
         .child(note);
 
+    let edit_body = preview.selected_template.body.clone();
+    let edit_bid = est.numbers.bid_usd;
+    let edit_days = est.numbers.delivery_days;
+
     let footer = row()
         .w_full()
         .gap(8.0)
         .child(
-            Button::new("Manage templates")
-                .variant(ButtonVariant::Ghost)
-                .on_press(|st: &mut AppState| {
+            Button::new("Edit in Composer")
+                .icon(&ic::PENCIL_LINE)
+                .variant(ButtonVariant::Neutral)
+                .on_press(move |st: &mut AppState| {
                     st.prefill_preview = None;
-                    st.open_settings(SettingsTab::Prefill);
+                    st.open_composer_from_preview(job_id, edit_body.clone(), edit_bid, edit_days);
                 })
                 .build(k)
-                .key("prefill-preview-manage-btn"),
+                .key("prefill-preview-edit-composer-btn"),
         )
         .child(spacer())
         .child(
@@ -450,7 +556,7 @@ pub fn build_preview_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .variant(ButtonVariant::Contrast)
                 .on_press(move |st: &mut AppState| {
                     st.prefill_preview = None;
-                    st.trigger_prefill(job_id);
+                    st.execute_prefill_template(job_id, false, false, Some(selected_tpl_id));
                 })
                 .build(k)
                 .key("prefill-preview-apply-btn"),
@@ -458,7 +564,7 @@ pub fn build_preview_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 
     Dialog::new("prefill-preview", "Prefill Preview")
         .open(true)
-        .width(640.0)
+        .width(700.0)
         .fit()
         .body_padded(true)
         .on_close(|st: &mut AppState| st.prefill_preview = None)
@@ -474,12 +580,13 @@ pub fn build_already_applied_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) 
         return;
     };
     let job_id = dlg.job_id;
+    let mode = dlg.mode;
     let body = col()
         .w_full()
         .gap(8.0)
         .child(
             text(format!(
-                "\"{}\" is already marked under Applications. Queue another Prefill draft anyway?",
+                "\"{}\" is already marked under Applications. Prefill another proposal anyway?",
                 dlg.job_title
             ))
             .font(k.ty.ui)
@@ -513,7 +620,16 @@ pub fn build_already_applied_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) 
                 .variant(ButtonVariant::Neutral)
                 .on_press(move |st: &mut AppState| {
                     st.prefill_already_applied = None;
-                    st.execute_prefill(job_id, false, true);
+                    match mode {
+                        ApplyAlreadyAppliedMode::SavedDraft { draft_id } => {
+                            st.execute_prefill_saved_draft(job_id, draft_id, true);
+                        }
+                        ApplyAlreadyAppliedMode::Template {
+                            override_template_id,
+                        } => {
+                            st.execute_prefill_template(job_id, false, true, override_template_id);
+                        }
+                    }
                 })
                 .build(k)
                 .key("prefill-already-applied-confirm"),
@@ -536,6 +652,7 @@ pub fn build_overwrite_user_edited_dialog(s: &AppState, k: &Kit, layer: &mut Vec
         return;
     };
     let job_id = dlg.job_id;
+    let override_template_id = dlg.override_template_id;
     let body = text(format!(
         "A queued Prefill draft for \"{}\" has been manually edited. Overwrite it with the static template?",
         dlg.job_title
@@ -562,7 +679,7 @@ pub fn build_overwrite_user_edited_dialog(s: &AppState, k: &Kit, layer: &mut Vec
                 .variant(ButtonVariant::Danger)
                 .on_press(move |st: &mut AppState| {
                     st.prefill_overwrite_confirm = None;
-                    st.execute_prefill(job_id, true, true);
+                    st.execute_prefill_template(job_id, true, true, override_template_id);
                 })
                 .build(k)
                 .key("prefill-overwrite-confirm"),
@@ -580,22 +697,6 @@ pub fn build_overwrite_user_edited_dialog(s: &AppState, k: &Kit, layer: &mut Vec
 }
 
 impl AppState {
-    fn resolve_template_for_job_state(
-        &self,
-        platform: radar_core::Platform,
-        raw_category: Option<&str>,
-    ) -> Option<ResolvedDefaultTemplate> {
-        if let Some(engine) = &self.engine {
-            engine
-                .store
-                .resolve_default_template_for_job(platform, raw_category)
-                .ok()
-                .flatten()
-        } else {
-            resolve_template_in_memory(&self.default_templates, platform, raw_category)
-        }
-    }
-
     /// Computes local historical duration stats for `job` using SQLite when an engine is attached
     /// or in-memory proposals & completed Kafiil jobs in headless/demo mode (`#62`).
     pub fn historical_duration_stats_for_job(
@@ -839,18 +940,22 @@ impl AppState {
         self.form_limits_cache.resolve_for_platform(platform)
     }
 
-    /// Computes the structured prefill estimate for `job` incorporating any persisted per-job AI
-    /// estimate (`job_estimates`), local historical duration medians (`#62`), and cached live
-    /// `PrefillFormLimits` (`#88`).
+    /// Computes the structured prefill estimate for `job` incorporating resolved Apply Rules
+    /// pricing, any persisted per-job AI estimate (`job_estimates`), local historical duration
+    /// medians (`#62`), and cached live `PrefillFormLimits` (`#88`).
     pub fn compute_prefill_estimate_for_job(
         &self,
         job: &ScrapedJob,
         job_id: i64,
     ) -> PrefillEstimate {
+        let pricing = self
+            .resolve_full_job(job_id)
+            .map(|dj| self.resolve_apply_settings_for_job(&dj).pricing_config())
+            .unwrap_or(self.prefill_settings);
         let historical_stats = self.historical_duration_stats_for_job(job);
         let saved_ai = self.job_estimates.get(&job_id);
         let input = DeliveryEstimateInput {
-            pricing: self.prefill_settings,
+            pricing,
             form_limits: self.form_limits_for_job(job),
             historical_stats: historical_stats.as_ref(),
             saved_ai_estimate: saved_ai,
@@ -858,13 +963,30 @@ impl AppState {
         compute_prefill_numbers_with_estimate(job, &input)
     }
 
-    pub fn compute_deterministic_prefill_estimate_for_job(
+    pub fn compute_prefill_estimate_for_desktop_job(
+        &self,
+        job: &DesktopJob,
+        pricing: PrefillPricingConfig,
+    ) -> PrefillEstimate {
+        let historical_stats = self.historical_duration_stats_for_job(&job.job);
+        let saved_ai = self.job_estimates.get(&job.id);
+        let input = DeliveryEstimateInput {
+            pricing,
+            form_limits: self.form_limits_for_job(&job.job),
+            historical_stats: historical_stats.as_ref(),
+            saved_ai_estimate: saved_ai,
+        };
+        compute_prefill_numbers_with_estimate(&job.job, &input)
+    }
+
+    pub fn compute_deterministic_prefill_estimate_for_job_with_pricing(
         &self,
         job: &ScrapedJob,
+        pricing: PrefillPricingConfig,
     ) -> PrefillEstimate {
         let historical_stats = self.historical_duration_stats_for_job(job);
         let input = DeliveryEstimateInput {
-            pricing: self.prefill_settings,
+            pricing,
             form_limits: self.form_limits_for_job(job),
             historical_stats: historical_stats.as_ref(),
             saved_ai_estimate: None,
@@ -876,13 +998,14 @@ impl AppState {
         let Some(job) = self.resolve_full_job(job_id) else {
             return;
         };
-        let Some(resolved) =
-            self.resolve_template_for_job_state(job.job.platform, job.job.category.as_deref())
-        else {
+        let resolved = self.resolve_apply_settings_for_job(&job);
+        let Some(tpl_setting) = resolved.default_template.as_ref() else {
             self.push_missing_template_toast();
             return;
         };
-        let estimate = self.compute_prefill_estimate_for_job(&job.job, job.id);
+        let selected_template = tpl_setting.value.clone();
+        let estimate =
+            self.compute_prefill_estimate_for_desktop_job(&job, resolved.pricing_config());
         self.prefill_preview = Some(PrefillPreviewState {
             job_id: job.id,
             job_title: job.job.title,
@@ -890,7 +1013,31 @@ impl AppState {
             job_url: job.job.url,
             estimate,
             resolved,
+            selected_template,
+            selected_template_is_override: false,
         });
+    }
+
+    /// Switches the static template inside the currently open **Prefill Preview** modal only,
+    /// without mutating Apply Rules or global template defaults (`#63`).
+    pub fn set_prefill_preview_template(&mut self, template_id: i64) {
+        let Some(tpl) = self
+            .default_templates
+            .iter()
+            .find(|t| t.id == template_id && !t.body.trim().is_empty())
+            .cloned()
+        else {
+            return;
+        };
+        if let Some(preview) = self.prefill_preview.as_mut() {
+            let resolved_id = preview
+                .resolved
+                .default_template
+                .as_ref()
+                .map(|r| r.value.id);
+            preview.selected_template = tpl;
+            preview.selected_template_is_override = resolved_id != Some(template_id);
+        }
     }
 
     /// Clears a saved per-job AI estimate from memory and SQLite (`job_estimates`).
@@ -1169,12 +1316,13 @@ impl AppState {
                     {
                         preview.estimate = computed;
                     }
+                    let pricing = self.resolve_apply_settings_for_job(&job).pricing_config();
                     if let Some(comp) = self.composer.as_mut()
                         && comp.job_id == job_id
                     {
                         let form_limits = self.form_limits_cache.resolve_for_job(&job.job);
                         if let Some(ai_bid) = est.computed_bid_usd(
-                            self.prefill_settings.price_position_pct,
+                            pricing.price_position_pct,
                             job.job.platform,
                             form_limits,
                         ) {
@@ -1235,7 +1383,7 @@ impl AppState {
                 return;
             }
         };
-        if let Err(err) = self.clipboard.copy_text(&preview.resolved.template.body) {
+        if let Err(err) = self.clipboard.copy_text(&preview.selected_template.body) {
             self.push_toast(format!("Failed to copy template: {err}"), None);
             return;
         }
@@ -1247,16 +1395,127 @@ impl AppState {
         self.push_toast("Copied template and opened project", None);
     }
 
-    /// Public entry point shared by the reading pane button, `A` shortcut, and command palette.
-    pub fn trigger_prefill(&mut self, job_id: i64) {
-        self.execute_prefill(job_id, false, false);
+    /// Unified **Apply** entry point shared by the reading-pane Apply button, `A` shortcut,
+    /// and command palette (`#63`):
+    /// 1. If a reusable saved draft (`queued -> final -> draft`) exists for the job, reuses it.
+    /// 2. Otherwise resolves Apply Rules / global default:
+    ///    - `ApplyAction::OpenPropose` -> opens Composer with resolved settings.
+    ///    - `ApplyAction::PrefillTemplate` -> prefills with the resolved static template.
+    pub fn trigger_apply(&mut self, job_id: i64) {
+        let Some(job) = self.resolve_full_job(job_id) else {
+            return;
+        };
+        if let Some(draft_id) = self.reusable_draft_for_job(&job).map(|d| d.id) {
+            self.execute_prefill_saved_draft(job_id, draft_id, false);
+            return;
+        }
+        let resolved = self.resolve_apply_settings_for_job(&job);
+        match resolved.apply_action.value {
+            ApplyAction::OpenPropose => self.open_composer_for_job(job_id),
+            ApplyAction::PrefillTemplate => {
+                self.execute_prefill_template(job_id, false, false, None)
+            }
+        }
     }
 
-    pub(crate) fn execute_prefill(
+    /// Explicitly prefills the highest-priority saved draft for `job_id` (`▾ -> Prefill saved draft`).
+    pub fn trigger_prefill_saved_draft(&mut self, job_id: i64) {
+        let Some(job) = self.resolve_full_job(job_id) else {
+            return;
+        };
+        let Some(draft_id) = self.reusable_draft_for_job(&job).map(|d| d.id) else {
+            self.push_toast("No saved draft found for this job.", None);
+            return;
+        };
+        self.execute_prefill_saved_draft(job_id, draft_id, false);
+    }
+
+    /// Explicitly prefills `job_id` with its resolved static template (`▾ -> Prefill with template`),
+    /// even when a saved draft exists or a rule defaults to `open_propose`.
+    pub fn trigger_prefill_template(&mut self, job_id: i64) {
+        self.execute_prefill_template(job_id, false, false, None);
+    }
+
+    pub(crate) fn execute_prefill_saved_draft(
+        &mut self,
+        job_id: i64,
+        draft_id: i64,
+        skip_already_applied_confirm: bool,
+    ) {
+        let Some(job) = self.resolve_full_job(job_id) else {
+            return;
+        };
+        if job.is_applied && !skip_already_applied_confirm {
+            self.prefill_already_applied = Some(PrefillAlreadyAppliedDialog {
+                job_id: job.id,
+                job_title: job.job.title,
+                mode: ApplyAlreadyAppliedMode::SavedDraft { draft_id },
+            });
+            return;
+        }
+        let Some(draft) = self.all_drafts.iter().find(|d| d.id == draft_id).cloned() else {
+            self.push_toast("Saved draft is no longer available.", None);
+            return;
+        };
+        let resolved = self.resolve_apply_settings_for_job(&job);
+        let now = self
+            .engine
+            .as_ref()
+            .map(|e| e.now_utc())
+            .unwrap_or_else(Utc::now);
+        let request_id = generate_uuid_v4();
+        let historical_stats = self.historical_duration_stats_for_job(&job.job);
+        let saved_ai_estimate = self.job_estimates.get(&job.id);
+        let estimate_input = DeliveryEstimateInput {
+            pricing: resolved.pricing_config(),
+            form_limits: self.form_limits_for_job(&job.job),
+            historical_stats: historical_stats.as_ref(),
+            saved_ai_estimate,
+        };
+        let mut req = match PrefillRequest::build_with_estimate(
+            &job.job,
+            &draft.draft_text,
+            &estimate_input,
+            now,
+            request_id.clone(),
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                self.push_toast(err.to_string(), None);
+                return;
+            }
+        };
+        if let Some(bid) = draft.suggested_bid.filter(|v| v.is_finite() && *v > 0.0) {
+            req.amount = Some(bid);
+        }
+        if let Some(days) = draft.suggested_days.filter(|d| *d > 0) {
+            req.delivery_days = Some(days);
+        }
+
+        if let Some(engine) = &self.engine {
+            let _ = engine.store.set_job_read(job.id, true);
+        }
+        self.sync_local_job_read(job.id, true);
+        self.refresh_unread_count();
+
+        let pending_toast = if self
+            .prefill_transport
+            .as_ref()
+            .is_some_and(|t| t.is_connected())
+        {
+            "Sending saved draft to browser…"
+        } else {
+            "Waiting for Radar Companion…"
+        };
+        self.dispatch_prefill_request(req, Some(job.id), Some(draft.id), true, pending_toast);
+    }
+
+    pub(crate) fn execute_prefill_template(
         &mut self,
         job_id: i64,
         allow_overwrite_user_edited: bool,
         skip_already_applied_confirm: bool,
+        override_template_id: Option<i64>,
     ) {
         let Some(job) = self.resolve_full_job(job_id) else {
             return;
@@ -1266,13 +1525,23 @@ impl AppState {
             self.prefill_already_applied = Some(PrefillAlreadyAppliedDialog {
                 job_id: job.id,
                 job_title: job.job.title,
+                mode: ApplyAlreadyAppliedMode::Template {
+                    override_template_id,
+                },
             });
             return;
         }
-        // 3. Resolve static template (normalized category -> global default).
-        let Some(resolved) =
-            self.resolve_template_for_job_state(job.job.platform, job.job.category.as_deref())
-        else {
+        // 2. Resolve static template & pricing via the shared Apply Rules resolver.
+        let resolved = self.resolve_apply_settings_for_job(&job);
+        let template = override_template_id
+            .and_then(|tid| {
+                self.default_templates
+                    .iter()
+                    .find(|t| t.id == tid && !t.body.trim().is_empty())
+                    .cloned()
+            })
+            .or_else(|| resolved.default_template.as_ref().map(|r| r.value.clone()));
+        let Some(template) = template else {
             self.push_missing_template_toast();
             return;
         };
@@ -1286,14 +1555,14 @@ impl AppState {
         let historical_stats = self.historical_duration_stats_for_job(&job.job);
         let saved_ai_estimate = self.job_estimates.get(&job.id);
         let estimate_input = DeliveryEstimateInput {
-            pricing: self.prefill_settings,
+            pricing: resolved.pricing_config(),
             form_limits: self.form_limits_for_job(&job.job),
             historical_stats: historical_stats.as_ref(),
             saved_ai_estimate,
         };
         let req = match PrefillRequest::build_with_estimate(
             &job.job,
-            &resolved.template.body,
+            &template.body,
             &estimate_input,
             now,
             request_id.clone(),
@@ -1308,13 +1577,13 @@ impl AppState {
         let expires_at = chrono::DateTime::from_timestamp(now.timestamp(), 0).unwrap_or(now)
             + Duration::seconds(PREFILL_TTL_SECS);
 
-        // 4. Persist queued draft + mark job read (leaving `is_applied` strictly unchanged).
+        // 3. Persist queued draft + mark job read (leaving `is_applied` strictly unchanged).
         if let Some(engine) = self.engine.clone() {
             let queued = engine.store.queue_prefill_draft(QueuePrefillDraftParams {
                 job_id: job.id,
                 platform: job.job.platform,
                 external_job_id: job.job.external_id.clone(),
-                template_id: Some(resolved.template.id),
+                template_id: Some(template.id),
                 proposal_text: req.proposal_text.clone(),
                 suggested_bid: req.amount,
                 suggested_days: req.delivery_days,
@@ -1330,6 +1599,7 @@ impl AppState {
                     self.prefill_overwrite_confirm = Some(PrefillOverwriteDialog {
                         job_id: job.id,
                         job_title: job.job.title,
+                        override_template_id,
                     });
                     return;
                 }
@@ -1355,6 +1625,7 @@ impl AppState {
                     self.prefill_overwrite_confirm = Some(PrefillOverwriteDialog {
                         job_id: job.id,
                         job_title: job.job.title,
+                        override_template_id,
                     });
                     return;
                 }
@@ -1370,7 +1641,7 @@ impl AppState {
                 platform: job.job.platform,
                 external_job_id: Some(job.job.external_id.clone()),
                 system_prompt_id: None,
-                template_id: Some(resolved.template.id),
+                template_id: Some(template.id),
                 prompt_template_id: None,
                 draft_text: req.proposal_text.clone(),
                 model_name: None,
@@ -1398,7 +1669,7 @@ impl AppState {
         self.sync_local_job_read(job.id, true);
         self.refresh_unread_count();
 
-        // 5. Dispatch via the shared `#14` prefill transport helper.
+        // 4. Dispatch via the shared `#14` prefill transport helper.
         let pending_toast = if self
             .prefill_transport
             .as_ref()
@@ -1625,16 +1896,18 @@ impl AppState {
             .map(|d| (d.job_id, d.platform));
 
         let applied = if preserve_draft_on_failure {
-            // Keep saved drafts in `Draft` status on prefill failure or `AlreadyBid` so saved work
-            // is never marked `Failed`.
-            let next_status = if is_success {
-                DraftStatus::Prefilled
-            } else {
-                DraftStatus::Draft
-            };
+            // Keep saved drafts intact (`Final` stays `Final`, others stay `Draft`) on failure
+            // or `AlreadyBid` so saved work is never marked `Failed`.
             if let Some(did) = draft_id {
                 let mut updated = None;
                 if let Some(d) = self.all_drafts.iter_mut().find(|d| d.id == did) {
+                    let next_status = if is_success {
+                        DraftStatus::Prefilled
+                    } else if d.status == DraftStatus::Final {
+                        DraftStatus::Final
+                    } else {
+                        DraftStatus::Draft
+                    };
                     d.status = next_status;
                     d.request_id = Some(request_id.to_string());
                     d.error_reason = if is_already_bid {

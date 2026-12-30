@@ -1042,7 +1042,7 @@ pub fn view(
         };
 
         // Reading pane top bar: [tile] Platform · age on left;
-        // [Note] [Track] [Refresh] [Prefill ▾] [Propose] [Open] [Right Sidebar] on right.
+        // [Note] [Track] [Refresh] [Estimate] [Apply ▾] [Open] [Right Sidebar] on right.
         let mut detail_top = row()
             .key("detail-top-bar")
             .w_full()
@@ -1128,24 +1128,7 @@ pub fn view(
             .child(track_btn)
             .child(refresh_btn)
             .child(estimate_btn)
-            .child(crate::ui::prefill::split_button(
-                s,
-                item_id,
-                item.job.platform,
-                k,
-                layer,
-            ))
-            .child(
-                Button::new("Propose")
-                    .icon(&ic::PENCIL_LINE)
-                    .variant(ButtonVariant::Contrast)
-                    .control_size(ControlSize::Regular)
-                    .help("Open proposal composer")
-                    .on_press(move |st: &mut AppState| st.open_composer_for_job(item_id))
-                    .build(k)
-                    .key("propose-btn")
-                    .label("Propose"),
-            )
+            .child(crate::ui::prefill::split_button(s, item, k, layer))
             .child(
                 IconButton::new(&ic::SQUARE_ARROW_TOP_RIGHT)
                     .variant(IconButtonVariant::Ghost)

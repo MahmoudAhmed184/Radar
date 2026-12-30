@@ -52,20 +52,6 @@ fn parse_composer_opt_days(raw: &str) -> Result<Option<u32>, String> {
 }
 
 impl AppState {
-    pub(crate) fn default_system_and_template_ids(&self) -> (Option<i64>, Option<i64>) {
-        let default_sys = self
-            .system_prompts
-            .iter()
-            .find(|p| p.is_default)
-            .or_else(|| self.system_prompts.first())
-            .map(|p| p.id);
-        let default_tpl = self
-            .last_used_template_id
-            .filter(|tid| self.prompt_templates.iter().any(|t| t.id == *tid))
-            .or_else(|| self.prompt_templates.first().map(|t| t.id));
-        (default_sys, default_tpl)
-    }
-
     pub(crate) fn render_job_prompt(
         &self,
         job: &radar_core::DesktopJob,
@@ -240,6 +226,9 @@ impl AppState {
         if let Ok(default_tpls) = engine.store.list_default_templates() {
             self.default_templates = default_tpls;
         }
+        if let Ok(rules) = engine.store.list_apply_rules() {
+            self.apply_rules = rules;
+        }
         if let Ok(personas) = engine.store.list_personas() {
             self.personas = personas;
         }
@@ -302,14 +291,31 @@ impl AppState {
 
     pub fn open_composer_for_job(&mut self, job_id: i64) {
         let latest = self.drafts_for_job(job_id).first().map(|d| d.id);
-        self.open_composer_inner(job_id, latest);
+        self.open_composer_inner(job_id, latest, None);
     }
 
     pub fn open_composer_for_job_draft(&mut self, job_id: i64, draft_id: i64) {
-        self.open_composer_inner(job_id, Some(draft_id));
+        self.open_composer_inner(job_id, Some(draft_id), None);
     }
 
-    fn open_composer_inner(&mut self, job_id: i64, target_draft_id: Option<i64>) {
+    /// Opens Composer seeded with a one-time template body and computed bid/days from
+    /// **Prefill Preview** (**Edit in Composer**) without mutating existing drafts or rules (`#63`).
+    pub fn open_composer_from_preview(
+        &mut self,
+        job_id: i64,
+        template_body: String,
+        bid_usd: Option<i64>,
+        delivery_days: Option<u32>,
+    ) {
+        self.open_composer_inner(job_id, None, Some((template_body, bid_usd, delivery_days)));
+    }
+
+    fn open_composer_inner(
+        &mut self,
+        job_id: i64,
+        target_draft_id: Option<i64>,
+        preview_seed: Option<(String, Option<i64>, Option<u32>)>,
+    ) {
         let Some(job) = self.resolve_full_job(job_id) else {
             return;
         };
@@ -319,9 +325,12 @@ impl AppState {
                 .find(|d| d.id == did && d.job_id == Some(job_id))
                 .cloned()
         });
-        let (default_sys, default_tpl) = self.default_system_and_template_ids();
+        let resolved = self.resolve_apply_settings_for_job(&job);
+        let default_sys = resolved.system_prompt.as_ref().map(|r| r.value.id);
+        let default_tpl = resolved.prompt_template.as_ref().map(|r| r.value.id);
+        let default_persona_id = resolved.persona.as_ref().map(|r| r.value.id.clone());
+        let rule_summary = resolved.summary_for_composer();
 
-        let default_persona_id = self.default_persona_for_job(&job.job).map(|p| p.id.clone());
         let normalize_composer_mode = |draft_mode: Option<ExecutionMode>| match draft_mode
             .filter(|m| *m != ExecutionMode::Prefill)
             .unwrap_or_else(|| self.ai_settings.drafting.normalized_mode())
@@ -352,18 +361,22 @@ impl AppState {
                     d.style_example_ids.clone(),
                 )
             } else {
+                let seed_body = preview_seed
+                    .as_ref()
+                    .map(|(b, _, _)| b.clone())
+                    .unwrap_or_default();
                 (
                     normalize_composer_mode(None),
                     self.ai_settings.drafting.bridge_target,
                     default_sys,
                     default_tpl,
                     default_persona_id,
-                    String::new(),
+                    seed_body,
                     Vec::new(),
                 )
             };
 
-        let est = self.compute_prefill_estimate_for_job(&job.job, job.id);
+        let est = self.compute_prefill_estimate_for_desktop_job(&job, resolved.pricing_config());
         let computed = est.numbers;
         let formula_bid_hint = match (computed.bid_usd, est.bid_source) {
             (Some(b), radar_core::BidEstimateSource::AiEstimate) => est
@@ -390,6 +403,8 @@ impl AppState {
             }),
             (None, _) => None,
         };
+        let seed_bid = preview_seed.as_ref().and_then(|(_, b, _)| *b);
+        let seed_days = preview_seed.as_ref().and_then(|(_, _, d)| *d);
         let init_bid = draft
             .as_ref()
             .and_then(|d| d.suggested_bid)
@@ -401,12 +416,13 @@ impl AppState {
                     format!("{v:.2}")
                 }
             })
-            .or_else(|| computed.bid_usd.map(|b| b.to_string()))
+            .or_else(|| seed_bid.or(computed.bid_usd).map(|b| b.to_string()))
             .unwrap_or_default();
         let init_days = draft
             .as_ref()
             .and_then(|d| d.suggested_days)
             .filter(|d| *d > 0)
+            .or(seed_days)
             .or(computed.delivery_days)
             .map(|d| d.to_string())
             .unwrap_or_default();
@@ -415,7 +431,7 @@ impl AppState {
             let limit = self.apply_policy.effective_style_example_limit();
             let capped: Vec<i64> = style_ids.into_iter().take(limit).collect();
             (!capped.is_empty(), capped)
-        } else if self.ai_settings.default_include_style_examples {
+        } else if resolved.include_style_examples.value {
             let limit = self.apply_policy.effective_style_example_limit();
             let preselected: Vec<i64> = select_scoring_style_examples(
                 &job.job,
@@ -436,6 +452,7 @@ impl AppState {
         self.cmd_palette_open = false;
         self.settings_open = false;
         self.filter_form_open = false;
+        self.apply_menu_open = false;
         self.composer = Some(ProposalComposerState {
             job_id,
             platform: job.job.platform,
@@ -454,6 +471,7 @@ impl AppState {
             days_input: TextEdit::new(&init_days),
             formula_bid_hint,
             formula_days_hint,
+            rule_summary,
             user_edited: false,
             generating: false,
             in_flight_seq: None,
@@ -462,13 +480,11 @@ impl AppState {
         self.recompute_composer_preview();
     }
 
+    /// Selects a prompt template for this Composer session only without mutating global defaults
+    /// or Apply Rules (`#63`).
     pub fn set_composer_template(&mut self, template_id: i64) {
         if let Some(c) = self.composer.as_mut() {
             c.template_id = Some(template_id);
-        }
-        self.last_used_template_id = Some(template_id);
-        if let Some(engine) = &self.engine {
-            let _ = engine.store.set_last_used_template_id(Some(template_id));
         }
         self.recompute_composer_preview();
     }
@@ -502,7 +518,9 @@ impl AppState {
         let Some(job) = self.resolve_full_job(job_id) else {
             return;
         };
-        let est = self.compute_deterministic_prefill_estimate_for_job(&job.job);
+        let pricing = self.resolve_apply_settings_for_job(&job).pricing_config();
+        let est =
+            self.compute_deterministic_prefill_estimate_for_job_with_pricing(&job.job, pricing);
         let computed = est.numbers;
         let mut updated = false;
         if let Some(comp) = self.composer.as_mut() {
@@ -593,10 +611,11 @@ impl AppState {
             .unwrap_or_else(Utc::now);
         let request_id = generate_uuid_v4();
         let form_limits = self.form_limits_for_job(&job.job);
+        let pricing = self.resolve_apply_settings_for_job(&job).pricing_config();
         let mut req = match PrefillRequest::build(
             &job.job,
             &body_text,
-            self.prefill_settings,
+            pricing,
             form_limits,
             now,
             request_id.clone(),

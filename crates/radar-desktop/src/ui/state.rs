@@ -18,6 +18,7 @@ use crate::ui::prefill::{
 };
 use crate::ui::recovery::StartupRecoveryState;
 use crate::ui::scoring_actions::ScoringAsyncResult;
+use crate::ui::settings_apply_rules::ApplyRuleEditorState;
 use crate::ui::settings_templates::{DefaultTemplateEditorState, PersonaEditorState};
 use crate::ui::unsaved::{
     DirtyEditor, PendingAction, ProfileSnapshot, PromptTemplateSnapshot, SystemPromptSnapshot,
@@ -25,7 +26,8 @@ use crate::ui::unsaved::{
 };
 use chrono::{DateTime, Duration, Utc};
 use radar_core::{
-    AiSettings, ApplyAuditEntry, ApplyDecisionRecord, ApplyPolicy, AutoVacuumMode, BackupCadence,
+    AiSettings, ApplyAction, ApplyAuditEntry, ApplyDecisionRecord, ApplyPolicy,
+    ApplyResolutionDefaults, ApplyRule, ApplyRuleMatchContext, AutoVacuumMode, BackupCadence,
     BackupResult, BackupValidationInfo, BridgeTarget, BrowserFallback, BrowserFallbackConfig,
     BrowserFallbackEnvOverrides, BrowserFallbackStatus, CleanupPreview, CoverageWarning,
     DEFAULT_AUTO_BACKUP_ENABLED, DEFAULT_BACKUP_RETENTION_COUNT, DEFAULT_CLARIFYING_TEMPLATE_BODY,
@@ -44,16 +46,17 @@ use radar_core::{
     NotificationPreferences, NotificationState, Platform, PlatformHealth, PrefillPricingConfig,
     ProjectType, ProjectTypeFilter, PromptTemplate, ProposalDraft, ProposalOrigin, ProposalOutcome,
     ProposalRecord, ProposalStatus, ProposalSyncAuthStatus, ProposalSyncState, ProxyConfig,
-    ProxyCredentials, ProxyMode, QuietHoursConfig, RestoreResult, ScoreTier, ScrapedJob,
-    ServerConfig, ServerHealthSnapshot, ServerTuning, SettingsExport, SettingsImportMode,
-    SettingsImportPreview, SystemPrompt, ThemeMode, TrackedCheckResponse, TrackedEvent, TrackedJob,
-    TrackedSnapshot, TrackingState, TuningSettings, UpdateChannel,
+    ProxyCredentials, ProxyMode, QuietHoursConfig, ResolvedApplySettings, RestoreResult, ScoreTier,
+    ScrapedJob, ServerConfig, ServerHealthSnapshot, ServerTuning, SettingsExport,
+    SettingsImportMode, SettingsImportPreview, SystemPrompt, ThemeMode, TrackedCheckResponse,
+    TrackedEvent, TrackedJob, TrackedSnapshot, TrackingState, TuningSettings, UpdateChannel,
     check_tracking_manual_cooldown_with_secs, clamp_moli_timeouts, clamp_ui_zoom, dry_run_profile,
     evaluate_compiled_profiles, is_within_cairo_window, normalize_moli_path,
-    render_sanitized_health_report_json, strip_proxy_credentials, validate_backup_retention_count,
-    validate_cleanup_cutoff_days, validate_hhmm_pair, validate_moli_timeouts,
-    validate_notification_batch_threshold, validate_proxy_url,
-    validate_tracked_event_retention_days, validate_ui_zoom, validate_update_server_url,
+    render_sanitized_health_report_json, resolve_apply_settings, select_reusable_draft_for_job,
+    strip_proxy_credentials, validate_backup_retention_count, validate_cleanup_cutoff_days,
+    validate_hhmm_pair, validate_moli_timeouts, validate_notification_batch_threshold,
+    validate_proxy_url, validate_tracked_event_retention_days, validate_ui_zoom,
+    validate_update_server_url,
 };
 use radar_storage::{
     AnalyticsQuery, AnalyticsReport, AnalyticsScope, AnalyticsTimeRange, AnalyticsTimezone,
@@ -332,6 +335,7 @@ pub struct ProposalComposerState {
     pub generating: bool,
     pub in_flight_seq: Option<u64>,
     pub preview_prompt: String,
+    pub rule_summary: String,
 }
 
 /// Captured metadata for an active `Propose` generation (#35).
@@ -408,7 +412,7 @@ impl PromptTemplateEditorState {
     }
 }
 
-/// Left-rail sections inside the modal Settings dialog (16 feature-focused tabs, zero `&` in labels).
+/// Left-rail sections inside the modal Settings dialog (17 feature-focused tabs, zero `&` in labels).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     // Ungrouped (top)
@@ -424,6 +428,7 @@ pub enum SettingsTab {
     Estimates,
     // Workflow
     Scoring,
+    ApplyRules,
     Prefill,
     Applications,
     // Monitoring
@@ -435,7 +440,7 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 16] = [
+    pub const ALL: [SettingsTab; 17] = [
         SettingsTab::General,
         SettingsTab::Appearance,
         SettingsTab::Inbox,
@@ -446,6 +451,7 @@ impl SettingsTab {
         SettingsTab::Drafting,
         SettingsTab::Estimates,
         SettingsTab::Scoring,
+        SettingsTab::ApplyRules,
         SettingsTab::Prefill,
         SettingsTab::Applications,
         SettingsTab::Sources,
@@ -466,6 +472,7 @@ impl SettingsTab {
             SettingsTab::Drafting => "Drafting",
             SettingsTab::Estimates => "Estimates",
             SettingsTab::Scoring => "Scoring",
+            SettingsTab::ApplyRules => "Apply Rules",
             SettingsTab::Prefill => "Prefill",
             SettingsTab::Applications => "Applications",
             SettingsTab::Sources => "Sources",
@@ -514,6 +521,9 @@ impl SettingsTab {
             }
             SettingsTab::Scoring => {
                 "scoring pause automatic apply draft thresholds high mid low score bands weights client trust fit budget client screening hiring rate account age new clients missing stats budget workload limits open in-progress conversations offers safety limits daily action limit cairo cooldown minimum bids remaining maximum active projects job preferences skills languages excluded keywords khamsat platform quotas quota_stale_hours staleness decision history audit refinement mode gemini decisions api gemini-decision-2 fallback bridge target claude chatgpt thinking level temperature max output tokens detect auto-detect connected accounts profile"
+            }
+            SettingsTab::ApplyRules => {
+                "apply rules default action prefill open composer match conditions overrides priority order reorder template persona system prompt prompt template style examples price position extra days preview"
             }
             SettingsTab::Prefill => {
                 "prefill templates static plain-text default template category detect auto-detect connected accounts profile"
@@ -1043,8 +1053,9 @@ pub struct AppState {
     pub prefill_price_pct_input: TextEdit,
     pub prefill_extra_days_input: TextEdit,
     pub prefill_save_seq: u64,
-    pub prefill_menu_open: bool,
+    pub apply_menu_open: bool,
     pub prefill_preview: Option<PrefillPreviewState>,
+    pub prefill_preview_tpl_select: SelectState,
     pub prefill_already_applied: Option<PrefillAlreadyAppliedDialog>,
     pub prefill_overwrite_confirm: Option<PrefillOverwriteDialog>,
     pub prefill_transport: Option<Arc<dyn PrefillTransportPort>>,
@@ -1053,6 +1064,18 @@ pub struct AppState {
     pub job_estimates: BTreeMap<i64, JobOfferEstimate>,
     pub estimating_job_id: Option<i64>,
     pub(crate) offer_estimate_async_result: Arc<Mutex<Option<OfferEstimateAsyncResult>>>,
+
+    // Ordered Apply Rules (#63)
+    pub apply_rules: Vec<ApplyRule>,
+    pub default_apply_action: ApplyAction,
+    pub apply_rule_editor: Option<Box<ApplyRuleEditorState>>,
+    pub apply_rule_preview_job_id: Option<i64>,
+    pub apply_rule_preview_job_select: SelectState,
+    pub ar_filter_profile_select: SelectState,
+    pub ar_default_tpl_select: SelectState,
+    pub ar_persona_select: SelectState,
+    pub ar_sys_prompt_select: SelectState,
+    pub ar_prompt_tpl_select: SelectState,
 
     // Client-metric scoring, drafting policy, and ranked prefill queue (#23)
     pub freelancer_profile: FreelancerProfile,
@@ -1485,8 +1508,9 @@ impl AppState {
             prefill_price_pct_input: TextEdit::new("0"),
             prefill_extra_days_input: TextEdit::new("0"),
             prefill_save_seq: 0,
-            prefill_menu_open: false,
+            apply_menu_open: false,
             prefill_preview: None,
+            prefill_preview_tpl_select: SelectState::default(),
             prefill_already_applied: None,
             prefill_overwrite_confirm: None,
             prefill_transport: None,
@@ -1495,6 +1519,16 @@ impl AppState {
             job_estimates: BTreeMap::new(),
             estimating_job_id: None,
             offer_estimate_async_result: Arc::new(Mutex::new(None)),
+            apply_rules: Vec::new(),
+            default_apply_action: ApplyAction::default(),
+            apply_rule_editor: None,
+            apply_rule_preview_job_id: None,
+            apply_rule_preview_job_select: SelectState::default(),
+            ar_filter_profile_select: SelectState::default(),
+            ar_default_tpl_select: SelectState::default(),
+            ar_persona_select: SelectState::default(),
+            ar_sys_prompt_select: SelectState::default(),
+            ar_prompt_tpl_select: SelectState::default(),
             fp_min_budget_input: TextEdit::new(
                 default_fp
                     .min_budget
@@ -2502,6 +2536,7 @@ impl AppState {
             }
             self.inbox_auto_mark_read = sync.inbox_auto_mark_read;
             self.inbox_show_deferred_banner = sync.inbox_show_deferred_banner;
+            self.default_apply_action = sync.default_apply_action;
             self.analytics_timezone = sync.analytics_timezone;
             if !self.analytics_range_loaded_from_store || full {
                 self.analytics.time_range = sync.analytics_time_range;
@@ -2545,6 +2580,9 @@ impl AppState {
             }
             if let Ok(prefill_cfg) = engine.store.get_prefill_settings() {
                 self.sync_prefill_settings_from_store(prefill_cfg, false);
+            }
+            if let Ok(rules) = engine.store.list_apply_rules() {
+                self.apply_rules = rules;
             }
         }
         // Only query `local_scraper_state` when config changed or local scraping is actually active.
@@ -2693,6 +2731,7 @@ impl AppState {
             || self.confirm_delete_prompt_template.is_some()
             || self.default_tpl_editor.is_some()
             || self.persona_editor.is_some()
+            || self.apply_rule_editor.is_some()
             || self.confirm_delete_default_template.is_some()
             || self.prefill_preview.is_some()
             || self.prefill_already_applied.is_some()
@@ -2716,7 +2755,7 @@ impl AppState {
             || self.list_filter_menu_open
             || self.applications_filter_menu_open
             || self.analytics.filter_menu_open
-            || self.prefill_menu_open
+            || self.apply_menu_open
             || self.filter_menu_id.is_some()
             || self.search_query.focused
             || self.notes_search_query.focused
@@ -2781,6 +2820,10 @@ impl AppState {
             self.request_close_persona_editor();
             return true;
         }
+        if self.apply_rule_editor.is_some() {
+            self.close_apply_rule_editor();
+            return true;
+        }
         if self.composer.is_some() {
             self.close_composer();
             return true;
@@ -2817,8 +2860,8 @@ impl AppState {
             self.close_proposal_note_popover();
             return true;
         }
-        if self.prefill_menu_open {
-            self.prefill_menu_open = false;
+        if self.apply_menu_open {
+            self.apply_menu_open = false;
             return true;
         }
         if self.filter_menu_id.take().is_some() {
@@ -5949,6 +5992,41 @@ impl AppState {
         }
 
         dirty
+    }
+
+    /// Resolves effective Apply settings for `job` using the shared `radar-core` resolver (`#63`).
+    pub fn resolve_apply_settings_for_job(&self, job: &DesktopJob) -> ResolvedApplySettings {
+        let latest_score = self.apply_decisions.get(&job.id).and_then(|d| d.score);
+        let ctx = ApplyRuleMatchContext::from_job(&job.job, latest_score, &job.matched_profile_ids);
+        let defaults = ApplyResolutionDefaults {
+            default_apply_action: self.default_apply_action,
+            default_templates: &self.default_templates,
+            personas: &self.personas,
+            system_prompts: &self.system_prompts,
+            prompt_templates: &self.prompt_templates,
+            last_used_prompt_template_id: self.last_used_template_id,
+            default_include_style_examples: self.ai_settings.default_include_style_examples,
+            prefill_pricing: self.prefill_settings,
+        };
+        resolve_apply_settings(&self.apply_rules, &ctx, &defaults)
+    }
+
+    /// Returns the newest reusable saved draft (`Draft` or `Final` with non-empty text) for `job` (`#63`).
+    pub fn reusable_draft_for_job(&self, job: &DesktopJob) -> Option<&ProposalDraft> {
+        select_reusable_draft_for_job(
+            &self.all_drafts,
+            job.id,
+            job.job.platform,
+            &job.job.external_id,
+        )
+    }
+
+    /// Opens Radar directly to **Composer** for `job_key` without running any background AI call (`#63`).
+    pub fn open_from_notification_to_composer(&mut self, job_key: &str) {
+        self.open_from_notification(Some(job_key), None);
+        if let Some(job_id) = self.selected_job_id {
+            self.open_composer_for_job(job_id);
+        }
     }
 
     pub fn open_from_notification(&mut self, job_key: Option<&str>, view: Option<&str>) {
