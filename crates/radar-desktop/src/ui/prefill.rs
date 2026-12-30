@@ -1,6 +1,7 @@
-use crate::actions::{AutofillDispatchOutcome, BridgeDispatchResult};
+use crate::actions::AutofillDispatchOutcome;
+use crate::ai_pipeline::{execute_direct_offer_estimate, map_offer_estimate_bridge_outcome};
 use crate::form_limits::{apply_precheck_to_prefill_request, run_precheck_blocking};
-use crate::ui::state::{AppState, SettingsTab, ToastItem};
+use crate::ui::state::{AppState, PendingGeminiPrivacyAction, SettingsTab, ToastItem};
 use crate::ui::theme::{
     SplitButtonPalette, apply_split_segment_skin, split_button_shell, split_menu_item,
 };
@@ -8,18 +9,15 @@ use chrono::{Duration, Utc};
 use radar_core::{
     ApplyAction, ApplySettingSource, BidEstimateSource, DEFAULT_TEMPLATE_MAX_CHARS,
     DefaultTemplate, DeliveryEstimateConfidence, DeliveryEstimateInput, DeliveryEstimateSource,
-    DesktopJob, DraftStatus, EstimateExecutionMode, EstimateModelConfig, ExecutionMode,
-    GeminiErrorCategory, GeminiRequest, HistoricalDurationKind, HistoricalDurationSample,
+    DesktopJob, DraftStatus, ExecutionMode, HistoricalDurationKind, HistoricalDurationSample,
     HistoricalDurationStats, JobOfferEstimate, MIN_HISTORICAL_DURATION_SAMPLES,
     MIN_OBSERVED_PRICE_SAMPLES, ObservedPlatformPriceSample, ObservedPlatformPriceStats,
     PREFILL_TTL_SECS, Platform, PrefillEstimate, PrefillFormLimits, PrefillPricingConfig,
     PrefillRequest, ProjectStatus, ProjectType, ProposalOutcome, ProposalStatus,
-    ResolvedApplySettings, ScrapedJob, build_offer_estimate_decision_request,
-    build_offer_estimate_prompt, compute_historical_duration_stats,
-    compute_observed_platform_price_stats, compute_prefill_numbers_with_estimate,
-    create_gemini_decision, generate_uuid_v4, generate_with_gemini, normalize_custom_base_url,
-    normalize_template_category, offer_estimate_response_schema, parse_ai_offer_estimate,
-    parse_decision_offer_estimate, usd_budget_midpoint, validate_prefill_url,
+    ResolvedApplySettings, ScrapedJob, build_offer_estimate_prompt,
+    compute_historical_duration_stats, compute_observed_platform_price_stats,
+    compute_prefill_numbers_with_estimate, generate_uuid_v4, normalize_custom_base_url,
+    normalize_template_category, usd_budget_midpoint, validate_prefill_url,
 };
 use radar_storage::{QueuePrefillDraftParams, QueuePrefillResult};
 use rune::{Direction, El, ScrollSpec, TextEdit, Tx, col, el, icon, row, spacer, text};
@@ -85,46 +83,6 @@ pub(crate) struct PrefillAsyncResult {
 pub(crate) struct OfferEstimateAsyncResult {
     pub job_id: i64,
     pub result: Result<JobOfferEstimate, String>,
-}
-
-pub(crate) fn map_offer_estimate_bridge_outcome(
-    outcome: BridgeDispatchResult,
-    target: radar_core::BridgeTarget,
-    job_id: i64,
-    scraped: &ScrapedJob,
-    form_limits: PrefillFormLimits,
-    now: chrono::DateTime<Utc>,
-) -> Result<JobOfferEstimate, String> {
-    match outcome {
-        BridgeDispatchResult::Completed { output, .. } => {
-            let parsed = parse_ai_offer_estimate(&output, job_id, scraped, form_limits, now);
-            if let Err(ref err) = parsed {
-                let preview_raw: String = output.chars().take(240).collect();
-                tracing::warn!(
-                    target = %target.as_str(),
-                    error = %err,
-                    raw_preview = %preview_raw,
-                    "failed to parse Web Bridge AI offer estimate"
-                );
-            }
-            parsed
-        }
-        BridgeDispatchResult::Offline => {
-            Err("Radar Companion is offline — keeping deterministic estimate.".into())
-        }
-        BridgeDispatchResult::Expired => {
-            Err("Browser bridge request timed out — keeping deterministic estimate.".into())
-        }
-        BridgeDispatchResult::PermissionRequired { provider } => Err(format!(
-            "Grant {} permission in Radar Companion.",
-            provider.display_name()
-        )),
-        BridgeDispatchResult::SelectorFailed { reason, .. }
-        | BridgeDispatchResult::Failed { reason, .. } => Err(reason),
-        BridgeDispatchResult::Injected { .. } | BridgeDispatchResult::Clicked { .. } => {
-            Err("Bridge did not return a completed estimate.".into())
-        }
-    }
 }
 
 /// Renders the unified **Apply** split button placed in the Inbox reading pane top bar (`#63`, `#165`).
@@ -1103,7 +1061,8 @@ impl AppState {
         }
         let uses_gemini = self.ai_settings.estimates.mode.uses_gemini_api();
         if uses_gemini && !self.ai_settings.gemini_privacy_confirmed {
-            self.pending_offer_ai_estimate = Some(job_id);
+            self.pending_gemini_privacy_action =
+                Some(PendingGeminiPrivacyAction::OfferEstimate(job_id));
             self.gemini_privacy_dialog_open = true;
             return;
         }
@@ -1995,43 +1954,15 @@ impl AppState {
             AutofillDispatchOutcome::AlreadyBid { reason, .. } => {
                 self.push_toast(reason, None);
             }
-            AutofillDispatchOutcome::Disconnected { reason, .. } => {
+            AutofillDispatchOutcome::Disconnected { reason, .. }
+            | AutofillDispatchOutcome::Expired { reason, .. }
+            | AutofillDispatchOutcome::Rejected { reason, .. } => {
                 self.push_toast_item(ToastItem {
                     message: reason,
                     undo_job_id: None,
                     undo_proposal_id: None,
                     persistent: true,
-                    copy_and_open: (!from_ai_prefill)
-                        .then(|| (proposal_text.to_string(), job_url.to_string())),
-                    open_templates_tab: false,
-                    coverage_warning_platform: None,
-                    open_composer_for_job: composer_fallback,
-                });
-            }
-            AutofillDispatchOutcome::Expired { reason, .. } => {
-                if from_ai_prefill {
-                    self.push_toast_item(ToastItem {
-                        message: reason,
-                        undo_job_id: None,
-                        undo_proposal_id: None,
-                        persistent: true,
-                        copy_and_open: None,
-                        open_templates_tab: false,
-                        coverage_warning_platform: None,
-                        open_composer_for_job: composer_fallback,
-                    });
-                } else {
-                    self.push_toast(reason, None);
-                }
-            }
-            AutofillDispatchOutcome::Rejected { reason, .. } => {
-                self.push_toast_item(ToastItem {
-                    message: reason,
-                    undo_job_id: None,
-                    undo_proposal_id: None,
-                    persistent: true,
-                    copy_and_open: (!from_ai_prefill)
-                        .then(|| (proposal_text.to_string(), job_url.to_string())),
+                    copy_and_open: Some((proposal_text.to_string(), job_url.to_string())),
                     open_templates_tab: false,
                     coverage_warning_platform: None,
                     open_composer_for_job: composer_fallback,
@@ -2087,128 +2018,5 @@ impl AppState {
         } else {
             Some(norm)
         }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn execute_direct_offer_estimate(
-    transport: &dyn radar_core::HttpTransport,
-    api_key: String,
-    base_url: Option<String>,
-    est_cfg: &EstimateModelConfig,
-    job_id: i64,
-    scraped: &ScrapedJob,
-    historical_stats: Option<&HistoricalDurationStats>,
-    observed_prices: Option<&ObservedPlatformPriceStats>,
-    form_limits: PrefillFormLimits,
-    now: chrono::DateTime<Utc>,
-    gemini_timeout: std::time::Duration,
-) -> Result<JobOfferEstimate, String> {
-    if est_cfg.mode == EstimateExecutionMode::GeminiDecisions {
-        let mut dreq = build_offer_estimate_decision_request(
-            api_key.clone(),
-            est_cfg.effective_decisions_model_id(),
-            base_url.clone(),
-            scraped,
-            historical_stats,
-            observed_prices,
-            form_limits,
-        );
-        dreq.timeout = gemini_timeout;
-        return match create_gemini_decision(transport, &dreq).await {
-            Ok(resp) => parse_decision_offer_estimate(&resp, job_id, scraped, form_limits, now),
-            Err(err)
-                if matches!(
-                    err.category,
-                    GeminiErrorCategory::RateLimit | GeminiErrorCategory::Provider
-                ) =>
-            {
-                run_direct_gemini_offer_estimate(
-                    transport,
-                    api_key,
-                    base_url,
-                    est_cfg,
-                    job_id,
-                    scraped,
-                    historical_stats,
-                    observed_prices,
-                    form_limits,
-                    now,
-                    gemini_timeout,
-                )
-                .await
-            }
-            Err(err) => Err(err.to_string()),
-        };
-    }
-
-    run_direct_gemini_offer_estimate(
-        transport,
-        api_key,
-        base_url,
-        est_cfg,
-        job_id,
-        scraped,
-        historical_stats,
-        observed_prices,
-        form_limits,
-        now,
-        gemini_timeout,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_direct_gemini_offer_estimate(
-    transport: &dyn radar_core::HttpTransport,
-    api_key: String,
-    base_url: Option<String>,
-    est_cfg: &EstimateModelConfig,
-    job_id: i64,
-    scraped: &ScrapedJob,
-    historical_stats: Option<&HistoricalDurationStats>,
-    observed_prices: Option<&ObservedPlatformPriceStats>,
-    form_limits: PrefillFormLimits,
-    now: chrono::DateTime<Utc>,
-    gemini_timeout: std::time::Duration,
-) -> Result<JobOfferEstimate, String> {
-    let prompt =
-        build_offer_estimate_prompt(scraped, historical_stats, observed_prices, form_limits);
-    let mut req = GeminiRequest::new(
-        api_key,
-        est_cfg.effective_gemini_model_id(),
-        prompt.system,
-        prompt.user,
-    );
-    req.base_url = base_url;
-    req.thinking_level = Some(est_cfg.thinking_level);
-    req.temperature = est_cfg.temperature;
-    req.max_output_tokens = est_cfg.max_output_tokens;
-    req.timeout = gemini_timeout;
-    req.response_mime_type = Some("application/json".to_string());
-    req.response_schema = Some(offer_estimate_response_schema());
-    // Attempt Google Search grounding first so Gemini can check live comparable
-    // marketplace prices; if the key has 0 search quota (429) or the model/proxy rejects
-    // search+schema (400), fall back once to local-archive-grounded generation.
-    req.google_search_grounding = true;
-
-    let first_resp = generate_with_gemini(transport, &req).await;
-    let final_resp = match first_resp {
-        Ok(resp) => Ok(resp),
-        Err(err)
-            if matches!(
-                err.category,
-                GeminiErrorCategory::RateLimit | GeminiErrorCategory::Provider
-            ) =>
-        {
-            let mut fallback_req = req;
-            fallback_req.google_search_grounding = false;
-            generate_with_gemini(transport, &fallback_req).await
-        }
-        Err(err) => Err(err),
-    };
-    match final_resp {
-        Ok(resp) => parse_ai_offer_estimate(&resp.output, job_id, scraped, form_limits, now),
-        Err(err) => Err(err.to_string()),
     }
 }
