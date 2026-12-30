@@ -101,16 +101,22 @@ fn inbox_draft_button_composer_switcher_examples_and_save_to_submitted_dialog() 
     rt.poll = Some(poll);
     rt.frame(0.0);
 
-    // Subtle draft indicator and Propose button appear in Inbox detail bar; Prompt button is gone.
+    // Subtle draft indicator and unified Apply split button appear in Inbox detail bar;
+    // separate Propose and Prompt buttons are gone (#63).
     assert!(has_elem(&rt, "detail-draft-indicator"));
-    assert!(has_elem(&rt, "propose-btn"));
+    assert!(has_elem(&rt, "apply-split"));
+    assert!(has_elem(&rt, "apply-btn"));
+    assert!(has_elem(&rt, "apply-menu-btn"));
+    assert!(!has_elem(&rt, "propose-btn"));
     assert!(!has_elem(&rt, "prompt-split-btn"));
     assert!(!has_elem(&rt, "prompt-menu-btn"));
 
-    // Clicking Propose opens the unified R2 modal directly with the latest draft first (#2).
-    tap(&mut rt, "propose-btn");
+    // Opening Composer via the Apply ▾ menu opens the unified modal with the latest draft first (#2, #63).
+    tap(&mut rt, "apply-menu-btn");
+    tap(&mut rt, "apply-menu-open-composer");
     assert!(rt.state.composer.is_some());
     assert_eq!(rt.state.composer.as_ref().unwrap().draft_id, Some(2));
+    assert!(has_elem(&rt, "composer-rule-summary"));
     assert!(!has_elem(&rt, "composer-draft-switcher"));
     assert!(!has_elem(&rt, "composer-draft-tab-1"));
     assert!(!has_elem(&rt, "composer-draft-tab-2"));
@@ -392,7 +398,8 @@ fn propose_after_prefill_draft_dispatches_via_browser_bridge_without_requiring_g
     rt.poll = Some(poll);
     rt.frame(0.0);
 
-    tap(&mut rt, "propose-btn");
+    tap(&mut rt, "apply-menu-btn");
+    tap(&mut rt, "apply-menu-open-composer");
     assert!(rt.state.composer.is_some());
     assert_eq!(
         rt.state.composer.as_ref().unwrap().mode,
@@ -456,7 +463,8 @@ fn composer_body_textarea_never_overflows_behind_editor_footer() {
     rt.poll = Some(poll);
     rt.frame(0.0);
 
-    tap(&mut rt, "propose-btn");
+    tap(&mut rt, "apply-menu-btn");
+    tap(&mut rt, "apply-menu-open-composer");
     rt.state.composer.as_mut().unwrap().body = TextEdit::new(&long_arabic);
     for _ in 0..4 {
         rt.frame(1.0 / 60.0);

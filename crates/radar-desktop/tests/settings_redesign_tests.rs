@@ -126,8 +126,8 @@ impl BridgeDispatchPort for RecordingBridge {
 }
 
 #[test]
-fn all_16_settings_tabs_have_no_ampersand_render_expected_controls_and_route_search() {
-    assert_eq!(SettingsTab::ALL.len(), 16);
+fn all_17_settings_tabs_have_no_ampersand_render_expected_controls_and_route_search() {
+    assert_eq!(SettingsTab::ALL.len(), 17);
     let expected_labels = [
         "General",
         "Appearance",
@@ -139,6 +139,7 @@ fn all_16_settings_tabs_have_no_ampersand_render_expected_controls_and_route_sea
         "Drafting",
         "Estimates",
         "Scoring",
+        "Apply Rules",
         "Prefill",
         "Applications",
         "Sources",
@@ -163,6 +164,8 @@ fn all_16_settings_tabs_have_no_ampersand_render_expected_controls_and_route_sea
         ("auto-read", SettingsTab::Inbox),
         ("timezone", SettingsTab::Analytics),
         ("quota_stale_hours", SettingsTab::Scoring),
+        ("apply rules", SettingsTab::ApplyRules),
+        ("default action", SettingsTab::ApplyRules),
         ("templates", SettingsTab::Prefill),
         ("cleanup", SettingsTab::Maintenance),
         ("backup", SettingsTab::Maintenance),
@@ -268,6 +271,14 @@ fn all_16_settings_tabs_have_no_ampersand_render_expected_controls_and_route_sea
                 "scoring-model-status-badge",
                 "scoring-global-pause-toggle",
                 "pol-quota-stale-hours-input",
+            ],
+        ),
+        (
+            SettingsTab::ApplyRules,
+            &[
+                "settings-default-apply-action-seg",
+                "new-apply-rule-btn",
+                "apply-rule-preview-job-select-trigger",
             ],
         ),
         (SettingsTab::Prefill, &["new-default-tpl-open-btn"]),

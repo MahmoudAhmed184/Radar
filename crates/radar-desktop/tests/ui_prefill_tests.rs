@@ -108,20 +108,20 @@ fn prefill_button_enabled_at_960x620_including_kafiil() {
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);
     }
-    assert!(rt.find("prefill-split").is_some());
-    assert!(rt.find("prefill-btn").is_some());
-    assert!(rt.find("prefill-menu-btn").is_some());
+    assert!(rt.find("apply-split").is_some());
+    assert!(rt.find("apply-btn").is_some());
+    assert!(rt.find("apply-menu-btn").is_some());
 
     // Switch to Kafiil on the same Runtime.
     rt.update(|st, _| st.selected_job_id = Some(kafiil_id));
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);
     }
-    assert!(rt.find("prefill-btn").is_some());
+    assert!(rt.find("apply-btn").is_some());
     assert!(
         rt.elements()
             .iter()
-            .any(|e| !e.exiting && e.key.as_deref() == Some("prefill-btn") && !e.disabled)
+            .any(|e| !e.exiting && e.key.as_deref() == Some("apply-btn") && !e.disabled)
     );
 
     // Kafiil Prefill dispatches cleanly over the bridge and leaves is_applied unchanged.
@@ -143,7 +143,7 @@ fn prefill_button_enabled_at_960x620_including_kafiil() {
     kafiil_job.is_applied = false;
     let kafiil_job_id = kafiil_job.id;
 
-    dispatch_s.trigger_prefill(kafiil_job_id);
+    dispatch_s.trigger_prefill_template(kafiil_job_id);
     let updated = dispatch_s
         .jobs
         .iter()
@@ -186,7 +186,7 @@ fn valid_dispatch_marks_read_and_leaves_is_applied_unchanged() {
     job.is_applied = false;
     let job_id = job.id;
 
-    s.trigger_prefill(job_id);
+    s.trigger_prefill_template(job_id);
     let updated = s.jobs.iter().find(|j| j.id == job_id).unwrap();
     assert!(updated.is_read);
     assert!(!updated.is_applied);
@@ -219,7 +219,7 @@ fn disconnected_toast_persists_and_copy_and_open_leaves_draft_failed() {
         .unwrap()
         .id;
 
-    s.trigger_prefill(job_id);
+    s.trigger_prefill_template(job_id);
     assert_eq!(s.pending_toasts_snapshot().len(), 1);
     assert!(s.pending_toasts_snapshot()[0].persistent);
     let (body, url) = s.pending_toasts_snapshot()[0]
@@ -251,7 +251,7 @@ fn already_applied_confirm_missing_template_and_templates_tab_dirty_guard() {
 
     // Already-applied confirmation dialog opens before queueing any draft.
     let before = s.all_drafts.len();
-    s.trigger_prefill(job_id);
+    s.trigger_prefill_template(job_id);
     assert!(s.prefill_already_applied.is_some());
     assert_eq!(s.all_drafts.len(), before);
 
@@ -263,7 +263,7 @@ fn already_applied_confirm_missing_template_and_templates_tab_dirty_guard() {
         .unwrap()
         .is_applied = false;
     s.default_templates.clear();
-    s.trigger_prefill(job_id);
+    s.trigger_prefill_template(job_id);
     assert_eq!(s.all_drafts.len(), before);
     assert!(
         s.pending_toasts_snapshot()
@@ -305,10 +305,12 @@ fn preview_shows_computed_bid_delivery_and_skip_reasons() {
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);
     }
-    tap(&mut rt, "prefill-menu-btn");
-    tap(&mut rt, "prefill-menu-preview");
+    tap(&mut rt, "apply-menu-btn");
+    tap(&mut rt, "apply-menu-preview-template");
     assert!(rt.state.prefill_preview.is_some());
     assert!(rt.find("prefill-preview-apply-btn").is_some());
+    assert!(rt.find("prefill-preview-edit-composer-btn").is_some());
+    assert!(rt.find("prefill-preview-rule-summary").is_some());
 
     // Job 1 in demo data: $500-$1000 USD, Fixed, 15 days => $750 and 17 days.
     let rendered = all_text(&rt);
@@ -316,7 +318,7 @@ fn preview_shows_computed_bid_delivery_and_skip_reasons() {
     assert!(rendered.contains("Delivery: 17 days"), "got: {rendered}");
 
     // Dispatch carries computed amount & delivery_days and stores suggested_days on draft.
-    rt.state.trigger_prefill(1);
+    rt.state.trigger_prefill_template(1);
     let calls = transport.calls();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].amount, Some(750.0));
@@ -1001,7 +1003,7 @@ fn already_bid_marks_applied_triggers_immediate_sync_preserves_draft_and_shows_i
     job.is_applied = false;
     let job_id = job.id;
 
-    s.trigger_prefill(job_id);
+    s.trigger_prefill_template(job_id);
 
     // 1. jobs.is_applied becomes true immediately.
     let updated = s.jobs.iter().find(|j| j.id == job_id).unwrap();
@@ -1090,7 +1092,7 @@ fn live_form_limits_cache_and_optional_auth_fetch_precheck_flow() {
         },
     ));
     s.prefill_transport = Some(transport_limits);
-    s.trigger_prefill(nafezly_id);
+    s.trigger_prefill_template(nafezly_id);
 
     let cached_job = s
         .jobs
@@ -1129,7 +1131,7 @@ fn live_form_limits_cache_and_optional_auth_fetch_precheck_flow() {
     s.auth_fetch_port = Some(precheck_already_bid.clone());
     s.prefill_transport = Some(should_not_dispatch.clone());
 
-    s.trigger_prefill(mostaql_id);
+    s.trigger_prefill_template(mostaql_id);
 
     assert_eq!(precheck_already_bid.calls.lock().unwrap().len(), 1);
     assert!(

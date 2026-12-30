@@ -169,20 +169,20 @@ fn settings_crud_validation_delete_confirmation_and_command_palette_manage_promp
 fn single_key_shortcuts_blocked_and_escape_dismisses_topmost_only() {
     let mut s = init_demo();
     let initial_id = s.selected_job_id.unwrap();
-    let keys = ["j", "k", "b", "o", "a", "t"];
+    let keys = ["j", "k", "b", "o", "a", "p", "t"];
 
-    // 1. Blocked when Prefill dropdown menu is open.
-    s.prefill_menu_open = true;
+    // 1. Blocked when Apply dropdown menu is open.
+    s.apply_menu_open = true;
     for k in keys {
         assert!(
             !handle_shortcut_key(&mut s, &text_key(k)),
-            "shortcut '{k}' should be blocked while prefill_menu_open"
+            "shortcut '{k}' should be blocked while apply_menu_open"
         );
     }
     assert_eq!(s.selected_job_id, Some(initial_id));
 
     // 2. Blocked when delete confirmation dialog is open (even with Settings behind it).
-    s.prefill_menu_open = false;
+    s.apply_menu_open = false;
     s.settings_open = true;
     s.confirm_delete_prompt_template = Some((1, "Standard".into()));
     for k in keys {
@@ -234,8 +234,11 @@ fn single_key_shortcuts_blocked_and_escape_dismisses_topmost_only() {
     assert!(handle_shortcut_key(&mut s, &key_event(Key::Escape)));
     assert!(!s.settings_open);
 
-    // 5. Unblocked when no overlay/input is active: J moves selection; P does nothing.
-    assert!(!handle_shortcut_key(&mut s, &text_key("p")));
+    // 5. Unblocked when no overlay/input is active: P opens Composer (Escape closes it); J moves selection (#63).
+    assert!(handle_shortcut_key(&mut s, &text_key("p")));
+    assert!(s.composer.is_some());
+    assert!(handle_shortcut_key(&mut s, &key_event(Key::Escape)));
+    assert!(s.composer.is_none());
     assert!(handle_shortcut_key(&mut s, &text_key("j")));
     assert_ne!(s.selected_job_id, Some(initial_id));
 }

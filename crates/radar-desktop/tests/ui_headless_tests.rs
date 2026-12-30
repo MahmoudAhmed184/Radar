@@ -2604,6 +2604,7 @@ fn private_notes_shared_editor_inbox_and_bookmarked_rtl_ltr() {
     assert!(rt.find("view-notes").is_some());
     assert!(rt.find("notes-page-editor").is_some());
     assert!(rt.find("notes-open-source-btn").is_some());
+    assert!(rt.find("apply-split").is_none());
     assert!(rt.find("propose-btn").is_none());
     let notes_top_txt = text_inside(&rt, "notes-detail-top");
     assert!(!notes_top_txt.contains('#'), "got: {notes_top_txt}");
@@ -2611,12 +2612,12 @@ fn private_notes_shared_editor_inbox_and_bookmarked_rtl_ltr() {
     rt.update(|s, _| s.set_sidebar_view(SidebarView::Bookmarked));
     rt.frame(1.0 / 60.0);
 
-    // Detail top bar omits #id, puts Open in browser right of Propose, and toggles right inspector.
+    // Detail top bar omits #id, puts Open in browser right of the unified Apply split button, and toggles right inspector.
     assert!(!text_inside(&rt, "detail-top-bar").contains('#'));
-    let propose_rect = rect_of(&rt, "propose-btn");
+    let apply_rect = rect_of(&rt, "apply-split");
     let open_rect = rect_of(&rt, "open-in-browser");
     let inspector_rect = rect_of(&rt, "detail-inspector-toggle-btn");
-    assert!(open_rect[0] >= propose_rect[0] + propose_rect[2] - 1.0);
+    assert!(open_rect[0] >= apply_rect[0] + apply_rect[2] - 1.0);
     assert!(inspector_rect[0] >= open_rect[0] + open_rect[2] - 1.0);
     assert!(rt.state.inspector_open);
     tap(&mut rt, "detail-inspector-toggle-btn");

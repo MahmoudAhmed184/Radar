@@ -1062,3 +1062,172 @@ fn prefill_handler_schedules_delayed_sync_on_prefilled_and_partial_respecting_se
         "must not schedule delayed sync when bridge_enabled is false"
     );
 }
+
+#[test]
+fn notification_prefill_follows_apply_rules_open_propose_and_reuses_saved_drafts() {
+    use radar_core::{
+        ApplyAction, ApplyRule, DraftStatus, ExecutionMode, PersonaLanguage, ProposalDraft,
+    };
+
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let clock = FixedClock(Utc.with_ymd_and_hms(2026, 12, 25, 10, 0, 0).unwrap());
+    let sink = RecordingSink::default();
+    let clipboard = MemoryClipboard::default();
+    let launcher = RecordingUrlLauncher::default();
+
+    let default_tpl = store
+        .create_default_template("Global Default", None, "Global default body", true)
+        .unwrap();
+    let rust_tpl = store
+        .create_default_template("Rust Template", None, "Custom Rust template body", false)
+        .unwrap();
+
+    // Job 1: Rust job ($100-$300, 5d) matched by Rule 1 (open_propose)
+    let job_open_id = insert_job(
+        &store,
+        1,
+        sample_job(
+            Platform::Mostaql,
+            "63001",
+            "https://mostaql.com/project/63001",
+        ),
+    );
+    // Job 2: Python job ($100-$300, 5d) matched by Rule 2 (prefill_template + custom template & pricing)
+    let mut py_job = sample_job(
+        Platform::Nafezly,
+        "63002",
+        "https://nafezly.com/project/63002",
+    );
+    py_job.title = "Build Python ETL pipeline".into();
+    py_job.description = "Need Python data pipeline".into();
+    py_job.skills = vec!["Python".into()];
+    let job_tpl_id = insert_job(&store, 2, py_job);
+
+    // Rule 1: Mostaql -> open_propose + price 80% + extra 3 days
+    store
+        .create_apply_rule(&ApplyRule {
+            name: "Mostaql Composer Rule".into(),
+            enabled: true,
+            platforms: vec![Platform::Mostaql],
+            apply_action: Some(ApplyAction::OpenPropose),
+            price_position_pct: Some(80),
+            extra_days: Some(3),
+            ..ApplyRule::default()
+        })
+        .unwrap();
+    // Rule 2: Nafezly -> prefill_template + Rust Template + price 50% + extra 4 days
+    store
+        .create_apply_rule(&ApplyRule {
+            name: "Nafezly Template Rule".into(),
+            enabled: true,
+            platforms: vec![Platform::Nafezly],
+            language: Some(PersonaLanguage::En),
+            apply_action: Some(ApplyAction::PrefillTemplate),
+            default_template_id: Some(rust_tpl.id),
+            price_position_pct: Some(50),
+            extra_days: Some(4),
+            ..ApplyRule::default()
+        })
+        .unwrap();
+
+    let transport = ScriptedTransport::new(AutofillDispatchOutcome::Prefilled {
+        request_id: "ok-63".into(),
+        tab_url: Some("https://nafezly.com/project/63002".into()),
+        form_limits: None,
+    });
+    let deps = NotificationPrefillDeps {
+        store: &store,
+        clock: &clock,
+        sink: &sink,
+        transport: &transport,
+        clipboard: &clipboard,
+        launcher: &launcher,
+        bridge_enabled: true,
+        proposal_sync_trigger: None,
+        form_limits_cache: None,
+        auth_fetch: None,
+    };
+
+    // 1. No saved draft + open_propose rule -> returns OpenComposer with ZERO transport/browser/AI calls!
+    let outcome_open = handle_notification_prefill(&deps, "mostaql:63001", None);
+    assert_eq!(
+        outcome_open,
+        NotificationPrefillOutcome::OpenComposer {
+            job_id: job_open_id,
+            job_key: "mostaql:63001".to_string(),
+        }
+    );
+    assert!(
+        transport.calls.lock().unwrap().is_empty(),
+        "open_propose must not dispatch autofill or background AI calls"
+    );
+    assert!(launcher.opened().is_empty());
+
+    // 2. Nafezly job matches Rule 2 -> prefills with rule's template & pricing ($200 = 50% of $100-$300, 5 + 4 = 9 days).
+    let outcome_tpl = handle_notification_prefill(&deps, "nafezly:63002", None);
+    assert!(matches!(
+        outcome_tpl,
+        NotificationPrefillOutcome::Dispatched {
+            job_id: jid,
+            outcome: AutofillDispatchOutcome::Prefilled { .. },
+            ..
+        } if jid == job_tpl_id
+    ));
+    {
+        let calls = transport.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].proposal_text, "Custom Rust template body");
+        assert_ne!(calls[0].proposal_text, default_tpl.body);
+        assert_eq!(calls[0].amount, Some(200.0));
+        assert_eq!(calls[0].delivery_days, Some(9));
+    }
+
+    // 3. Now save a Draft for Job 1 (which still matches the open_propose rule).
+    // Notification Prefill MUST reuse the saved draft (with its bid/days fallback via Rule 1) instead of opening Composer!
+    store
+        .create_draft(&ProposalDraft {
+            id: 0,
+            job_id: Some(job_open_id),
+            platform: Platform::Mostaql,
+            external_job_id: Some("63001".into()),
+            system_prompt_id: None,
+            template_id: None,
+            prompt_template_id: None,
+            draft_text: "My saved tailored Rust draft".into(),
+            model_name: Some("gemini".into()),
+            execution_mode: Some(ExecutionMode::DirectApi),
+            provider: Some("gemini".into()),
+            prompt_snapshot: None,
+            suggested_bid: Some(275.0),
+            suggested_days: None, // should fall back to Rule 1's extra_days=3 => 5+3=8
+            currency: Some("USD".into()),
+            request_id: None,
+            error_reason: None,
+            expires_at: None,
+            user_edited: true,
+            style_example_ids: vec![],
+            linter_flags: vec![],
+            persona_id: None,
+            persona_name: None,
+            status: DraftStatus::Draft,
+            created_at: clock.0,
+            updated_at: clock.0,
+        })
+        .unwrap();
+
+    let outcome_reused = handle_notification_prefill(&deps, "mostaql:63001", None);
+    assert!(matches!(
+        outcome_reused,
+        NotificationPrefillOutcome::Dispatched {
+            job_id: jid,
+            outcome: AutofillDispatchOutcome::Prefilled { .. },
+            ..
+        } if jid == job_open_id
+    ));
+    let calls = transport.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].proposal_text, "My saved tailored Rust draft");
+    assert_eq!(calls[1].amount, Some(275.0));
+    assert_eq!(calls[1].delivery_days, Some(8));
+}
