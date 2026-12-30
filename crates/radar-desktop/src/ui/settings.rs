@@ -613,6 +613,129 @@ fn analytics_pane(s: &AppState, k: &Kit) -> El {
         ))
 }
 
+pub(crate) struct ApplyButtonSectionSpec {
+    pub section_key: &'static str,
+    pub select_key: &'static str,
+    pub toggle_key: &'static str,
+    pub override_key: &'static str,
+    pub platforms_btn_key: &'static str,
+    pub surface_phrase: &'static str,
+    pub action: radar_core::ApplyAction,
+    pub auto_submit: bool,
+    pub override_rules: bool,
+    pub open_state_ref: fn(&AppState) -> &rune_kit::SelectState,
+    pub open_state_mut: fn(&mut AppState) -> &mut rune_kit::SelectState,
+    pub on_action: fn(&mut AppState, radar_core::ApplyAction),
+    pub on_toggle_auto_submit: fn(&mut AppState, bool),
+    pub on_toggle_override: fn(&mut AppState, bool),
+}
+
+pub(crate) fn apply_button_section(
+    s: &AppState,
+    k: &Kit,
+    layer: &mut Vec<El>,
+    spec: ApplyButtonSectionSpec,
+) -> El {
+    let action_opts = [
+        SelectOption::new("prefill_template", "Prefill with template"),
+        SelectOption::new("open_propose", "Open Composer"),
+        SelectOption::new("ai_generate_and_prefill", "Propose with AI"),
+    ];
+    let on_action = spec.on_action;
+    let action_select = Select::options(spec.select_key, action_opts)
+        .label("Apply button action")
+        .appearance(SelectAppearance::Field)
+        .control_size(ControlSize::Regular)
+        .width(210.0)
+        .current(Some(spec.action.as_str()))
+        .open_state((spec.open_state_ref)(s), spec.open_state_mut)
+        .on_choose(move |st: &mut AppState, id, _: &mut Tx| {
+            if let Ok(action) = id.parse::<radar_core::ApplyAction>() {
+                on_action(st, action);
+            }
+        })
+        .build(k, layer);
+
+    let is_composer = spec.action == radar_core::ApplyAction::OpenPropose;
+    let enabled_auto_submit_sites = s
+        .platform_preferences
+        .iter()
+        .filter(|p| p.platform.supports_auto_submit() && p.auto_submit_enabled)
+        .count();
+    let rule_note = if spec.override_rules {
+        "overriding Apply Rules"
+    } else {
+        "Apply Rules can override per job"
+    };
+    let action_desc = format!(
+        "Action when clicking Apply {} with no saved draft ({rule_note})",
+        spec.surface_phrase
+    );
+    let auto_submit_desc = if is_composer {
+        "Unavailable while Apply button opens Composer".to_string()
+    } else if spec.auto_submit && enabled_auto_submit_sites == 0 {
+        "Turn on at least one site in Platforms for auto-submit to fire".to_string()
+    } else {
+        format!(
+            "Attempt guarded auto-submit when clicking Apply {} ({rule_note})",
+            spec.surface_phrase
+        )
+    };
+    let mut auto_submit_ctrl = row().gap(8.0).center_y();
+    if spec.auto_submit && !is_composer && enabled_auto_submit_sites == 0 {
+        auto_submit_ctrl = auto_submit_ctrl.child(
+            Button::new("Platforms")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|st: &mut AppState| st.open_platform_settings(None))
+                .build(k)
+                .key(spec.platforms_btn_key),
+        );
+    }
+    let next_auto = !spec.auto_submit;
+    let on_toggle_auto = spec.on_toggle_auto_submit;
+    auto_submit_ctrl = auto_submit_ctrl.child(
+        Switch::new(spec.auto_submit)
+            .key(spec.toggle_key)
+            .label("Auto-submit on Apply")
+            .hide_label()
+            .disabled(is_composer)
+            .on_toggle(move |st: &mut AppState| on_toggle_auto(st, next_auto))
+            .build(k),
+    );
+    let next_override = !spec.override_rules;
+    let on_toggle_override = spec.on_toggle_override;
+    col()
+        .key(spec.section_key)
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(section_header("Apply button", None, k))
+        .child(group_card(
+            k,
+            vec![
+                setting_row("Apply button action", Some(&action_desc), action_select, k),
+                setting_row(
+                    "Auto-submit on Apply",
+                    Some(&auto_submit_desc),
+                    auto_submit_ctrl,
+                    k,
+                ),
+                setting_row(
+                    "Override Apply Rules",
+                    Some("Ignore Apply Rules for this button and always use the settings above"),
+                    Switch::new(spec.override_rules)
+                        .key(spec.override_key)
+                        .label("Override Apply Rules")
+                        .hide_label()
+                        .on_toggle(move |st: &mut AppState| on_toggle_override(st, next_override))
+                        .build(k),
+                    k,
+                ),
+            ],
+        ))
+}
+
 fn notifications_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let sending_test = s.test_notification_sending;
     let mut test_btn_builder = Button::new(if sending_test {
@@ -670,68 +793,26 @@ fn notifications_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     })
     .build(click_pill_k);
 
-    let notif_action_opts = [
-        SelectOption::new("prefill_template", "Prefill with template"),
-        SelectOption::new("open_propose", "Open Composer"),
-        SelectOption::new("ai_generate_and_prefill", "Propose with AI"),
-    ];
-    let notif_action_select = Select::options("notif-apply-action-select", notif_action_opts)
-        .label("Popup Prefill button")
-        .appearance(SelectAppearance::Field)
-        .control_size(ControlSize::Regular)
-        .width(210.0)
-        .current(Some(s.notification_apply_action.as_str()))
-        .open_state(&s.notif_apply_action_select, |st: &mut AppState| {
-            &mut st.notif_apply_action_select
-        })
-        .on_choose(|st: &mut AppState, id, _: &mut Tx| {
-            if let Ok(action) = id.parse::<radar_core::ApplyAction>() {
-                st.set_notification_apply_action_now(action);
-            }
-        })
-        .build(k, layer);
-
-    let notif_is_composer = s.notification_apply_action == radar_core::ApplyAction::OpenPropose;
-    let enabled_auto_submit_sites = s
-        .platform_preferences
-        .iter()
-        .filter(|p| p.platform.supports_auto_submit() && p.auto_submit_enabled)
-        .count();
-    let notif_action_desc = if s.notification_apply_override_rules {
-        "Action when clicking Prefill on a job popup with no saved draft (overriding Apply Rules)"
-    } else {
-        "Default action when clicking Prefill on a job popup when no saved draft exists (Apply Rules can override per job)"
-    };
-    let notif_auto_submit_desc = if notif_is_composer {
-        "Unavailable while Popup Prefill button opens Composer"
-    } else if s.notification_apply_auto_submit && enabled_auto_submit_sites == 0 {
-        "Turn on at least one site in Platforms for auto-submit to fire"
-    } else if s.notification_apply_override_rules {
-        "Attempt guarded auto-submit when clicking Prefill on a job popup (overriding Apply Rules)"
-    } else {
-        "Attempt guarded auto-submit when clicking Prefill on a job popup (Apply Rules can override per job)"
-    };
-    let mut notif_auto_submit_ctrl = row().gap(8.0).center_y();
-    if s.notification_apply_auto_submit && !notif_is_composer && enabled_auto_submit_sites == 0 {
-        notif_auto_submit_ctrl = notif_auto_submit_ctrl.child(
-            Button::new("Platforms")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .on_press(|st: &mut AppState| st.open_platform_settings(None))
-                .build(k)
-                .key("notif-auto-submit-platforms-btn"),
-        );
-    }
-    notif_auto_submit_ctrl = notif_auto_submit_ctrl.child(
-        Switch::new(s.notification_apply_auto_submit)
-            .key("notif-apply-auto-submit-toggle")
-            .label("Auto-submit on popup Prefill")
-            .hide_label()
-            .disabled(notif_is_composer)
-            .on_toggle(|st: &mut AppState| {
-                st.set_notification_apply_auto_submit_now(!st.notification_apply_auto_submit)
-            })
-            .build(k),
+    let apply_section = apply_button_section(
+        s,
+        k,
+        layer,
+        ApplyButtonSectionSpec {
+            section_key: "settings-notif-apply-button-section",
+            select_key: "notif-apply-action-select",
+            toggle_key: "notif-apply-auto-submit-toggle",
+            override_key: "notif-apply-override-rules-toggle",
+            platforms_btn_key: "notif-auto-submit-platforms-btn",
+            surface_phrase: "on a job popup",
+            action: s.notification_apply_action,
+            auto_submit: s.notification_apply_auto_submit,
+            override_rules: s.notification_apply_override_rules,
+            open_state_ref: |st| &st.notif_apply_action_select,
+            open_state_mut: |st| &mut st.notif_apply_action_select,
+            on_action: AppState::set_notification_apply_action_now,
+            on_toggle_auto_submit: AppState::set_notification_apply_auto_submit_now,
+            on_toggle_override: AppState::set_notification_apply_override_rules_now,
+        },
     );
 
     col()
@@ -892,6 +973,7 @@ fn notifications_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                     ],
                 )),
         )
+        .child(apply_section)
         .child(
             col()
                 .w_full()
@@ -941,35 +1023,6 @@ fn notifications_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             "Clicking a job popup",
                             Some("Choose whether clicking opens Radar or the job page"),
                             click_action_seg,
-                            k,
-                        ),
-                        setting_row(
-                            "Popup Prefill button",
-                            Some(notif_action_desc),
-                            notif_action_select,
-                            k,
-                        ),
-                        setting_row(
-                            "Auto-submit on popup Prefill",
-                            Some(notif_auto_submit_desc),
-                            notif_auto_submit_ctrl,
-                            k,
-                        ),
-                        setting_row(
-                            "Override Apply Rules",
-                            Some(
-                                "Ignore all Apply Rule overrides for this button and always use the action and auto-submit settings above",
-                            ),
-                            Switch::new(s.notification_apply_override_rules)
-                                .key("notif-apply-override-rules-toggle")
-                                .label("Override Apply Rules")
-                                .hide_label()
-                                .on_toggle(|st: &mut AppState| {
-                                    st.set_notification_apply_override_rules_now(
-                                        !st.notification_apply_override_rules,
-                                    )
-                                })
-                                .build(k),
                             k,
                         ),
                     ],

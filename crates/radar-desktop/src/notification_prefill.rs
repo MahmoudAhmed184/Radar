@@ -7,9 +7,9 @@ use crate::form_limits::{
 };
 use crate::proposal_sync::{AuthFetchPort, ProposalSyncTrigger};
 use radar_core::{
-    ApplyAction, AutofillStatus, Clock, DeliveryEstimateInput, NotificationClickAction,
-    NotificationTraySink, PREFILL_NOTIFICATION_ACTION_ID, Platform, PrefillFormLimits,
-    PrefillRequest, generate_uuid_v4, validate_prefill_url,
+    APPLY_NOTIFICATION_ACTION_ID, ApplyAction, AutofillStatus, Clock, DeliveryEstimateInput,
+    NotificationClickAction, NotificationTraySink, Platform, PrefillFormLimits, PrefillRequest,
+    generate_uuid_v4, validate_prefill_url,
 };
 use radar_storage::DesktopStore;
 use std::str::FromStr;
@@ -105,7 +105,7 @@ fn parse_job_composite_key(job_key: &str) -> Option<(Platform, &str)> {
 
 /// Routes a notification click (`#16`) using default [`NotificationClickAction::OpenWindow`].
 /// - `None` (body click / `"default"` mapped by `rune-notify`): opens Radar (or external URL).
-/// - `Some("prefill")`: runs tray-preserving Prefill without raising Radar.
+/// - `Some("apply")`: runs tray-preserving Apply without raising Radar.
 /// - Any other `Some(action)`: logs and ignores (no window raise, no browser launch).
 pub fn classify_notification_click(
     action: Option<&str>,
@@ -138,13 +138,13 @@ pub fn classify_notification_click_with_action(
     default_click_action: NotificationClickAction,
 ) -> NotificationClickRoute {
     match action {
-        Some(PREFILL_NOTIFICATION_ACTION_ID) => match job_key {
+        Some(APPLY_NOTIFICATION_ACTION_ID) => match job_key {
             Some(key) if !key.trim().is_empty() => NotificationClickRoute::Prefill {
                 job_key: key.trim().to_string(),
                 activation_token: activation_token.map(str::to_owned),
             },
             _ => NotificationClickRoute::IgnoreUnknownAction {
-                action: PREFILL_NOTIFICATION_ACTION_ID.to_string(),
+                action: APPLY_NOTIFICATION_ACTION_ID.to_string(),
             },
         },
         Some(other) => NotificationClickRoute::IgnoreUnknownAction {

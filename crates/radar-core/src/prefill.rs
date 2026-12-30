@@ -2413,14 +2413,14 @@ pub fn parse_prefill_page_precheck(platform: Platform, html: &str) -> PrefillPag
     }
 }
 
-/// OS notification / `rune-notify` action ID for the matched job notification Prefill button.
-pub const PREFILL_NOTIFICATION_ACTION_ID: &str = "prefill";
+/// OS notification / `rune-notify` action ID for the matched job notification Apply button.
+pub const APPLY_NOTIFICATION_ACTION_ID: &str = "apply";
 
-/// Human-readable button label for the matched job notification Prefill action.
-pub const PREFILL_NOTIFICATION_ACTION_LABEL: &str = "Prefill";
+/// Human-readable button label for the matched job notification Apply action.
+pub const APPLY_NOTIFICATION_ACTION_LABEL: &str = "Apply";
 
-/// Returns whether a matched job notification should attach the Prefill action button.
-pub fn should_attach_prefill_notification_action(job: &ScrapedJob) -> bool {
+/// Returns whether a matched job notification should attach the Apply action button.
+pub fn should_attach_apply_notification_action(job: &ScrapedJob) -> bool {
     validate_prefill_url(job.platform, &job.url).is_ok()
 }
 

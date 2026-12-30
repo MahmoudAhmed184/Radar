@@ -858,7 +858,7 @@ fn scoring_and_notifications_button_defaults_and_rule_overrides_are_independent(
     assert!(has_elem(&rt, "scoring-app-apply-auto-submit-toggle"));
     assert!(has_elem(&rt, "scoring-app-apply-override-rules-toggle"));
 
-    // Settings -> Notifications exposes the Popup Prefill button dropdown + toggles.
+    // Settings -> Notifications exposes the Apply button dropdown + toggles.
     rt.update(|st, _| st.open_settings(SettingsTab::Notifications));
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);

@@ -1552,17 +1552,7 @@ impl AppState {
             llm_model,
             now,
         } = input;
-        let armed = match trigger {
-            radar_core::AutoSubmitTrigger::App => resolved.app_apply_auto_submit.value,
-            radar_core::AutoSubmitTrigger::Notification => {
-                resolved.notification_apply_auto_submit.value
-            }
-            radar_core::AutoSubmitTrigger::Arrival => {
-                self.apply_policy.auto_submit_mode != radar_core::AutoSubmitMode::Off
-                    && resolved.auto_submit.value
-            }
-        };
-        if !armed {
+        if !resolved.is_trigger_auto_submit_enabled(trigger, self.apply_policy.auto_submit_mode) {
             return None;
         }
         let sync_state = self.proposal_sync_states.get(&job.job.platform);

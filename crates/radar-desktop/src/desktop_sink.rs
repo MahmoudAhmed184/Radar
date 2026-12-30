@@ -1,11 +1,10 @@
 use crate::actions::validate_external_url;
 use crate::ui::theme::tray_icon_rgba;
 use radar_core::{
-    ApplyPolicy, CoverageWarning, FreelancerProfile, HealthWarning, MonitoringMode,
-    NotificationPreferences, NotificationTraySink, PREFILL_NOTIFICATION_ACTION_ID,
-    PREFILL_NOTIFICATION_ACTION_LABEL, Platform, PrefillPricingConfig, ScoreTier, ScrapedJob,
-    TrackedEvent, format_coalesced_tracking_summary, score_job_static,
-    should_attach_prefill_notification_action,
+    APPLY_NOTIFICATION_ACTION_ID, APPLY_NOTIFICATION_ACTION_LABEL, ApplyPolicy, CoverageWarning,
+    FreelancerProfile, HealthWarning, MonitoringMode, NotificationPreferences,
+    NotificationTraySink, Platform, PrefillPricingConfig, ScoreTier, ScrapedJob, TrackedEvent,
+    format_coalesced_tracking_summary, score_job_static, should_attach_apply_notification_action,
 };
 use rune::{Tray, TrayItem};
 use rune_notify::{Notification, Urgency};
@@ -352,10 +351,10 @@ pub fn build_job_notification_with_quality(
     if let Ok(valid_url) = validate_external_url(&job.url) {
         note = note.info("job_url", valid_url);
     }
-    if should_attach_prefill_notification_action(job) {
+    if should_attach_apply_notification_action(job) {
         note = note.action(
-            PREFILL_NOTIFICATION_ACTION_ID,
-            PREFILL_NOTIFICATION_ACTION_LABEL,
+            APPLY_NOTIFICATION_ACTION_ID,
+            APPLY_NOTIFICATION_ACTION_LABEL,
         );
     }
     note

@@ -122,22 +122,17 @@ fn v43_to_v44_migration_seeds_per_button_defaults_and_persists_rule_overrides() 
     }
 
     let reopened = DesktopStore::open(&db_path).unwrap();
+    let sync = reopened.get_sync_state().unwrap();
+    assert_eq!(sync.default_apply_action, ApplyAction::AiGenerateAndPrefill);
+    assert_eq!(sync.app_apply_action, ApplyAction::AiGenerateAndPrefill);
     assert_eq!(
-        reopened.get_default_apply_action().unwrap(),
+        sync.notification_apply_action,
         ApplyAction::AiGenerateAndPrefill
     );
-    assert_eq!(
-        reopened.get_app_apply_action().unwrap(),
-        ApplyAction::AiGenerateAndPrefill
-    );
-    assert_eq!(
-        reopened.get_notification_apply_action().unwrap(),
-        ApplyAction::AiGenerateAndPrefill
-    );
-    assert!(!reopened.get_app_apply_auto_submit().unwrap());
-    assert!(!reopened.get_notification_apply_auto_submit().unwrap());
-    assert!(!reopened.get_app_apply_override_rules().unwrap());
-    assert!(!reopened.get_notification_apply_override_rules().unwrap());
+    assert!(!sync.app_apply_auto_submit);
+    assert!(!sync.notification_apply_auto_submit);
+    assert!(!sync.app_apply_override_rules);
+    assert!(!sync.notification_apply_override_rules);
 
     reopened
         .set_app_apply_action(ApplyAction::OpenPropose)
@@ -189,8 +184,9 @@ fn v43_to_v44_migration_seeds_per_button_defaults_and_persists_rule_overrides() 
     let dst = DesktopStore::open(dst_dir.path().join("dst.db")).unwrap();
     dst.import_settings(&parsed, SettingsImportMode::Replace)
         .unwrap();
-    assert!(dst.get_app_apply_override_rules().unwrap());
-    assert!(dst.get_notification_apply_override_rules().unwrap());
+    let dst_sync = dst.get_sync_state().unwrap();
+    assert!(dst_sync.app_apply_override_rules);
+    assert!(dst_sync.notification_apply_override_rules);
 }
 
 #[test]

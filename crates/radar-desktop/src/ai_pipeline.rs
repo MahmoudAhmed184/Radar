@@ -12,20 +12,20 @@ use chrono::{Duration, Utc};
 use radar_core::{
     AUTO_APPLY_ARRIVAL_AUDIT_STAGE, AUTO_SUBMIT_ACTION_BLOCKED_ABORTED,
     AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED, AUTO_SUBMIT_AUDIT_STAGE, ApplyAuditEntry, ApplyPolicy,
-    AutoSubmitGuardrailInput, AutoSubmitMode, AutoSubmitSource, AutoSubmitTrigger, BidSkipReason,
-    BridgeTarget, DeliveryEstimateInput, DesktopJob, DraftStatus, DurationSkipReason,
-    EstimateExecutionMode, EstimateModelConfig, ExecutionMode, FreelancerPersona,
-    FreelancerProfile, GeminiErrorCategory, GeminiRequest, HistoricalDurationStats, HttpTransport,
-    JobOfferEstimate, ObservedPlatformPriceStats, PREFILL_TTL_SECS, Platform, PrefillEstimate,
-    PrefillFormLimits, PrefillPagePrecheck, PrefillPricingConfig, PrefillRequest, ProposalDraft,
-    ProposalRecord, ProposalSyncState, ResolvedApplySettings, ScrapedJob,
-    build_bridge_prompt_with_limit, build_offer_estimate_decision_request,
-    build_offer_estimate_prompt, clamp_proposal_post_prefill_delay_secs,
-    compute_prefill_numbers_with_estimate, create_gemini_decision, evaluate_auto_submit_guardrails,
-    format_auto_submit_audit_rationale, generate_uuid_v4, generate_with_gemini,
-    lint_proposal_draft_with_min_chars, normalize_custom_base_url, offer_estimate_response_schema,
-    parse_ai_offer_estimate, parse_decision_offer_estimate,
-    render_prompt_with_examples_and_persona, select_scoring_style_examples, truncate_utc_secs,
+    AutoSubmitGuardrailInput, AutoSubmitSource, AutoSubmitTrigger, BidSkipReason, BridgeTarget,
+    DeliveryEstimateInput, DesktopJob, DraftStatus, DurationSkipReason, EstimateExecutionMode,
+    EstimateModelConfig, ExecutionMode, FreelancerPersona, FreelancerProfile, GeminiErrorCategory,
+    GeminiRequest, HistoricalDurationStats, HttpTransport, JobOfferEstimate,
+    ObservedPlatformPriceStats, PREFILL_TTL_SECS, Platform, PrefillEstimate, PrefillFormLimits,
+    PrefillPagePrecheck, PrefillPricingConfig, PrefillRequest, ProposalDraft, ProposalRecord,
+    ProposalSyncState, ResolvedApplySettings, ScrapedJob, build_bridge_prompt_with_limit,
+    build_offer_estimate_decision_request, build_offer_estimate_prompt,
+    clamp_proposal_post_prefill_delay_secs, compute_prefill_numbers_with_estimate,
+    create_gemini_decision, evaluate_auto_submit_guardrails, format_auto_submit_audit_rationale,
+    generate_uuid_v4, generate_with_gemini, lint_proposal_draft_with_min_chars,
+    normalize_custom_base_url, offer_estimate_response_schema, parse_ai_offer_estimate,
+    parse_decision_offer_estimate, render_prompt_with_examples_and_persona,
+    select_scoring_style_examples, truncate_utc_secs,
 };
 use radar_storage::DesktopStore;
 use std::sync::Arc;
@@ -756,13 +756,8 @@ async fn run_bridge_ai_generate(
 /// Executes the full **AI Generate & Prefill** pipeline off the UI thread:
 /// precheck -> generate (+ conditional offer estimate) -> FK-safe draft save -> browser prefill.
 fn auto_submit_ctx_armed(ctx: &AiPrefillAutoSubmitContext) -> bool {
-    match ctx.trigger {
-        AutoSubmitTrigger::App => ctx.resolved.app_apply_auto_submit.value,
-        AutoSubmitTrigger::Notification => ctx.resolved.notification_apply_auto_submit.value,
-        AutoSubmitTrigger::Arrival => {
-            ctx.policy.auto_submit_mode != AutoSubmitMode::Off && ctx.resolved.auto_submit.value
-        }
-    }
+    ctx.resolved
+        .is_trigger_auto_submit_enabled(ctx.trigger, ctx.policy.auto_submit_mode)
 }
 
 pub async fn run_ai_prefill_pipeline(

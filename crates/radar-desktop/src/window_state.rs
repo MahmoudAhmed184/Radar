@@ -309,18 +309,6 @@ impl WindowStateController {
         }
     }
 
-    pub fn current(&self) -> &PersistedWindowState {
-        &self.state
-    }
-
-    pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
-    }
-
-    pub fn is_dirty(&self) -> bool {
-        self.dirty
-    }
-
     /// Re-arms the startup maximize/full-screen latch when reopening the window from tray.
     pub fn on_window_opened(&mut self, now: Instant) {
         if self.state.maximized || self.state.full_screen {
@@ -558,29 +546,29 @@ mod tests {
         let t0 = Instant::now();
 
         ctrl.handle_geometry(geo(1360, 860, 1.0, true, false, false), t0);
-        assert!(ctrl.current().maximized);
+        assert!(ctrl.state.maximized);
         assert!(!path.exists());
 
         ctrl.handle_geometry(
             geo(1920, 1040, 1.0, true, true, false),
             t0 + Duration::from_millis(50),
         );
-        assert!(ctrl.current().maximized);
+        assert!(ctrl.state.maximized);
 
         let t1 = t0 + Duration::from_millis(200);
         ctrl.handle_geometry(geo(1360, 860, 1.0, true, false, false), t1);
-        assert!(!ctrl.current().maximized);
-        assert!(!ctrl.is_dirty());
+        assert!(!ctrl.state.maximized);
+        assert!(!ctrl.dirty);
         assert!(!PersistedWindowState::load(&path).maximized);
 
         let t2 = t1 + Duration::from_millis(50);
         ctrl.handle_geometry(geo(1500, 900, 1.0, true, false, false), t2);
-        assert!(ctrl.is_dirty());
+        assert!(ctrl.dirty);
         assert!(ctrl.flush_if_due(t2 + Duration::from_millis(100)).is_some());
         assert_eq!(PersistedWindowState::load(&path).width, 1360.0);
 
         assert!(ctrl.flush_if_due(t2 + WINDOW_STATE_DEBOUNCE).is_none());
-        assert!(!ctrl.is_dirty());
+        assert!(!ctrl.dirty);
         assert_eq!(PersistedWindowState::load(&path).width, 1500.0);
         assert_eq!(PersistedWindowState::load(&path).height, 900.0);
     }

@@ -145,16 +145,8 @@ impl AppState {
             .map(|e| e.now_utc())
             .unwrap_or_else(Utc::now);
         let auto_submit = auto_submit_trigger.and_then(|trigger| {
-            let armed = match trigger {
-                radar_core::AutoSubmitTrigger::App => resolved.app_apply_auto_submit.value,
-                radar_core::AutoSubmitTrigger::Notification => {
-                    resolved.notification_apply_auto_submit.value
-                }
-                radar_core::AutoSubmitTrigger::Arrival => {
-                    self.apply_policy.auto_submit_mode != radar_core::AutoSubmitMode::Off
-                        && resolved.auto_submit.value
-                }
-            };
+            let armed = resolved
+                .is_trigger_auto_submit_enabled(trigger, self.apply_policy.auto_submit_mode);
             armed.then(|| AiPrefillAutoSubmitContext {
                 trigger,
                 resolved: resolved.clone(),
