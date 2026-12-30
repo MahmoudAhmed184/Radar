@@ -428,3 +428,57 @@ fn settings_export_import_round_trips_apply_rules_and_clears_missing_fks() {
     assert_eq!(imported[0].price_position_pct, Some(60));
     assert_eq!(imported[0].extra_days, Some(3));
 }
+
+#[test]
+fn ai_generate_and_prefill_persists_resolves_and_round_trips_export_import() {
+    let src_dir = TempDir::new().unwrap();
+    let src = DesktopStore::open(src_dir.path().join("src.db")).unwrap();
+    src.set_default_apply_action(ApplyAction::AiGenerateAndPrefill)
+        .unwrap();
+    assert_eq!(
+        src.get_default_apply_action().unwrap(),
+        ApplyAction::AiGenerateAndPrefill
+    );
+    assert_eq!(
+        src.get_sync_state().unwrap().default_apply_action,
+        ApplyAction::AiGenerateAndPrefill
+    );
+
+    let rule = src
+        .create_apply_rule(&ApplyRule {
+            name: "AI Prefill Rust Rule".into(),
+            enabled: true,
+            platforms: vec![Platform::Mostaql],
+            apply_action: Some(ApplyAction::AiGenerateAndPrefill),
+            include_style_examples: Some(true),
+            price_position_pct: Some(65),
+            extra_days: Some(2),
+            ..ApplyRule::default()
+        })
+        .unwrap();
+    let loaded = src.get_apply_rule(rule.id).unwrap().unwrap();
+    assert_eq!(loaded.apply_action, Some(ApplyAction::AiGenerateAndPrefill));
+
+    let json = src.export_settings_json().unwrap();
+    assert!(json.contains("\"ai_generate_and_prefill\""));
+    let parsed = parse_settings_import_json(json.as_bytes()).unwrap();
+    assert_eq!(
+        parsed.default_apply_action,
+        ApplyAction::AiGenerateAndPrefill
+    );
+
+    let dst_dir = TempDir::new().unwrap();
+    let dst = DesktopStore::open(dst_dir.path().join("dst.db")).unwrap();
+    dst.import_settings(&parsed, SettingsImportMode::Replace)
+        .unwrap();
+    assert_eq!(
+        dst.get_default_apply_action().unwrap(),
+        ApplyAction::AiGenerateAndPrefill
+    );
+    let imported = dst.list_apply_rules().unwrap();
+    assert_eq!(imported.len(), 1);
+    assert_eq!(
+        imported[0].apply_action,
+        Some(ApplyAction::AiGenerateAndPrefill)
+    );
+}
