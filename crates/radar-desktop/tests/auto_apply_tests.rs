@@ -651,8 +651,9 @@ async fn ai_arrival_single_audit_no_launch_preamble_block_and_precheck_already_b
             output_text: GOOD_BODY.into(),
         });
         let auth_fetch = Arc::new(MockAuthFetch {
-            html: r#"<html><body><div id="my-bid">لقد قدمت عرضاً على هذا المشروع</div></body></html>"#
-                .into(),
+            html:
+                r#"<html><body><div id="my-bid">لقد قدمت عرضاً على هذا المشروع</div></body></html>"#
+                    .into(),
         });
         // Sanity check parser matches Mostaql already-bid marker.
         let _ = PrefillPagePrecheck::default();
