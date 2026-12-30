@@ -3,6 +3,32 @@
 All notable changes to Radar are recorded in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.8.0] - 2026-12-30
+
+Settings redesign with 25 per-feature tabs and a 4-step Apply Rule wizard, split independent workflow pause switches, Apply Rules, Propose with AI, guarded auto-submit and auto-apply on arrival, optional model score checks, RSS polling fallback, SQLite keyset pagination, and advanced tuning controls.
+
+### Added
+- **Settings redesign & 4-step Apply Rule wizard (`#195`)**:
+  - Reorganized Settings into 25 focused tabs across Marketplaces, Models, Workflow, Connections, and footer sections, with one setting per row and no duplicate controls.
+  - Added a 4-step New Apply Rule wizard (`Basics`, `Match`, `Overrides`, `Review`), inline `Advanced` disclosures inside parent cards, and automatic saving on input changes.
+  - Split `apply_policies.global_paused` into 4 independent pause switches (`job scoring`, `draft regeneration`, `prefill handoff`, `auto-apply on arrival`) migrated safely from existing databases (schema `v43`).
+  - Placed `Detect from connected accounts` solely under `Profile` (`Connected accounts`), moved `Score check` and `Profile` out of `Scoring`, consolidated per-site controls into `Platforms`, and relocated `Updates` to `About`, tracked-job tuning to `Tracked`, search limit to `Inbox`, note auto-save delay to `General`, and logs to `Activity`.
+- **Apply Rules & automation (`#63`, `#165`, `#166`, `#167`)**:
+  - Added ordered Apply Rules with unified `Apply` split button, `Propose with AI` off-UI workflow with inline progress and fallback handling, and notification Prefill (`v40`).
+  - Added opt-in guarded auto-submit on Apply click with bridge v2 selector verification, CAPTCHA guards, and no-replay protection (`v41`).
+  - Added opt-in auto-apply on arrival coordinator with Stage 1 screening gates, Skip blocking, confirmation dialogs, and automation badges (`v42`).
+- **Optional score checks & Inbox performance (`#145`, `#148`, `#96`, `#82`, `#80`, `#81`, `#86`, `#88`)**:
+  - Added optional Decisions API and bridge-based score refinement with privacy gates and rule-only fallback (`v39`).
+  - Backed Inbox counts, tabs, and lists with SQLite keyset pagination and virtual-column covering indexes (`v38`).
+  - Added RSS primary and fallback polling with separate conditional headers (`#82`), Kafiil bounded catch-up and Khamsat 24h freshness gate (`#80`), Mostaql comms confidence classification (`#81`), parsed client details in the Inspector (`#86`), live `PrefillFormLimits` with Mostaql `$25` bid floor (`#88`), and clamped Advanced tuning (`#96`).
+
+### Fixed & Changed
+- Stopped Settings `Search` input from autofocusing or stealing focus on open, tab switch, or inline `Advanced` toggle (`#195`).
+- Removed concept-mockup header badges (`Moved from Scoring`, `Moved from Sources`, `Rules only`, `6 tabs to 1`) and unused tuning reset helpers (`#195`).
+- Handled SSE resync events with chunk read timeouts and TCP keepalive (`#99`), replaced `eventsource-stream` with a BOM-safe parser (`RUSTSEC-2026-0733`), and updated `zbus`/`zvariant` (`RUSTSEC-2026-0740`/`0741`).
+- Enforced single authoritative caps for active projects and style examples, validated bridge port against `0` and `8787`, and added a live-reloading bridge supervisor (`#93`).
+- Ignored non-owner Mostaql profile and portfolio links (`#114`), persisted `request_id` in `update_draft`, and scheduled delayed proposal sync after notification Prefill.
+
 ## [0.7.0] - 2026-12-29
 
 Cross-platform desktop builds (Linux, macOS, Windows on `x86_64` and `aarch64`), cryptographic in-app self-updates backed by a Cloudflare Worker + D1 metadata service, automated signed release pipelines, scheduled backups and corruption recovery, quality scoring badges, client profile enrichment, and Companion extension store packaging.
