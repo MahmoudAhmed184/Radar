@@ -225,6 +225,14 @@ pub struct SettingsExport {
     #[serde(default)]
     pub default_apply_action: ApplyAction,
     #[serde(default)]
+    pub app_apply_action: ApplyAction,
+    #[serde(default)]
+    pub notification_apply_action: ApplyAction,
+    #[serde(default)]
+    pub app_apply_auto_submit: bool,
+    #[serde(default)]
+    pub notification_apply_auto_submit: bool,
+    #[serde(default)]
     pub apply_rules: Vec<ApplyRule>,
     #[serde(default)]
     pub auto_submit_mode: AutoSubmitMode,

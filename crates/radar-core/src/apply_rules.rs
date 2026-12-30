@@ -221,6 +221,10 @@ pub struct ApplyRule {
     #[serde(default)]
     pub apply_action: Option<ApplyAction>,
     #[serde(default)]
+    pub app_apply_action: Option<ApplyAction>,
+    #[serde(default)]
+    pub notification_apply_action: Option<ApplyAction>,
+    #[serde(default)]
     pub default_template_id: Option<i64>,
     #[serde(default)]
     pub persona_id: Option<String>,
@@ -237,6 +241,10 @@ pub struct ApplyRule {
     /// Separate opt-in auto-submit override (`None` = inherit, `Some(true)` = arm, `Some(false)` = force off) (`#166`).
     #[serde(default)]
     pub auto_submit: Option<bool>,
+    #[serde(default)]
+    pub app_apply_auto_submit: Option<bool>,
+    #[serde(default)]
+    pub notification_apply_auto_submit: Option<bool>,
     /// Separate opt-in background arrival auto-apply override (`None` = inherit, `Some(true)` = enable, `Some(false)` = force off) (`#167`).
     #[serde(default)]
     pub auto_apply_on_arrival: Option<bool>,
@@ -262,6 +270,8 @@ impl Default for ApplyRule {
             min_score: None,
             filter_profile_id: None,
             apply_action: None,
+            app_apply_action: None,
+            notification_apply_action: None,
             default_template_id: None,
             persona_id: None,
             system_prompt_id: None,
@@ -270,6 +280,8 @@ impl Default for ApplyRule {
             price_position_pct: None,
             extra_days: None,
             auto_submit: None,
+            app_apply_auto_submit: None,
+            notification_apply_auto_submit: None,
             auto_apply_on_arrival: None,
         }
     }
@@ -366,6 +378,8 @@ pub fn validate_apply_rule(rule: &ApplyRule) -> Result<ApplyRule, String> {
         min_score: rule.min_score,
         filter_profile_id: rule.filter_profile_id.filter(|&id| id > 0),
         apply_action: rule.apply_action,
+        app_apply_action: rule.app_apply_action,
+        notification_apply_action: rule.notification_apply_action,
         default_template_id: rule.default_template_id.filter(|&id| id > 0),
         persona_id,
         system_prompt_id: rule.system_prompt_id.filter(|&id| id > 0),
@@ -374,6 +388,8 @@ pub fn validate_apply_rule(rule: &ApplyRule) -> Result<ApplyRule, String> {
         price_position_pct: rule.price_position_pct,
         extra_days: rule.extra_days,
         auto_submit: rule.auto_submit,
+        app_apply_auto_submit: rule.app_apply_auto_submit,
+        notification_apply_auto_submit: rule.notification_apply_auto_submit,
         auto_apply_on_arrival: rule.auto_apply_on_arrival,
     })
 }
@@ -560,6 +576,10 @@ pub struct MatchedApplyRule {
 #[derive(Debug, Clone, Copy)]
 pub struct ApplyResolutionDefaults<'a> {
     pub default_apply_action: ApplyAction,
+    pub app_apply_action: ApplyAction,
+    pub notification_apply_action: ApplyAction,
+    pub app_apply_auto_submit: bool,
+    pub notification_apply_auto_submit: bool,
     pub auto_submit_mode: AutoSubmitMode,
     pub default_templates: &'a [DefaultTemplate],
     pub personas: &'a [FreelancerPersona],
@@ -579,7 +599,11 @@ pub struct ResolvedApplySettings {
     /// Distinct rules that won at least one effective setting, in priority order.
     pub winning_rules: Vec<MatchedApplyRule>,
     pub apply_action: ResolvedSetting<ApplyAction>,
+    pub app_apply_action: ResolvedSetting<ApplyAction>,
+    pub notification_apply_action: ResolvedSetting<ApplyAction>,
     pub auto_submit: ResolvedSetting<bool>,
+    pub app_apply_auto_submit: ResolvedSetting<bool>,
+    pub notification_apply_auto_submit: ResolvedSetting<bool>,
     pub auto_apply_on_arrival: ResolvedSetting<bool>,
     pub default_template: Option<ResolvedSetting<DefaultTemplate>>,
     pub persona: Option<ResolvedSetting<FreelancerPersona>>,
@@ -643,6 +667,26 @@ impl ResolvedApplySettings {
                 reason,
             }
         })
+    }
+
+    /// Returns whether auto-submit is armed for a direct button click (`App Apply` or
+    /// `Popup Prefill`), before runtime score/cap/quota/content/DOM guardrails execute.
+    pub fn is_button_auto_submit_armed(
+        &self,
+        action: ApplyAction,
+        button_auto_submit: bool,
+        platform: Platform,
+        platform_auto_submit_enabled: bool,
+        prefill_handoff_paused: bool,
+    ) -> bool {
+        !prefill_handoff_paused
+            && button_auto_submit
+            && platform.supports_auto_submit()
+            && platform_auto_submit_enabled
+            && matches!(
+                action,
+                ApplyAction::PrefillTemplate | ApplyAction::AiGenerateAndPrefill
+            )
     }
 
     /// Returns whether auto-submit is armed by policy/platform/rule gating for a fresh Apply click
@@ -808,7 +852,11 @@ pub fn resolve_apply_settings(
 
     let mut matched_rules: Vec<MatchedApplyRule> = Vec::new();
     let mut apply_action: Option<ResolvedSetting<ApplyAction>> = None;
+    let mut app_apply_action: Option<ResolvedSetting<ApplyAction>> = None;
+    let mut notification_apply_action: Option<ResolvedSetting<ApplyAction>> = None;
     let mut auto_submit: Option<ResolvedSetting<bool>> = None;
+    let mut app_apply_auto_submit: Option<ResolvedSetting<bool>> = None;
+    let mut notification_apply_auto_submit: Option<ResolvedSetting<bool>> = None;
     let mut auto_apply_on_arrival: Option<ResolvedSetting<bool>> = None;
     let mut default_template: Option<ResolvedSetting<DefaultTemplate>> = None;
     let mut persona: Option<ResolvedSetting<FreelancerPersona>> = None;
@@ -835,6 +883,24 @@ pub fn resolve_apply_settings(
             && let Some(action) = rule.apply_action
         {
             apply_action = Some(ResolvedSetting {
+                value: action,
+                source: source(),
+            });
+        }
+
+        if app_apply_action.is_none()
+            && let Some(action) = rule.app_apply_action
+        {
+            app_apply_action = Some(ResolvedSetting {
+                value: action,
+                source: source(),
+            });
+        }
+
+        if notification_apply_action.is_none()
+            && let Some(action) = rule.notification_apply_action
+        {
+            notification_apply_action = Some(ResolvedSetting {
                 value: action,
                 source: source(),
             });
@@ -919,6 +985,24 @@ pub fn resolve_apply_settings(
             });
         }
 
+        if app_apply_auto_submit.is_none()
+            && let Some(sub) = rule.app_apply_auto_submit
+        {
+            app_apply_auto_submit = Some(ResolvedSetting {
+                value: sub,
+                source: source(),
+            });
+        }
+
+        if notification_apply_auto_submit.is_none()
+            && let Some(sub) = rule.notification_apply_auto_submit
+        {
+            notification_apply_auto_submit = Some(ResolvedSetting {
+                value: sub,
+                source: source(),
+            });
+        }
+
         if auto_apply_on_arrival.is_none()
             && let Some(arr) = rule.auto_apply_on_arrival
         {
@@ -935,10 +1019,27 @@ pub fn resolve_apply_settings(
         value: defaults.default_apply_action,
         source: ApplySettingSource::GlobalDefault,
     });
+    let app_apply_action = app_apply_action.unwrap_or(ResolvedSetting {
+        value: defaults.app_apply_action,
+        source: ApplySettingSource::GlobalDefault,
+    });
+    let notification_apply_action = notification_apply_action.unwrap_or(ResolvedSetting {
+        value: defaults.notification_apply_action,
+        source: ApplySettingSource::GlobalDefault,
+    });
     let auto_submit = auto_submit.unwrap_or(ResolvedSetting {
         value: defaults.auto_submit_mode == AutoSubmitMode::DefaultOn,
         source: ApplySettingSource::GlobalDefault,
     });
+    let app_apply_auto_submit = app_apply_auto_submit.unwrap_or(ResolvedSetting {
+        value: defaults.app_apply_auto_submit,
+        source: ApplySettingSource::GlobalDefault,
+    });
+    let notification_apply_auto_submit =
+        notification_apply_auto_submit.unwrap_or(ResolvedSetting {
+            value: defaults.notification_apply_auto_submit,
+            source: ApplySettingSource::GlobalDefault,
+        });
     let auto_apply_on_arrival = auto_apply_on_arrival.unwrap_or(ResolvedSetting {
         value: false,
         source: ApplySettingSource::GlobalDefault,
@@ -991,7 +1092,11 @@ pub fn resolve_apply_settings(
     let winning_rules = collect_distinct_rules(
         [
             Some(&apply_action.source),
+            Some(&app_apply_action.source),
+            Some(&notification_apply_action.source),
             Some(&auto_submit.source),
+            Some(&app_apply_auto_submit.source),
+            Some(&notification_apply_auto_submit.source),
             Some(&auto_apply_on_arrival.source),
             default_template.as_ref().map(|r| &r.source),
             persona.as_ref().map(|r| &r.source),
@@ -1009,7 +1114,11 @@ pub fn resolve_apply_settings(
         matched_rules,
         winning_rules,
         apply_action,
+        app_apply_action,
+        notification_apply_action,
         auto_submit,
+        app_apply_auto_submit,
+        notification_apply_auto_submit,
         auto_apply_on_arrival,
         default_template,
         persona,
@@ -1135,6 +1244,10 @@ mod tests {
     ) -> ApplyResolutionDefaults<'a> {
         ApplyResolutionDefaults {
             default_apply_action: ApplyAction::PrefillTemplate,
+            app_apply_action: ApplyAction::PrefillTemplate,
+            notification_apply_action: ApplyAction::PrefillTemplate,
+            app_apply_auto_submit: false,
+            notification_apply_auto_submit: false,
             auto_submit_mode: AutoSubmitMode::Off,
             default_templates,
             personas,

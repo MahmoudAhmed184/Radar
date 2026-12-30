@@ -95,6 +95,87 @@ fn v39_to_v40_migration_creates_apply_rules_and_default_apply_action_with_fks_on
 }
 
 #[test]
+fn v43_to_v44_migration_seeds_per_button_defaults_and_persists_rule_overrides() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("v43.db");
+    let store = DesktopStore::open(&db_path).unwrap();
+    drop(store);
+
+    // Simulate a v43 database where default_apply_action was set to AiGenerateAndPrefill.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "UPDATE sync_state SET default_apply_action = 'ai_generate_and_prefill' WHERE id = 1;
+             ALTER TABLE sync_state DROP COLUMN app_apply_action;
+             ALTER TABLE sync_state DROP COLUMN notification_apply_action;
+             ALTER TABLE sync_state DROP COLUMN app_apply_auto_submit;
+             ALTER TABLE sync_state DROP COLUMN notification_apply_auto_submit;
+             ALTER TABLE apply_rules DROP COLUMN app_apply_action;
+             ALTER TABLE apply_rules DROP COLUMN notification_apply_action;
+             ALTER TABLE apply_rules DROP COLUMN app_apply_auto_submit;
+             ALTER TABLE apply_rules DROP COLUMN notification_apply_auto_submit;
+             PRAGMA user_version = 43;",
+        )
+        .unwrap();
+    }
+
+    let reopened = DesktopStore::open(&db_path).unwrap();
+    assert_eq!(
+        reopened.get_default_apply_action().unwrap(),
+        ApplyAction::AiGenerateAndPrefill
+    );
+    assert_eq!(
+        reopened.get_app_apply_action().unwrap(),
+        ApplyAction::AiGenerateAndPrefill
+    );
+    assert_eq!(
+        reopened.get_notification_apply_action().unwrap(),
+        ApplyAction::AiGenerateAndPrefill
+    );
+    assert!(!reopened.get_app_apply_auto_submit().unwrap());
+    assert!(!reopened.get_notification_apply_auto_submit().unwrap());
+
+    reopened
+        .set_app_apply_action(ApplyAction::OpenPropose)
+        .unwrap();
+    reopened.set_app_apply_auto_submit(true).unwrap();
+    reopened
+        .set_notification_apply_action(ApplyAction::PrefillTemplate)
+        .unwrap();
+    reopened.set_notification_apply_auto_submit(false).unwrap();
+
+    let rule = reopened
+        .create_apply_rule(&ApplyRule {
+            name: "Per-button overrides".into(),
+            enabled: true,
+            app_apply_action: Some(ApplyAction::PrefillTemplate),
+            notification_apply_action: Some(ApplyAction::OpenPropose),
+            app_apply_auto_submit: Some(false),
+            notification_apply_auto_submit: Some(true),
+            ..ApplyRule::default()
+        })
+        .unwrap();
+    let loaded = reopened.get_apply_rule(rule.id).unwrap().unwrap();
+    assert_eq!(loaded.app_apply_action, Some(ApplyAction::PrefillTemplate));
+    assert_eq!(
+        loaded.notification_apply_action,
+        Some(ApplyAction::OpenPropose)
+    );
+    assert_eq!(loaded.app_apply_auto_submit, Some(false));
+    assert_eq!(loaded.notification_apply_auto_submit, Some(true));
+
+    let json = reopened.export_settings_json().unwrap();
+    let parsed = parse_settings_import_json(json.as_bytes()).unwrap();
+    assert_eq!(parsed.app_apply_action, ApplyAction::OpenPropose);
+    assert!(parsed.app_apply_auto_submit);
+    assert_eq!(
+        parsed.notification_apply_action,
+        ApplyAction::PrefillTemplate
+    );
+    assert!(!parsed.notification_apply_auto_submit);
+}
+
+#[test]
 fn atomic_sort_order_swap_and_tie_breaking_move_up_down() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("reorder.db");

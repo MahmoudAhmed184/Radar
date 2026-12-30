@@ -202,7 +202,7 @@ pub(crate) fn ensure_column(
     table: &str,
     col: &str,
     alter_sql: &str,
-) -> Result<(), StorageError> {
+) -> Result<bool, StorageError> {
     use rusqlite::Result as SqlResult;
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let cols = stmt
@@ -210,8 +210,9 @@ pub(crate) fn ensure_column(
         .collect::<SqlResult<Vec<_>>>()?;
     if !cols.iter().any(|c| c == col) {
         conn.execute(alter_sql, [])?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Ensures a virtual/stored generated column exists on `table` using `PRAGMA table_xinfo`

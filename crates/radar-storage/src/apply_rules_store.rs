@@ -24,7 +24,8 @@ const APPLY_RULE_SELECT_COLS: &str =
      project_type_filter, include_keywords_json, include_mode, exclude_keywords_json,
      language, min_budget, max_budget, max_offers, min_score, filter_profile_id,
      apply_action, default_template_id, persona_id, system_prompt_id, prompt_template_id,
-     include_style_examples, price_position_pct, extra_days, auto_submit, auto_apply_on_arrival";
+     include_style_examples, price_position_pct, extra_days, auto_submit, auto_apply_on_arrival,
+     app_apply_action, notification_apply_action, app_apply_auto_submit, notification_apply_auto_submit";
 
 fn row_to_apply_rule(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApplyRule> {
     let platforms_json: String = r.get(4)?;
@@ -42,6 +43,10 @@ fn row_to_apply_rule(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApplyRule> {
     let extra_days_raw: Option<i64> = r.get(23)?;
     let auto_submit_raw: Option<i64> = r.get(24)?;
     let auto_apply_raw: Option<i64> = r.get(25)?;
+    let app_action_raw: Option<String> = r.get(26)?;
+    let notif_action_raw: Option<String> = r.get(27)?;
+    let app_auto_submit_raw: Option<i64> = r.get(28)?;
+    let notif_auto_submit_raw: Option<i64> = r.get(29)?;
 
     Ok(ApplyRule {
         id: r.get(0)?,
@@ -61,6 +66,8 @@ fn row_to_apply_rule(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApplyRule> {
         min_score: min_score_raw.and_then(|v| u8::try_from(v.clamp(0, 100)).ok()),
         filter_profile_id: r.get(15)?,
         apply_action: action_raw.and_then(|s| ApplyAction::from_str(&s).ok()),
+        app_apply_action: app_action_raw.and_then(|s| ApplyAction::from_str(&s).ok()),
+        notification_apply_action: notif_action_raw.and_then(|s| ApplyAction::from_str(&s).ok()),
         default_template_id: r.get(17)?,
         persona_id: r.get(18)?,
         system_prompt_id: r.get(19)?,
@@ -72,6 +79,8 @@ fn row_to_apply_rule(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApplyRule> {
         extra_days: extra_days_raw
             .and_then(|v| u16::try_from(v.clamp(0, i64::from(radar_core::EXTRA_DAYS_MAX))).ok()),
         auto_submit: auto_submit_raw.map(|v| v != 0),
+        app_apply_auto_submit: app_auto_submit_raw.map(|v| v != 0),
+        notification_apply_auto_submit: notif_auto_submit_raw.map(|v| v != 0),
         auto_apply_on_arrival: auto_apply_raw.map(|v| v != 0),
     })
 }
@@ -234,6 +243,90 @@ pub(crate) fn migrate_v41_to_v42(conn: &mut Connection) -> Result<(), StorageErr
     Ok(())
 }
 
+/// Additive `v43 -> v44` migration:
+/// - Adds separate App Apply button and Notification Prefill button defaults + auto-submit
+///   toggles to `sync_state` (keeping `default_apply_action` intact and seeding the two new
+///   action columns from it on upgrade).
+/// - Adds separate per-button action and auto-submit override columns (`NULL` = inherit) to
+///   `apply_rules`.
+pub(crate) fn migrate_v43_to_v44(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 44 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+
+    if table_exists(&tx, "sync_state")? {
+        let added_app = ensure_column(
+            &tx,
+            "sync_state",
+            "app_apply_action",
+            "ALTER TABLE sync_state ADD COLUMN app_apply_action TEXT NOT NULL DEFAULT 'prefill_template'",
+        )?;
+        let added_notif = ensure_column(
+            &tx,
+            "sync_state",
+            "notification_apply_action",
+            "ALTER TABLE sync_state ADD COLUMN notification_apply_action TEXT NOT NULL DEFAULT 'prefill_template'",
+        )?;
+        ensure_column(
+            &tx,
+            "sync_state",
+            "app_apply_auto_submit",
+            "ALTER TABLE sync_state ADD COLUMN app_apply_auto_submit INTEGER NOT NULL DEFAULT 0 CHECK (app_apply_auto_submit IN (0, 1))",
+        )?;
+        ensure_column(
+            &tx,
+            "sync_state",
+            "notification_apply_auto_submit",
+            "ALTER TABLE sync_state ADD COLUMN notification_apply_auto_submit INTEGER NOT NULL DEFAULT 0 CHECK (notification_apply_auto_submit IN (0, 1))",
+        )?;
+        if added_app {
+            tx.execute(
+                "UPDATE sync_state SET app_apply_action = default_apply_action WHERE id = 1",
+                [],
+            )?;
+        }
+        if added_notif {
+            tx.execute(
+                "UPDATE sync_state SET notification_apply_action = default_apply_action WHERE id = 1",
+                [],
+            )?;
+        }
+    }
+
+    if table_exists(&tx, "apply_rules")? {
+        ensure_column(
+            &tx,
+            "apply_rules",
+            "app_apply_action",
+            "ALTER TABLE apply_rules ADD COLUMN app_apply_action TEXT",
+        )?;
+        ensure_column(
+            &tx,
+            "apply_rules",
+            "notification_apply_action",
+            "ALTER TABLE apply_rules ADD COLUMN notification_apply_action TEXT",
+        )?;
+        ensure_column(
+            &tx,
+            "apply_rules",
+            "app_apply_auto_submit",
+            "ALTER TABLE apply_rules ADD COLUMN app_apply_auto_submit INTEGER CHECK (app_apply_auto_submit IS NULL OR app_apply_auto_submit IN (0, 1))",
+        )?;
+        ensure_column(
+            &tx,
+            "apply_rules",
+            "notification_apply_auto_submit",
+            "ALTER TABLE apply_rules ADD COLUMN notification_apply_auto_submit INTEGER CHECK (notification_apply_auto_submit IS NULL OR notification_apply_auto_submit IN (0, 1))",
+        )?;
+    }
+
+    tx.pragma_update(None, "user_version", 44_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
 pub(crate) fn list_apply_rules_conn(conn: &Connection) -> Result<Vec<ApplyRule>, StorageError> {
     let sql =
         format!("SELECT {APPLY_RULE_SELECT_COLS} FROM apply_rules ORDER BY sort_order ASC, id ASC");
@@ -360,16 +453,20 @@ pub(crate) fn insert_apply_rule_for_import_conn(
                 name, enabled, sort_order, platforms_json, categories_json,
                 project_type_filter, include_keywords_json, include_mode, exclude_keywords_json,
                 language, min_budget, max_budget, max_offers, min_score, filter_profile_id,
-                apply_action, default_template_id, persona_id, system_prompt_id, prompt_template_id,
-                include_style_examples, price_position_pct, extra_days, auto_submit,
+                apply_action, app_apply_action, notification_apply_action,
+                default_template_id, persona_id, system_prompt_id, prompt_template_id,
+                include_style_examples, price_position_pct, extra_days,
+                auto_submit, app_apply_auto_submit, notification_apply_auto_submit,
                 auto_apply_on_arrival, created_at, updated_at
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8, ?9,
                 ?10, ?11, ?12, ?13, ?14, ?15,
-                ?16, ?17, ?18, ?19, ?20,
-                ?21, ?22, ?23, ?24,
-                ?25, ?26, ?26
+                ?16, ?17, ?18,
+                ?19, ?20, ?21, ?22,
+                ?23, ?24, ?25,
+                ?26, ?27, ?28,
+                ?29, ?30, ?30
              )",
             params![
                 clean.name,
@@ -388,6 +485,8 @@ pub(crate) fn insert_apply_rule_for_import_conn(
                 clean.min_score.map(i64::from),
                 clean.filter_profile_id,
                 clean.apply_action.map(ApplyAction::as_str),
+                clean.app_apply_action.map(ApplyAction::as_str),
+                clean.notification_apply_action.map(ApplyAction::as_str),
                 clean.default_template_id,
                 clean.persona_id,
                 clean.system_prompt_id,
@@ -396,6 +495,8 @@ pub(crate) fn insert_apply_rule_for_import_conn(
                 clean.price_position_pct.map(i64::from),
                 clean.extra_days.map(i64::from),
                 clean.auto_submit.map(i64::from),
+                clean.app_apply_auto_submit.map(i64::from),
+                clean.notification_apply_auto_submit.map(i64::from),
                 clean.auto_apply_on_arrival.map(i64::from),
                 now,
             ],
@@ -418,11 +519,13 @@ pub(crate) fn update_apply_rule_for_import_conn(
             include_keywords_json = ?7, include_mode = ?8, exclude_keywords_json = ?9,
             language = ?10, min_budget = ?11, max_budget = ?12, max_offers = ?13,
             min_score = ?14, filter_profile_id = ?15,
-            apply_action = ?16, default_template_id = ?17, persona_id = ?18,
-            system_prompt_id = ?19, prompt_template_id = ?20,
-            include_style_examples = ?21, price_position_pct = ?22, extra_days = ?23,
-            auto_submit = ?24, auto_apply_on_arrival = ?25, updated_at = ?26
-         WHERE id = ?27",
+            apply_action = ?16, app_apply_action = ?17, notification_apply_action = ?18,
+            default_template_id = ?19, persona_id = ?20,
+            system_prompt_id = ?21, prompt_template_id = ?22,
+            include_style_examples = ?23, price_position_pct = ?24, extra_days = ?25,
+            auto_submit = ?26, app_apply_auto_submit = ?27, notification_apply_auto_submit = ?28,
+            auto_apply_on_arrival = ?29, updated_at = ?30
+         WHERE id = ?31",
         params![
             clean.name,
             clean.enabled as i64,
@@ -440,6 +543,8 @@ pub(crate) fn update_apply_rule_for_import_conn(
             clean.min_score.map(i64::from),
             clean.filter_profile_id,
             clean.apply_action.map(ApplyAction::as_str),
+            clean.app_apply_action.map(ApplyAction::as_str),
+            clean.notification_apply_action.map(ApplyAction::as_str),
             clean.default_template_id,
             clean.persona_id,
             clean.system_prompt_id,
@@ -448,6 +553,8 @@ pub(crate) fn update_apply_rule_for_import_conn(
             clean.price_position_pct.map(i64::from),
             clean.extra_days.map(i64::from),
             clean.auto_submit.map(i64::from),
+            clean.app_apply_auto_submit.map(i64::from),
+            clean.notification_apply_auto_submit.map(i64::from),
             clean.auto_apply_on_arrival.map(i64::from),
             now,
             clean.id,
@@ -555,16 +662,20 @@ impl DesktopStore {
                 name, enabled, sort_order, platforms_json, categories_json,
                 project_type_filter, include_keywords_json, include_mode, exclude_keywords_json,
                 language, min_budget, max_budget, max_offers, min_score, filter_profile_id,
-                apply_action, default_template_id, persona_id, system_prompt_id, prompt_template_id,
-                include_style_examples, price_position_pct, extra_days, auto_submit,
+                apply_action, app_apply_action, notification_apply_action,
+                default_template_id, persona_id, system_prompt_id, prompt_template_id,
+                include_style_examples, price_position_pct, extra_days,
+                auto_submit, app_apply_auto_submit, notification_apply_auto_submit,
                 auto_apply_on_arrival, created_at, updated_at
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8, ?9,
                 ?10, ?11, ?12, ?13, ?14, ?15,
-                ?16, ?17, ?18, ?19, ?20,
-                ?21, ?22, ?23, ?24,
-                ?25, ?26, ?26
+                ?16, ?17, ?18,
+                ?19, ?20, ?21, ?22,
+                ?23, ?24, ?25,
+                ?26, ?27, ?28,
+                ?29, ?30, ?30
              )",
             params![
                 clean.name,
@@ -583,6 +694,8 @@ impl DesktopStore {
                 clean.min_score.map(i64::from),
                 clean.filter_profile_id,
                 clean.apply_action.map(ApplyAction::as_str),
+                clean.app_apply_action.map(ApplyAction::as_str),
+                clean.notification_apply_action.map(ApplyAction::as_str),
                 clean.default_template_id,
                 clean.persona_id,
                 clean.system_prompt_id,
@@ -591,6 +704,8 @@ impl DesktopStore {
                 clean.price_position_pct.map(i64::from),
                 clean.extra_days.map(i64::from),
                 clean.auto_submit.map(i64::from),
+                clean.app_apply_auto_submit.map(i64::from),
+                clean.notification_apply_auto_submit.map(i64::from),
                 clean.auto_apply_on_arrival.map(i64::from),
                 now,
             ],
@@ -614,11 +729,13 @@ impl DesktopStore {
                 include_keywords_json = ?7, include_mode = ?8, exclude_keywords_json = ?9,
                 language = ?10, min_budget = ?11, max_budget = ?12, max_offers = ?13,
                 min_score = ?14, filter_profile_id = ?15,
-                apply_action = ?16, default_template_id = ?17, persona_id = ?18,
-                system_prompt_id = ?19, prompt_template_id = ?20,
-                include_style_examples = ?21, price_position_pct = ?22, extra_days = ?23,
-                auto_submit = ?24, auto_apply_on_arrival = ?25, updated_at = ?26
-             WHERE id = ?27",
+                apply_action = ?16, app_apply_action = ?17, notification_apply_action = ?18,
+                default_template_id = ?19, persona_id = ?20,
+                system_prompt_id = ?21, prompt_template_id = ?22,
+                include_style_examples = ?23, price_position_pct = ?24, extra_days = ?25,
+                auto_submit = ?26, app_apply_auto_submit = ?27, notification_apply_auto_submit = ?28,
+                auto_apply_on_arrival = ?29, updated_at = ?30
+             WHERE id = ?31",
             params![
                 clean.name,
                 clean.enabled as i64,
@@ -636,6 +753,8 @@ impl DesktopStore {
                 clean.min_score.map(i64::from),
                 clean.filter_profile_id,
                 clean.apply_action.map(ApplyAction::as_str),
+                clean.app_apply_action.map(ApplyAction::as_str),
+                clean.notification_apply_action.map(ApplyAction::as_str),
                 clean.default_template_id,
                 clean.persona_id,
                 clean.system_prompt_id,
@@ -644,6 +763,8 @@ impl DesktopStore {
                 clean.price_position_pct.map(i64::from),
                 clean.extra_days.map(i64::from),
                 clean.auto_submit.map(i64::from),
+                clean.app_apply_auto_submit.map(i64::from),
+                clean.notification_apply_auto_submit.map(i64::from),
                 clean.auto_apply_on_arrival.map(i64::from),
                 now,
                 clean.id,
@@ -751,6 +872,10 @@ impl DesktopStore {
         let ctx = ApplyRuleMatchContext::from_job(&job.job, latest_score, &job.matched_profile_ids);
         let defaults = ApplyResolutionDefaults {
             default_apply_action: sync.default_apply_action,
+            app_apply_action: sync.app_apply_action,
+            notification_apply_action: sync.notification_apply_action,
+            app_apply_auto_submit: sync.app_apply_auto_submit,
+            notification_apply_auto_submit: sync.notification_apply_auto_submit,
             auto_submit_mode: apply_policy.auto_submit_mode,
             default_templates: &default_templates,
             personas: &personas,

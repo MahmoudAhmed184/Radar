@@ -793,7 +793,7 @@ fn migrate_v42_to_v43_maps_global_paused_to_all_four_flags_and_drops_legacy_colu
         let ver: i64 = check
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 43);
+        assert_eq!(ver, radar_storage::CURRENT_DESKTOP_SCHEMA_VERSION);
         let cols: Vec<String> = {
             let mut stmt = check.prepare("PRAGMA table_info(apply_policies)").unwrap();
             stmt.query_map([], |r| r.get::<_, String>(1))

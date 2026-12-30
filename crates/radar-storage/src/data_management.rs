@@ -1226,6 +1226,10 @@ impl DesktopStore {
             update_auto_check: sync.update_auto_check,
             tuning: sync.tuning.clamped(),
             default_apply_action: sync.default_apply_action,
+            app_apply_action: sync.app_apply_action,
+            notification_apply_action: sync.notification_apply_action,
+            app_apply_auto_submit: sync.app_apply_auto_submit,
+            notification_apply_auto_submit: sync.notification_apply_auto_submit,
             apply_rules,
             auto_submit_mode: apply_policy.auto_submit_mode,
             auto_submit_min_score: apply_policy.auto_submit_min_score,
@@ -1345,7 +1349,11 @@ impl DesktopStore {
                  update_channel = ?29,
                  update_auto_check = ?30,
                  tuning_json = ?31,
-                 default_apply_action = ?32
+                 default_apply_action = ?32,
+                 app_apply_action = ?33,
+                 notification_apply_action = ?34,
+                 app_apply_auto_submit = ?35,
+                 notification_apply_auto_submit = ?36
              WHERE id = 1",
             params![
                 export.theme_mode.as_str(),
@@ -1380,6 +1388,10 @@ impl DesktopStore {
                 export.update_auto_check as i64,
                 tuning_json,
                 export.default_apply_action.as_str(),
+                export.app_apply_action.as_str(),
+                export.notification_apply_action.as_str(),
+                export.app_apply_auto_submit as i64,
+                export.notification_apply_auto_submit as i64,
             ],
         )?;
         let d = export.drafting_model_config.normalized();

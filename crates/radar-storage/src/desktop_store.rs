@@ -151,6 +151,10 @@ pub struct SyncState {
     pub update_server_url: String,
     pub tuning: TuningSettings,
     pub default_apply_action: ApplyAction,
+    pub app_apply_action: ApplyAction,
+    pub notification_apply_action: ApplyAction,
+    pub app_apply_auto_submit: bool,
+    pub notification_apply_auto_submit: bool,
 }
 
 impl SyncState {
@@ -399,7 +403,7 @@ const FTS_BACKFILL_BATCH_SIZE: usize = 200;
 
 /// Latest desktop SQLite `PRAGMA user_version`. Keep in sync with the highest migration in
 /// `DesktopStore::init_connection` so existing databases always run newly added migrations.
-pub const CURRENT_DESKTOP_SCHEMA_VERSION: i64 = 43;
+pub const CURRENT_DESKTOP_SCHEMA_VERSION: i64 = 44;
 
 /// Local desktop SQLite (WAL mode) repository mirroring synced/fallback jobs,
 /// filter profiles, quiet hours, local fallback config, and v2 drafting tables:
@@ -716,6 +720,7 @@ impl DesktopStore {
         crate::apply_rules_store::migrate_v40_to_v41(&mut conn)?;
         crate::apply_rules_store::migrate_v41_to_v42(&mut conn)?;
         crate::scoring_store::migrate_v42_to_v43(&mut conn)?;
+        crate::apply_rules_store::migrate_v43_to_v44(&mut conn)?;
         crate::analytics::normalize_job_timestamps(&mut conn)?;
         conn.execute_batch("PRAGMA optimize=0x10002;")
             .map_err(|e| map_sqlite_err(path, e))?;
@@ -1707,6 +1712,82 @@ impl DesktopStore {
         conn.execute(
             "UPDATE sync_state SET default_apply_action = ?1 WHERE id = 1",
             params![action.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_app_apply_action(&self) -> Result<ApplyAction, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let raw: String = conn.query_row(
+            "SELECT app_apply_action FROM sync_state WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(ApplyAction::from_str(&raw).unwrap_or(ApplyAction::PrefillTemplate))
+    }
+
+    pub fn set_app_apply_action(&self, action: ApplyAction) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET app_apply_action = ?1 WHERE id = 1",
+            params![action.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_notification_apply_action(&self) -> Result<ApplyAction, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let raw: String = conn.query_row(
+            "SELECT notification_apply_action FROM sync_state WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(ApplyAction::from_str(&raw).unwrap_or(ApplyAction::PrefillTemplate))
+    }
+
+    pub fn set_notification_apply_action(&self, action: ApplyAction) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET notification_apply_action = ?1 WHERE id = 1",
+            params![action.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_app_apply_auto_submit(&self) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let raw: i64 = conn.query_row(
+            "SELECT app_apply_auto_submit FROM sync_state WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(raw != 0)
+    }
+
+    pub fn set_app_apply_auto_submit(&self, enabled: bool) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET app_apply_auto_submit = ?1 WHERE id = 1",
+            params![enabled as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_notification_apply_auto_submit(&self) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let raw: i64 = conn.query_row(
+            "SELECT notification_apply_auto_submit FROM sync_state WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(raw != 0)
+    }
+
+    pub fn set_notification_apply_auto_submit(&self, enabled: bool) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET notification_apply_auto_submit = ?1 WHERE id = 1",
+            params![enabled as i64],
         )?;
         Ok(())
     }
@@ -3722,7 +3803,8 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
                 auto_backup_enabled, backup_cadence, backup_retention_count,
                 backup_dir, last_auto_backup_at,
                 update_channel, update_auto_check, update_server_url, tuning_json,
-                default_apply_action
+                default_apply_action, app_apply_action, notification_apply_action,
+                app_apply_auto_submit, notification_apply_auto_submit
          FROM sync_state WHERE id = 1",
     )?;
     stmt.query_row([], |r| {
@@ -3753,6 +3835,10 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
         let update_server_url_raw: String = r.get(42)?;
         let tuning_json: String = r.get(43)?;
         let default_apply_action_raw = crate::col_str(r, 44)?;
+        let app_apply_action_raw = crate::col_str(r, 45)?;
+        let notification_apply_action_raw = crate::col_str(r, 46)?;
+        let app_apply_auto_submit = r.get::<_, i64>(47)? != 0;
+        let notification_apply_auto_submit = r.get::<_, i64>(48)? != 0;
         let tuning = TuningSettings::from_json_clamped(&tuning_json);
         let (readiness_secs, process_secs) = clamp_moli_timeouts(
             u64::try_from(readiness_raw).unwrap_or(DEFAULT_MOLI_READINESS_TIMEOUT_SECS),
@@ -3835,6 +3921,12 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
             tuning,
             default_apply_action: ApplyAction::from_str(default_apply_action_raw)
                 .unwrap_or(ApplyAction::PrefillTemplate),
+            app_apply_action: ApplyAction::from_str(app_apply_action_raw)
+                .unwrap_or(ApplyAction::PrefillTemplate),
+            notification_apply_action: ApplyAction::from_str(notification_apply_action_raw)
+                .unwrap_or(ApplyAction::PrefillTemplate),
+            app_apply_auto_submit,
+            notification_apply_auto_submit,
         })
     })
     .map_err(StorageError::from)
