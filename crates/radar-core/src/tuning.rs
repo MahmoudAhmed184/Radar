@@ -301,27 +301,6 @@ impl ServerTuning {
         u64::from(self.clamped().tracked_slow_poll_max_mins).saturating_mul(60)
     }
 
-    /// Resets discovery polling and coverage-gap settings to defaults.
-    pub fn reset_discovery(&mut self) {
-        self.discovery_poll_min_secs = DEFAULT_DISCOVERY_POLL_MIN_SECS;
-        self.discovery_poll_max_secs = DEFAULT_DISCOVERY_POLL_MAX_SECS;
-        self.coverage_gap_outage_mins = DEFAULT_COVERAGE_GAP_OUTAGE_MINS;
-        self.coverage_gap_min_listings = DEFAULT_COVERAGE_GAP_MIN_LISTINGS;
-    }
-
-    /// Resets tracked-project caps, intervals, age limits, and manual check cooldown to defaults.
-    pub fn reset_tracking(&mut self) {
-        self.tracked_warning_cap = DEFAULT_TRACKED_WARNING_CAP;
-        self.tracked_active_cap = DEFAULT_TRACKED_ACTIVE_CAP;
-        self.tracked_active_poll_min_mins = DEFAULT_TRACKED_ACTIVE_POLL_MIN_MINS;
-        self.tracked_active_poll_max_mins = DEFAULT_TRACKED_ACTIVE_POLL_MAX_MINS;
-        self.tracked_slow_poll_min_mins = DEFAULT_TRACKED_SLOW_POLL_MIN_MINS;
-        self.tracked_slow_poll_max_mins = DEFAULT_TRACKED_SLOW_POLL_MAX_MINS;
-        self.tracked_inactivity_days = DEFAULT_TRACKED_INACTIVITY_DAYS;
-        self.tracked_max_age_days = DEFAULT_TRACKED_MAX_AGE_DAYS;
-        self.tracked_manual_check_cooldown_secs = DEFAULT_TRACKED_MANUAL_CHECK_COOLDOWN_SECS;
-    }
-
     /// Parses JSON into a clamped `ServerTuning`, falling back to defaults if invalid.
     pub fn from_json_clamped(raw: &str) -> Self {
         serde_json::from_str::<Self>(raw)
@@ -421,31 +400,6 @@ impl TuningSettings {
 
     pub fn note_autosave_debounce_secs(&self) -> f64 {
         self.clamped().note_autosave_debounce_ms as f64 / 1000.0
-    }
-
-    pub fn reset_providers(&mut self) {
-        self.gemini_http_timeout_secs = DEFAULT_GEMINI_HTTP_TIMEOUT_SECS;
-    }
-
-    pub fn reset_bridge(&mut self) {
-        self.bridge_prompt_max_chars = DEFAULT_BRIDGE_PROMPT_MAX_CHARS;
-    }
-
-    pub fn reset_proposal_sync(&mut self) {
-        self.mostaql_bids_max_pages = DEFAULT_MOSTAQL_BIDS_MAX_PAGES;
-        self.nafezly_offers_max_pages = DEFAULT_NAFEZLY_OFFERS_MAX_PAGES;
-        self.kafiil_bids_max_pages = DEFAULT_KAFIIL_BIDS_MAX_PAGES;
-        self.khamsat_max_candidate_requests = DEFAULT_KHAMSAT_MAX_CANDIDATE_REQUESTS;
-    }
-
-    pub fn reset_drafting(&mut self) {
-        self.proposal_linter_min_chars = DEFAULT_PROPOSAL_LINTER_MIN_CHARS;
-    }
-
-    pub fn reset_appearance(&mut self) {
-        self.note_autosave_debounce_ms = DEFAULT_NOTE_AUTOSAVE_DEBOUNCE_MS;
-        self.toast_duration_secs = DEFAULT_TOAST_DURATION_SECS;
-        self.search_result_limit = DEFAULT_SEARCH_RESULT_LIMIT;
     }
 
     /// Parses JSON into a clamped `TuningSettings`, falling back to defaults if invalid.
@@ -596,7 +550,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_and_legacy_json_defaults_and_resets_are_scoped() {
+    fn partial_and_legacy_json_defaults_clamp_properly() {
         let legacy_cfg: ServerConfig = serde_json::from_str(
             r#"{"window_start_eet":"09:00","window_end_eet":"21:00","global_paused":false,"enabled_platforms":["mostaql"]}"#,
         )
@@ -610,38 +564,6 @@ mod tests {
         assert_eq!(partial.server.discovery_poll_max_secs, 45);
         assert!((partial.toast_duration_secs - 1.0).abs() < 1e-9);
         assert_eq!(partial.search_result_limit, 500);
-
-        let mut custom = TuningSettings {
-            server: ServerTuning {
-                discovery_poll_min_secs: 50,
-                tracked_active_cap: 12,
-                ..ServerTuning::default()
-            },
-            gemini_http_timeout_secs: 90,
-            bridge_prompt_max_chars: 12_000,
-            mostaql_bids_max_pages: 5,
-            proposal_linter_min_chars: 100,
-            search_result_limit: 200,
-            ..TuningSettings::default()
-        };
-        custom.server.reset_discovery();
-        assert_eq!(custom.server.discovery_poll_min_secs, 30);
-        assert_eq!(custom.server.tracked_active_cap, 12);
-        custom.server.reset_tracking();
-        assert_eq!(custom.server.tracked_active_cap, 25);
-        custom.reset_providers();
-        assert_eq!(custom.gemini_http_timeout_secs, 45);
-        assert_eq!(custom.bridge_prompt_max_chars, 12_000);
-        custom.reset_bridge();
-        assert_eq!(custom.bridge_prompt_max_chars, 20_000);
-        assert_eq!(custom.mostaql_bids_max_pages, 5);
-        custom.reset_proposal_sync();
-        assert_eq!(custom.mostaql_bids_max_pages, 20);
-        custom.reset_drafting();
-        assert_eq!(custom.proposal_linter_min_chars, 40);
-        assert_eq!(custom.search_result_limit, 200);
-        custom.reset_appearance();
-        assert_eq!(custom.search_result_limit, 500);
     }
 
     #[tokio::test]
