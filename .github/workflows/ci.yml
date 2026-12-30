@@ -428,6 +428,7 @@ jobs:
             settings-bridge settings-drafting settings-drafting-api
             settings-estimates settings-estimates-api settings-estimates-bridge
             settings-scoring settings-apply-rules settings-apply-rules-light
+            auto-apply-risk-confirm
             apply-rule-editor apply-rule-editor-light
             apply-menu-ai-prefill ai-prefill-progress ai-prefill-progress-light
             ai-prefill-fallback-toast

@@ -47,6 +47,7 @@ pub struct ApplyRuleEditorState {
     pub price_position_pct: TextEdit,
     pub extra_days: TextEdit,
     pub auto_submit: Option<bool>,
+    pub auto_apply_on_arrival: Option<bool>,
     pub error: Option<String>,
 }
 
@@ -106,6 +107,7 @@ impl ApplyRuleEditorState {
             ),
             extra_days: TextEdit::new(rule.extra_days.map(|v| v.to_string()).unwrap_or_default()),
             auto_submit: rule.auto_submit,
+            auto_apply_on_arrival: rule.auto_apply_on_arrival,
             error: None,
         }
     }
@@ -190,6 +192,7 @@ impl ApplyRuleEditorState {
             )?,
             extra_days: parse_opt_u16(&self.extra_days.text, "Extra days", EXTRA_DAYS_MAX)?,
             auto_submit: self.auto_submit,
+            auto_apply_on_arrival: self.auto_apply_on_arrival,
         };
         validate_apply_rule(&candidate)
     }
@@ -335,6 +338,13 @@ fn summarize_overrides(rule: &ApplyRule, s: &AppState) -> String {
             "Auto-submit: On".to_string()
         } else {
             "Auto-submit: Off".to_string()
+        });
+    }
+    if let Some(arr) = rule.auto_apply_on_arrival {
+        parts.push(if arr {
+            "Auto-apply on arrival: On".to_string()
+        } else {
+            "Auto-apply on arrival: Off".to_string()
         });
     }
     if parts.is_empty() {
@@ -738,6 +748,17 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                     &resolved.extra_days.source,
                     k,
                 ),
+                preview_row(
+                    "ar-prev-auto-apply",
+                    "Auto-apply on arrival",
+                    if resolved.auto_apply_on_arrival.value {
+                        "On".to_string()
+                    } else {
+                        "Off".to_string()
+                    },
+                    &resolved.auto_apply_on_arrival.source,
+                    k,
+                ),
             ],
         )
     } else {
@@ -793,9 +814,9 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             k,
         ),
         setting_row(
-            "Minimum score for auto-submit",
+            "Minimum score for automation",
             Some(
-                "Optional 0–100 threshold required before clicking Submit (blank = no minimum). Computes static score inline if missing.",
+                "Optional 0–100 threshold required before arrival auto-apply starts or auto-submit clicks Submit (blank = no minimum). Computes static score inline if missing.",
             ),
             row()
                 .gap(8.0)
@@ -855,14 +876,101 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 
     let auto_submit_card = group_card(k, auto_submit_rows).key("settings-auto-submit-card");
 
+    let quiet_desc = if s.quiet_hours.enabled {
+        format!(
+            "Skip arriving jobs during quiet hours ({}–{} Cairo time).",
+            s.quiet_hours.start_eet, s.quiet_hours.end_eet
+        )
+    } else {
+        "Skip arriving jobs during configured quiet hours (currently disabled in General)."
+            .to_string()
+    };
+    let cooldown_desc = format!(
+        "Runs one job at a time per platform with {}s cooldown spacing (edit in Settings → Scoring).",
+        s.apply_policy.cooldown_base_secs
+    );
+    let mut auto_apply_rows: Vec<El> = vec![
+        row()
+            .key("auto-apply-risk-warning")
+            .w_full()
+            .px(16.0)
+            .py(11.0)
+            .gap(8.0)
+            .center_y()
+            .fill(k.alpha(
+                crate::ui::theme::warning_color(k),
+                if k.dark { 0.14 } else { 0.10 },
+            ))
+            .child(
+                text("At your own risk: auto-apply on arrival runs automatically whenever matching jobs arrive while Radar is running and the companion bridge is connected. It submits only when all guarded auto-submit checks pass; otherwise it prefills for review. Off by default.")
+                    .font(k.ty.small)
+                    .color(k.c.text_base)
+                    .w_full()
+                    .wrap(),
+            ),
+        setting_row(
+            "Auto-apply on arrival",
+            Some(&cooldown_desc),
+            Switch::new(s.apply_policy.auto_apply_on_arrival_enabled)
+                .key("auto-apply-global-toggle")
+                .label("Enable auto-apply on arrival")
+                .hide_label()
+                .on_toggle(|st: &mut AppState| {
+                    st.request_auto_apply_on_arrival(!st.apply_policy.auto_apply_on_arrival_enabled)
+                })
+                .build(k),
+            k,
+        ),
+        setting_row(
+            "Respect quiet hours",
+            Some(&quiet_desc),
+            Switch::new(s.apply_policy.auto_apply_respect_quiet_hours)
+                .key("auto-apply-respect-quiet-hours")
+                .label("Respect quiet hours for auto-apply on arrival")
+                .hide_label()
+                .on_toggle(|st: &mut AppState| st.toggle_auto_apply_respect_quiet_hours())
+                .build(k),
+            k,
+        ),
+    ];
+
+    for plat in Platform::ALL {
+        let supported = plat.supports_auto_submit();
+        let enabled = supported && s.is_platform_auto_apply_on_arrival_enabled(plat);
+        let desc = if supported {
+            "Allow matching new jobs on this platform to run automatically on arrival."
+        } else {
+            "Unavailable until Khamsat live form and submit selectors are verified (#48)."
+        };
+        auto_apply_rows.push(setting_row(
+            plat.display_name(),
+            Some(desc),
+            Switch::new(enabled)
+                .key(format!("auto-apply-plat-{}", plat.as_str()))
+                .label(format!(
+                    "Enable auto-apply on arrival for {}",
+                    plat.display_name()
+                ))
+                .hide_label()
+                .disabled(!supported)
+                .on_toggle(move |st: &mut AppState| {
+                    st.toggle_platform_auto_apply_on_arrival_enabled(plat)
+                })
+                .build(k),
+            k,
+        ));
+    }
+
+    let auto_apply_card = group_card(k, auto_apply_rows).key("settings-auto-apply-card");
+
     let auto_submit_audit_card = if s.auto_submit_audit_log.is_empty() {
         group_card(
             k,
             vec![empty_state_card(
                 "auto-submit-audit-empty",
                 &ic::FILE_DOCUMENT,
-                "No auto-submit activity yet",
-                "Every armed attempt, guardrail block, ambiguity warning, and submitted bid is logged here.",
+                "No automation activity yet",
+                "Every arrival decision (skipped, prefilled, submitted, failed) and click-triggered auto-submit attempt is logged here.",
                 k,
             )],
         )
@@ -873,6 +981,14 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             .iter()
             .take(15)
             .map(|entry| {
+                let is_arrival = entry.stage_reached == radar_core::AUTO_APPLY_ARRIVAL_AUDIT_STAGE;
+                let source_badge = Badge::new(if is_arrival { "Arrival" } else { "Click" })
+                    .variant(if is_arrival {
+                        BadgeVariant::Neutral
+                    } else {
+                        BadgeVariant::Subtle
+                    })
+                    .build(k);
                 let title = format!("{} · {}", entry.job_key, entry.action_taken);
                 let mut parts = Vec::new();
                 if let Some(sc) = entry.score {
@@ -891,10 +1007,12 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 setting_row(
                     title,
                     Some(&desc),
-                    text(ts_label)
-                        .font(k.ty.small.mono())
-                        .color(k.c.text_faint)
-                        .single_line(),
+                    row().gap(8.0).center_y().child(source_badge).child(
+                        text(ts_label)
+                            .font(k.ty.small.mono())
+                            .color(k.c.text_faint)
+                            .single_line(),
+                    ),
                     k,
                 )
             })
@@ -976,7 +1094,32 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .w_full()
                 .min_w(0.0)
                 .gap(8.0)
-                .child(section_header("Recent auto-submit activity", None, k))
+                .child(section_header(
+                    "Auto-apply on arrival (at your own risk)",
+                    Some(
+                        Badge::new(if s.apply_policy.auto_apply_on_arrival_enabled {
+                            "On"
+                        } else {
+                            "Off"
+                        })
+                        .variant(if s.apply_policy.auto_apply_on_arrival_enabled {
+                            BadgeVariant::Warning
+                        } else {
+                            BadgeVariant::Subtle
+                        })
+                        .build(k)
+                        .key("auto-apply-mode-badge"),
+                    ),
+                    k,
+                ))
+                .child(auto_apply_card),
+        )
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(section_header("Recent automation activity", None, k))
                 .child(auto_submit_audit_card),
         )
 }
@@ -1376,6 +1519,32 @@ pub fn build_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         },
     );
 
+    let auto_apply_idx = match ed.auto_apply_on_arrival {
+        None => 0,
+        Some(true) => 1,
+        Some(false) => 2,
+    };
+    let auto_apply_seg = filter_segmented(
+        "ar-auto-apply-arrival",
+        &["Inherit", "On", "Off"],
+        &[
+            "ar-auto-apply-inherit",
+            "ar-auto-apply-on",
+            "ar-auto-apply-off",
+        ],
+        auto_apply_idx,
+        k,
+        |st: &mut AppState, i| {
+            if let Some(e) = st.apply_rule_editor.as_mut() {
+                e.auto_apply_on_arrival = match i {
+                    1 => Some(true),
+                    2 => Some(false),
+                    _ => None,
+                };
+            }
+        },
+    );
+
     let style_idx = match ed.include_style_examples {
         None => 0,
         Some(true) => 1,
@@ -1682,6 +1851,12 @@ pub fn build_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         )
         .child(
             Field::new()
+                .label("Auto-apply on arrival (at your own risk; requires global & per-platform toggle)")
+                .control(auto_apply_seg)
+                .build(k),
+        )
+        .child(
+            Field::new()
                 .label("Style examples")
                 .control(style_seg)
                 .build(k),
@@ -1843,6 +2018,63 @@ pub fn build_auto_submit_confirm_dialog(s: &AppState, k: &Kit, layer: &mut Vec<E
         .build(k, layer);
 }
 
+/// Confirmation dialog shown when turning on background `auto_apply_on_arrival` (`#167`).
+/// Default focus stays on Cancel so accidental Enter never enables unattended bidding.
+pub fn build_auto_apply_confirm_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    if !s.pending_auto_apply_enable_confirm {
+        return;
+    }
+    let body = col()
+        .w_full()
+        .gap(8.0)
+        .child(
+            text("Enable background Auto-apply on arrival?")
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            text("When matching new jobs arrive and Radar Companion is connected, Radar will automatically generate/prefill proposals in the background — and submit them irreversibly if guarded auto-submit is also enabled and every check passes. Marketplace ToS restrictions or account flags are possible. Enable per-platform and per-rule toggles narrowly (Khamsat stays locked until #48). Switching this off stops all queued runs immediately.")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap(),
+        );
+
+    let footer = row()
+        .w_full()
+        .gap(8.0)
+        .child(spacer())
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Contrast)
+                .on_press(|st: &mut AppState| st.pending_auto_apply_enable_confirm = false)
+                .build(k)
+                .key("auto-apply-confirm-cancel"),
+        )
+        .child(
+            Button::new("Enable at my own risk")
+                .variant(ButtonVariant::Danger)
+                .on_press(|st: &mut AppState| {
+                    st.pending_auto_apply_enable_confirm = false;
+                    st.set_auto_apply_on_arrival_enabled_now(true);
+                })
+                .build(k)
+                .key("auto-apply-confirm-accept"),
+        );
+
+    Dialog::alert("auto-apply-risk-confirm", "Enable Auto-apply on arrival?")
+        .open(true)
+        .width(460.0)
+        .fit()
+        .body_padded(true)
+        .on_close(|st: &mut AppState| st.pending_auto_apply_enable_confirm = false)
+        .child(body)
+        .footer(footer)
+        .build(k, layer);
+}
+
 impl AppState {
     pub(crate) fn sync_auto_submit_inputs_from_policy(&mut self, pol: &radar_core::ApplyPolicy) {
         if !self.auto_submit_min_score_input.focused && self.auto_submit_min_score_error.is_none() {
@@ -1938,6 +2170,87 @@ impl AppState {
         }
     }
 
+    pub fn request_auto_apply_on_arrival(&mut self, enable: bool) {
+        if enable == self.apply_policy.auto_apply_on_arrival_enabled {
+            return;
+        }
+        if !enable {
+            self.pending_auto_apply_enable_confirm = false;
+            self.set_auto_apply_on_arrival_enabled_now(false);
+            return;
+        }
+        self.pending_auto_apply_enable_confirm = true;
+    }
+
+    pub fn set_auto_apply_on_arrival_enabled_now(&mut self, enabled: bool) {
+        let respect_quiet = self.apply_policy.auto_apply_respect_quiet_hours;
+        let now = self
+            .engine
+            .as_ref()
+            .map(|e| e.now_utc())
+            .unwrap_or_else(chrono::Utc::now);
+        if let Some(engine) = &self.engine {
+            match engine
+                .store
+                .set_auto_apply_settings(enabled, respect_quiet, now)
+            {
+                Ok(pol) => self.apply_policy = pol,
+                Err(err) => {
+                    self.push_toast(
+                        format!("Failed to save auto-apply on arrival setting: {err}"),
+                        None,
+                    );
+                    return;
+                }
+            }
+        } else {
+            self.apply_policy.auto_apply_on_arrival_enabled = enabled;
+        }
+        if let Some(h) = &self.auto_apply_handle {
+            h.notify_policy_changed();
+        }
+        self.push_toast(
+            if enabled {
+                "Auto-apply on arrival enabled"
+            } else {
+                "Auto-apply on arrival disabled"
+            },
+            None,
+        );
+    }
+
+    pub fn toggle_auto_apply_respect_quiet_hours(&mut self) {
+        let next = !self.apply_policy.auto_apply_respect_quiet_hours;
+        let enabled = self.apply_policy.auto_apply_on_arrival_enabled;
+        let now = self
+            .engine
+            .as_ref()
+            .map(|e| e.now_utc())
+            .unwrap_or_else(chrono::Utc::now);
+        if let Some(engine) = &self.engine {
+            match engine.store.set_auto_apply_settings(enabled, next, now) {
+                Ok(pol) => self.apply_policy = pol,
+                Err(err) => {
+                    self.push_toast(format!("Failed to save quiet-hours setting: {err}"), None);
+                    return;
+                }
+            }
+        } else {
+            self.apply_policy.auto_apply_respect_quiet_hours = next;
+        }
+        if let Some(h) = &self.auto_apply_handle {
+            h.notify_policy_changed();
+        }
+        self.push_toast(
+            if next {
+                "Auto-apply will pause during quiet hours"
+            } else {
+                "Auto-apply will ignore quiet hours"
+            },
+            None,
+        );
+    }
+
     pub fn seed_demo_auto_submit_audit_log(&mut self) {
         if !self.auto_submit_audit_log.is_empty() {
             return;
@@ -1989,6 +2302,32 @@ impl AppState {
                 credit_balance_after: None,
                 error_code: Some("captcha_detected".into()),
                 occurred_at: now - chrono::Duration::minutes(47),
+            },
+            radar_core::ApplyAuditEntry {
+                id: 103,
+                job_key: "mostaql:1302104".into(),
+                stage_reached: radar_core::AUTO_APPLY_ARRIVAL_AUDIT_STAGE.into(),
+                gate_failure_reasons: vec![
+                    "Skipped during quiet hours (23:00–07:00 Cairo time)".into(),
+                ],
+                client_metrics_snapshot_json: None,
+                profile_version: 1,
+                rules_version: 1,
+                llm_model: None,
+                score: Some(84),
+                rationale: Some(
+                    "trigger=arrival · source=ai_generated · Rule: High-budget Rust".into(),
+                ),
+                prompt_excerpt: None,
+                response_excerpt: None,
+                system_prompt_id: None,
+                style_example_ids: Vec::new(),
+                linter_flags: Vec::new(),
+                action_taken: radar_core::AUTO_APPLY_ACTION_SKIPPED.into(),
+                credit_balance_before: Some(11),
+                credit_balance_after: None,
+                error_code: Some("quiet_hours_active".into()),
+                occurred_at: now - chrono::Duration::minutes(63),
             },
         ];
     }
@@ -2239,6 +2578,7 @@ impl AppState {
                 price_position_pct: Some(75),
                 extra_days: Some(2),
                 auto_submit: Some(true),
+                auto_apply_on_arrival: Some(true),
             },
             ApplyRule {
                 id: 2,
@@ -2266,6 +2606,7 @@ impl AppState {
                 price_position_pct: Some(35),
                 extra_days: Some(1),
                 auto_submit: None,
+                auto_apply_on_arrival: None,
             },
             ApplyRule {
                 id: 3,
@@ -2293,6 +2634,7 @@ impl AppState {
                 price_position_pct: Some(60),
                 extra_days: Some(0),
                 auto_submit: Some(false),
+                auto_apply_on_arrival: Some(false),
             },
         ];
         if self.apply_rule_preview_job_id.is_none() {

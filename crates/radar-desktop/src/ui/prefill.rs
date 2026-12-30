@@ -1563,7 +1563,6 @@ impl AppState {
             .as_ref()
             .and_then(|e| e.store.count_cairo_day_actions(job.job.platform, now).ok())
             .unwrap_or(0);
-        let historical_stats = self.historical_duration_stats_for_job(&job.job);
         let form_limits = self.form_limits_for_job(&job.job);
         let pricing = resolved.pricing_config();
         let verdict =
@@ -1587,7 +1586,6 @@ impl AppState {
                 cairo_day_actions_count,
                 linter_min_chars: self.tuning.proposal_linter_min_chars as usize,
                 pricing,
-                historical_stats: historical_stats.as_ref(),
                 precheck_already_bid: false,
                 precheck_login_required: false,
                 precheck_challenge_detected: false,
@@ -1646,7 +1644,7 @@ impl AppState {
             if let Ok(log) = engine.store.list_apply_audit_log(50) {
                 self.apply_audit_log = log;
             }
-            if let Ok(as_log) = engine.store.list_auto_submit_audit_log(15) {
+            if let Ok(as_log) = engine.store.list_automation_audit_log(15) {
                 self.auto_submit_audit_log = as_log;
             }
         } else {
@@ -2194,52 +2192,14 @@ impl AppState {
             .flatten();
 
         if let Some(ref meta) = auto_submit {
-            let (action_taken, gate_reasons, error_code) = match &outcome {
-                AutofillDispatchOutcome::Submitted { .. } => {
-                    (radar_core::AUTO_SUBMIT_ACTION_SUBMITTED, Vec::new(), None)
-                }
-                AutofillDispatchOutcome::SubmitBlocked {
-                    reason, message, ..
-                } => (
+            let (action_taken, gate_reasons, error_code) =
+                crate::actions::classify_autofill_audit_outcome(
+                    &outcome,
+                    meta.submit_sent,
+                    &meta.failure_reasons,
+                    meta.error_code.as_deref(),
                     radar_core::AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED,
-                    vec![message.clone()],
-                    Some(reason.as_str().to_string()),
-                ),
-                AutofillDispatchOutcome::Prefilled { .. }
-                | AutofillDispatchOutcome::Partial { .. }
-                    if !meta.submit_sent =>
-                {
-                    (
-                        radar_core::AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED,
-                        meta.failure_reasons.clone(),
-                        meta.error_code.clone(),
-                    )
-                }
-                _ if is_ambiguous_submit => (
-                    radar_core::AUTO_SUBMIT_ACTION_AMBIGUOUS,
-                    vec!["Auto-submit outcome unknown after disconnect or timeout.".to_string()],
-                    Some("submit_ambiguous".to_string()),
-                ),
-                AutofillDispatchOutcome::AlreadyBid { reason, .. } => (
-                    radar_core::AUTO_SUBMIT_ACTION_BLOCKED_ABORTED,
-                    vec![reason.clone()],
-                    Some("already_bid".to_string()),
-                ),
-                AutofillDispatchOutcome::Rejected { status, reason, .. } => (
-                    if meta.submit_sent {
-                        radar_core::AUTO_SUBMIT_ACTION_FAILED
-                    } else {
-                        radar_core::AUTO_SUBMIT_ACTION_BLOCKED_ABORTED
-                    },
-                    vec![reason.clone()],
-                    Some(format!("{status:?}").to_ascii_lowercase()),
-                ),
-                _ => (
-                    radar_core::AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED,
-                    meta.failure_reasons.clone(),
-                    meta.error_code.clone(),
-                ),
-            };
+                );
             self.record_auto_submit_audit_entry(AutoSubmitAuditInput {
                 job_key: &audit_job_key,
                 action_taken,

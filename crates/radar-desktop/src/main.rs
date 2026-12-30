@@ -349,6 +349,40 @@ fn start_background_services(
         coord_engine.run_mode_coordinator(coord_rx).await;
     });
 
+    let wake_for_auto_apply = handle.clone();
+    let auto_apply_deps = radar_desktop::AutoApplyDeps {
+        store: prep.engine.store.clone(),
+        clock: prep.engine.clock(),
+        sink: prep.engine.sink(),
+        secrets: deps.secrets.clone(),
+        ai_http_transport: Some(
+            Arc::clone(&prep.ai_http_transport) as Arc<dyn radar_core::HttpTransport>
+        ),
+        bridge_server: Some(prep.bridge_server.clone()),
+        bridge_dispatch: Some(Arc::new(prep.bridge_server.clone())),
+        prefill_transport: Some(Arc::new(prep.bridge_server.clone())),
+        auth_fetch_port: Some(Arc::new(prep.bridge_server.clone())),
+        form_limits_cache: prep.bridge_server.form_limits_cache(),
+        proposal_sync_trigger: Some(prep.proposal_sync_tx.clone()),
+        ui_wake: Some(Arc::new(move || {
+            wake_for_auto_apply.update(|s: &mut AppState, _: &mut Tx| {
+                s.on_engine_wake();
+            });
+        })),
+    };
+    let auto_apply_handle = radar_desktop::spawn_auto_apply_workers(
+        auto_apply_deps,
+        &deps.rt_handle,
+        shutdown_rx.clone(),
+    );
+    let arrival_hook_handle = auto_apply_handle.clone();
+    prep.engine.set_arrival_hook(Arc::new(move |job| {
+        arrival_hook_handle.enqueue(job);
+    }));
+    handle.update(move |s: &mut AppState, _: &mut Tx| {
+        s.auto_apply_handle = Some(auto_apply_handle);
+    });
+
     #[cfg(target_os = "linux")]
     {
         let power_engine = prep.engine.clone();
@@ -1988,13 +2022,23 @@ fn main() {
                 s.apply_policy.auto_submit_mode = radar_core::AutoSubmitMode::RulesOnly;
                 s.apply_policy.auto_submit_min_score = Some(80);
                 s.auto_submit_min_score_input = rune::TextEdit::new("80");
+                s.apply_policy.auto_apply_on_arrival_enabled = true;
+                s.apply_policy.auto_apply_respect_quiet_hours = true;
                 if let Some(p) = s
                     .platform_preferences
                     .iter_mut()
                     .find(|p| p.platform == radar_core::Platform::Mostaql)
                 {
                     p.auto_submit_enabled = true;
+                    p.auto_apply_on_arrival_enabled = true;
                 }
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::ApplyRules);
+            }),
+            ("auto-apply-risk-confirm", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.seed_demo_apply_rules();
+                s.pending_auto_apply_enable_confirm = true;
                 s.dismiss_all_toasts();
                 s.open_settings(SettingsTab::ApplyRules);
             }),

@@ -128,6 +128,8 @@ fn import_settings_and_cleanup_dialogs_render_counts_and_modes() {
         update_channel: radar_core::UpdateChannel::Stable,
         update_auto_check: radar_core::DEFAULT_UPDATE_AUTO_CHECK,
         tuning: radar_core::TuningSettings::default(),
+        auto_apply_on_arrival_enabled: false,
+        auto_apply_respect_quiet_hours: true,
     };
     s.pending_settings_import = Some((
         export,

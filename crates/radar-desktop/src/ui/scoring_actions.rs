@@ -110,7 +110,7 @@ impl AppState {
         if let Ok(log) = engine.store.list_apply_audit_log(50) {
             self.apply_audit_log = log;
         }
-        if let Ok(as_log) = engine.store.list_auto_submit_audit_log(15) {
+        if let Ok(as_log) = engine.store.list_automation_audit_log(15) {
             self.auto_submit_audit_log = as_log;
         }
         self.sync_quota_inputs_from_state();
@@ -684,6 +684,9 @@ impl AppState {
         } else {
             self.apply_policy.global_paused = next_paused;
             self.apply_policy.pause_reason = reason.map(ToOwned::to_owned);
+        }
+        if let Some(h) = &self.auto_apply_handle {
+            h.notify_policy_changed();
         }
         self.push_toast(
             if next_paused {

@@ -1,15 +1,12 @@
 use crate::actions::AutofillDispatchOutcome;
 use crate::ai_pipeline::{
-    AiPrefillAutoSubmitContext, AiPrefillDraftMeta, AiPrefillPipelineEvent, AiPrefillPipelineInput,
-    AiPrefillPipelineOutcome, render_job_prompt_parts, run_ai_prefill_pipeline,
+    AiPrefillAutoSubmitContext, AiPrefillPipelineEvent, AiPrefillPipelineInput,
+    AiPrefillPipelineOutcome, run_ai_prefill_pipeline, snapshot_ai_prefill_prompt_and_meta,
 };
 pub use crate::ai_pipeline::{AiPrefillStage, map_bridge_draft_outcome};
 use crate::ui::state::{AppState, PendingGeminiPrivacyAction, ToastItem};
 use chrono::Utc;
-use radar_core::{
-    ExecutionMode, ProposalDraft, ProposalRecord, normalize_custom_base_url,
-    select_scoring_style_examples, validate_prefill_url,
-};
+use radar_core::{ExecutionMode, ProposalDraft, normalize_custom_base_url, validate_prefill_url};
 use std::sync::Arc;
 
 fn push_ai_prefill_failure_toast(
@@ -72,7 +69,6 @@ impl AppState {
         let resolved = self.resolve_apply_settings_for_job(&job);
         let drafting_cfg = self.ai_settings.drafting.clone();
         let mode = drafting_cfg.normalized_mode();
-        let target = drafting_cfg.bridge_target;
         let gemini_key = self
             .secrets
             .read_gemini_api_key()
@@ -129,76 +125,19 @@ impl AppState {
         }
 
         // Snapshot winning Apply Rules stack and rendered prompt once at trigger time.
-        let persona = resolved.persona.as_ref().map(|r| &r.value);
-        let persona_id = persona.map(|p| p.id.clone());
-        let persona_name = persona.map(|p| p.name.clone());
-        let system_prompt_id = resolved.system_prompt.as_ref().map(|r| r.value.id);
-        let prompt_template_id = resolved.prompt_template.as_ref().map(|r| r.value.id);
-        let sys_text = resolved
-            .system_prompt
-            .as_ref()
-            .map(|r| r.value.prompt_text.as_str())
-            .unwrap_or("");
-        let tpl_body = resolved
-            .prompt_template
-            .as_ref()
-            .map(|r| r.value.body.as_str())
-            .unwrap_or("{title}\n\n{description}");
-        let style_limit = self.apply_policy.effective_style_example_limit();
-        let style_example_ids: Vec<i64> = if resolved.include_style_examples.value {
-            select_scoring_style_examples(
-                &job.job,
-                &self.sent_applications,
-                &self.default_templates,
-                style_limit,
-                self.apply_policy.max_example_chars,
-            )
-            .into_iter()
-            .filter_map(|e| e.proposal_id())
-            .take(style_limit)
-            .collect()
-        } else {
-            Vec::new()
-        };
-        let examples: Vec<&ProposalRecord> = style_example_ids
-            .iter()
-            .filter_map(|id| self.sent_applications.iter().find(|p| p.id == *id))
-            .take(style_limit)
-            .collect();
-        let rendered = render_job_prompt_parts(
-            sys_text,
-            tpl_body,
-            &job.job,
-            &examples,
-            persona.or_else(|| self.default_persona()),
-            self.tuning.bridge_prompt_max_chars as usize,
-        );
-
         let seq = self.next_in_flight_seq;
         self.next_in_flight_seq = self.next_in_flight_seq.wrapping_add(1);
-        let model_name = (mode == ExecutionMode::DirectApi)
-            .then(|| drafting_cfg.effective_model_id().to_string());
-        let provider = match mode {
-            ExecutionMode::DirectApi => Some("gemini".to_string()),
-            ExecutionMode::WebBridge => Some(target.as_str().to_string()),
-            ExecutionMode::Prefill => None,
-        };
-        let meta = AiPrefillDraftMeta {
+        let (rendered, meta) = snapshot_ai_prefill_prompt_and_meta(
             seq,
-            job_id: job.id,
-            platform: job.job.platform,
-            external_job_id: job.job.external_id.clone(),
-            mode,
-            provider,
-            model_name,
-            system_prompt_id,
-            prompt_template_id,
-            prompt_snapshot: rendered.bridge_text.clone(),
-            style_example_ids,
-            persona_id,
-            persona_name,
-            pricing: resolved.pricing_config(),
-        };
+            &job,
+            &resolved,
+            &self.sent_applications,
+            &self.default_templates,
+            self.default_persona(),
+            &self.apply_policy,
+            &drafting_cfg,
+            self.tuning.bridge_prompt_max_chars as usize,
+        );
 
         let now_eval = self
             .engine
@@ -227,6 +166,7 @@ impl AppState {
                                 .ok()
                         })
                         .unwrap_or(0),
+                    suppress_audit_persist: false,
                 })
         });
 
@@ -260,6 +200,7 @@ impl AppState {
             gemini_base_url: normalize_custom_base_url(self.ai_settings.gemini_base_url.as_deref()),
             gemini_timeout: std::time::Duration::from_secs(self.tuning.gemini_http_timeout_secs),
             bridge_enabled: self.ai_settings.bridge_enabled,
+            allow_cold_launch: true,
             auto_click_generate: self.ai_settings.auto_click_generate,
             close_cold_launched_tab: self.ai_settings.close_cold_launched_tab,
             proposal_auto_sync_enabled: self.ai_settings.proposal_auto_sync_enabled,
@@ -367,7 +308,7 @@ impl AppState {
             if let Ok(log) = engine.store.list_apply_audit_log(50) {
                 self.apply_audit_log = log;
             }
-            if let Ok(as_log) = engine.store.list_auto_submit_audit_log(15) {
+            if let Ok(as_log) = engine.store.list_automation_audit_log(15) {
                 self.auto_submit_audit_log = as_log;
             }
         } else {

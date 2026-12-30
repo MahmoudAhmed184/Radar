@@ -1090,7 +1090,9 @@ pub struct AppState {
     pub auto_submit_min_score_input: TextEdit,
     pub auto_submit_min_score_error: Option<String>,
     pub pending_auto_submit_mode_confirm: Option<radar_core::AutoSubmitMode>,
+    pub pending_auto_apply_enable_confirm: bool,
     pub auto_submit_audit_log: Vec<ApplyAuditEntry>,
+    pub auto_apply_handle: Option<crate::auto_apply::AutoApplyHandle>,
 
     // Client-metric scoring, drafting policy, and ranked prefill queue (#23)
     pub freelancer_profile: FreelancerProfile,
@@ -1193,6 +1195,7 @@ impl AppState {
                 alerts_muted: false,
                 listing_source_mode: ListingSourceMode::HtmlOnly,
                 auto_submit_enabled: false,
+                auto_apply_on_arrival_enabled: false,
             })
             .collect();
         let quiet = QuietHoursConfig::default();
@@ -1548,7 +1551,9 @@ impl AppState {
             auto_submit_min_score_input: TextEdit::new(""),
             auto_submit_min_score_error: None,
             pending_auto_submit_mode_confirm: None,
+            pending_auto_apply_enable_confirm: false,
             auto_submit_audit_log: Vec::new(),
+            auto_apply_handle: None,
             fp_min_budget_input: TextEdit::new(
                 default_fp
                     .min_budget
@@ -2604,6 +2609,9 @@ impl AppState {
             }
             if let Ok(rules) = engine.store.list_apply_rules() {
                 self.apply_rules = rules;
+            }
+            if let Ok(as_log) = engine.store.list_automation_audit_log(15) {
+                self.auto_submit_audit_log = as_log;
             }
         }
         // Only query `local_scraper_state` when config changed or local scraping is actually active.
@@ -6412,6 +6420,9 @@ impl AppState {
         if let Some(engine) = &self.engine {
             let _ = engine.store.update_quiet_hours(&self.quiet_hours);
         }
+        if let Some(h) = &self.auto_apply_handle {
+            h.notify_policy_changed();
+        }
         self.push_toast(
             format!(
                 "Quiet Hours saved ({}–{} Cairo time)",
@@ -8049,6 +8060,7 @@ impl AppState {
                 alerts_muted: false,
                 listing_source_mode: normalized,
                 auto_submit_enabled: false,
+                auto_apply_on_arrival_enabled: false,
             });
         }
         if let (Some(engine), Some(rt)) = (&self.engine, &self.tokio_handle) {
@@ -8096,6 +8108,7 @@ impl AppState {
                 alerts_muted: next_muted,
                 listing_source_mode: ListingSourceMode::HtmlOnly,
                 auto_submit_enabled: false,
+                auto_apply_on_arrival_enabled: false,
             });
         }
         if let Some(eng) = &self.engine {
@@ -8126,6 +8139,7 @@ impl AppState {
                 alerts_muted: false,
                 listing_source_mode: ListingSourceMode::HtmlOnly,
                 auto_submit_enabled: false,
+                auto_apply_on_arrival_enabled: false,
             });
         }
         if let (Some(engine), Some(rt)) = (&self.engine, &self.tokio_handle) {
@@ -8187,11 +8201,74 @@ impl AppState {
                 alerts_muted: false,
                 listing_source_mode: ListingSourceMode::HtmlOnly,
                 auto_submit_enabled: next,
+                auto_apply_on_arrival_enabled: false,
             });
         }
         self.push_toast(
             format!(
                 "{} auto-submit {}",
+                platform.display_name(),
+                if next { "enabled" } else { "disabled" }
+            ),
+            None,
+        );
+    }
+
+    pub fn is_platform_auto_apply_on_arrival_enabled(&self, platform: Platform) -> bool {
+        if !platform.supports_auto_submit() {
+            return false;
+        }
+        self.platform_preferences
+            .iter()
+            .find(|p| p.platform == platform)
+            .is_some_and(|p| p.auto_apply_on_arrival_enabled)
+    }
+
+    pub fn toggle_platform_auto_apply_on_arrival_enabled(&mut self, platform: Platform) {
+        if !platform.supports_auto_submit() {
+            self.push_toast(
+                format!(
+                    "{} auto-apply on arrival is unavailable until live selectors are verified (#48).",
+                    platform.display_name()
+                ),
+                None,
+            );
+            return;
+        }
+        let next = !self.is_platform_auto_apply_on_arrival_enabled(platform);
+        if let Some(engine) = &self.engine
+            && let Err(err) = engine
+                .store
+                .set_platform_auto_apply_on_arrival_enabled(platform, next)
+        {
+            self.push_toast(
+                format!("Failed to update auto-apply on arrival setting: {err}"),
+                None,
+            );
+            return;
+        }
+        if let Some(pref) = self
+            .platform_preferences
+            .iter_mut()
+            .find(|p| p.platform == platform)
+        {
+            pref.auto_apply_on_arrival_enabled = next;
+        } else {
+            self.platform_preferences.push(PlatformPreference {
+                platform,
+                enabled: true,
+                alerts_muted: false,
+                listing_source_mode: ListingSourceMode::HtmlOnly,
+                auto_submit_enabled: false,
+                auto_apply_on_arrival_enabled: next,
+            });
+        }
+        if let Some(h) = &self.auto_apply_handle {
+            h.notify_policy_changed();
+        }
+        self.push_toast(
+            format!(
+                "{} auto-apply on arrival {}",
                 platform.display_name(),
                 if next { "enabled" } else { "disabled" }
             ),

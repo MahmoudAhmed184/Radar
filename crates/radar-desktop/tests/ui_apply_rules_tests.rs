@@ -252,6 +252,7 @@ fn preview_edit_in_composer_rule_summary_and_scoped_one_time_overrides() {
         filter_profile_id: None,
         apply_action: Some(ApplyAction::PrefillTemplate),
         auto_submit: None,
+        auto_apply_on_arrival: None,
         default_template_id: Some(20),
         persona_id: Some(en_persona_id.clone()),
         system_prompt_id: Some(1),
@@ -658,4 +659,61 @@ fn auto_submit_settings_confirm_dialog_kill_switch_khamsat_lock_indicator_and_au
     assert!(rt.state.pending_auto_submit_mode_confirm.is_none());
     assert_eq!(rt.state.apply_policy.auto_submit_mode, AutoSubmitMode::Off);
     assert!(!has_elem(&rt, "apply-auto-submit-indicator"));
+
+    // Auto-apply on arrival settings card, confirm dialog, Khamsat lock, kill switch, and rule editor.
+    rt.update(|st, _| st.open_settings(SettingsTab::ApplyRules));
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(has_elem(&rt, "settings-auto-apply-card"));
+    assert!(has_elem(&rt, "auto-apply-risk-warning"));
+    assert!(has_elem(&rt, "auto-apply-global-toggle"));
+    assert!(has_elem(&rt, "auto-apply-respect-quiet-hours"));
+    assert!(!rt.state.apply_policy.auto_apply_on_arrival_enabled);
+
+    // Turning on requires confirmation dialog; Cancel keeps it off.
+    rt.update(|st, _| st.request_auto_apply_on_arrival(true));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(has_elem(&rt, "auto-apply-confirm-cancel"));
+    assert!(has_elem(&rt, "auto-apply-confirm-accept"));
+    tap(&mut rt, "auto-apply-confirm-cancel");
+    assert!(!rt.state.apply_policy.auto_apply_on_arrival_enabled);
+
+    // Accept enables it; Khamsat stays locked off; Mostaql turns on.
+    rt.update(|st, _| st.request_auto_apply_on_arrival(true));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    tap(&mut rt, "auto-apply-confirm-accept");
+    assert!(rt.state.apply_policy.auto_apply_on_arrival_enabled);
+    rt.update(|st, _| {
+        st.toggle_platform_auto_apply_on_arrival_enabled(Platform::Khamsat);
+        st.toggle_platform_auto_apply_on_arrival_enabled(Platform::Mostaql);
+        st.toggle_auto_apply_respect_quiet_hours();
+    });
+    assert!(
+        !rt.state
+            .is_platform_auto_apply_on_arrival_enabled(Platform::Khamsat)
+    );
+    assert!(
+        rt.state
+            .is_platform_auto_apply_on_arrival_enabled(Platform::Mostaql)
+    );
+    assert!(!rt.state.apply_policy.auto_apply_respect_quiet_hours);
+
+    // Turning off is an instant 1-click kill switch (no dialog).
+    rt.update(|st, _| st.request_auto_apply_on_arrival(false));
+    assert!(!rt.state.apply_policy.auto_apply_on_arrival_enabled);
+    assert!(!rt.state.pending_auto_apply_enable_confirm);
+
+    // Rule editor exposes ar-auto-apply-on override & preview row.
+    rt.update(|st, _| st.open_new_apply_rule_editor());
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(has_elem(&rt, "ar-auto-apply-on"));
+    assert!(has_elem(&rt, "ar-auto-apply-off"));
+    assert!(has_elem(&rt, "ar-prev-auto-apply"));
 }
