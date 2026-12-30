@@ -1,33 +1,33 @@
 [
   {
     "kind": "auth",
-    "protocol_version": 1,
+    "protocol_version": 2,
     "token": "00112233445566778899aabbccddeeff"
   },
   {
     "kind": "auth_ok",
-    "protocol_version": 1
+    "protocol_version": 2
   },
   {
     "kind": "auth_error",
-    "protocol_version": 1,
+    "protocol_version": 2,
     "code": 4002,
     "message": "Invalid pairing token"
   },
   {
     "kind": "ping",
-    "protocol_version": 1,
+    "protocol_version": 2,
     "ts_ms": 1766592000000
   },
   {
     "kind": "pong",
-    "protocol_version": 1,
+    "protocol_version": 2,
     "ts_ms": 1766592000000
   },
   {
     "kind": "command",
     "id": "cmd-001",
-    "protocol_version": 1,
+    "protocol_version": 2,
     "command": "ai_generate",
     "timeout_ms": 120000,
     "ai_generate": {
@@ -40,12 +40,12 @@
   {
     "kind": "cancel",
     "id": "cmd-001",
-    "protocol_version": 1
+    "protocol_version": 2
   },
   {
     "kind": "ai_generate_result",
     "id": "cmd-001",
-    "protocol_version": 1,
+    "protocol_version": 2,
     "status": "completed",
     "output": "Here is a focused proposal.",
     "tab_url": "https://claude.ai/chat/abc"
@@ -53,7 +53,7 @@
   {
     "kind": "ai_generate_result",
     "id": "cmd-002",
-    "protocol_version": 1,
+    "protocol_version": 2,
     "status": "selector_failed",
     "tab_url": "https://chatgpt.com/",
     "error": "Could not locate prompt editor"
@@ -61,7 +61,7 @@
   {
     "kind": "command",
     "id": "cmd-003",
-    "protocol_version": 1,
+    "protocol_version": 2,
     "command": "auth_fetch",
     "timeout_ms": 15000,
     "auth_fetch": {
@@ -73,7 +73,7 @@
   {
     "kind": "auth_fetch_result",
     "id": "cmd-003",
-    "protocol_version": 1,
+    "protocol_version": 2,
     "status": "ok",
     "http_status": 200,
     "content_type": "text/html; charset=utf-8",
@@ -85,7 +85,7 @@
   {
     "kind": "auth_fetch_result",
     "id": "cmd-004",
-    "protocol_version": 1,
+    "protocol_version": 2,
     "status": "forbidden_url",
     "login_detected": false,
     "challenge_detected": false,
@@ -94,7 +94,7 @@
   {
     "kind": "command",
     "id": "cmd-005",
-    "protocol_version": 1,
+    "protocol_version": 2,
     "command": "autofill_proposal",
     "timeout_ms": 300000,
     "autofill_proposal": {
@@ -103,13 +103,14 @@
       "body": "Experienced Rust and TypeScript engineer.",
       "bid_usd": 125.5,
       "delivery_days": 5,
-      "force_overwrite": false
+      "force_overwrite": false,
+      "submit": false
     }
   },
   {
     "kind": "autofill_proposal_result",
     "id": "cmd-005",
-    "protocol_version": 1,
+    "protocol_version": 2,
     "status": "partial",
     "fields": [
       {
@@ -130,9 +131,69 @@
   {
     "kind": "autofill_proposal_result",
     "id": "cmd-006",
-    "protocol_version": 1,
+    "protocol_version": 2,
     "status": "unsupported",
     "tab_url": "https://kafiil.com/project/99",
     "error": "Kafiil selectors are not yet verified against a live logged-in session"
+  },
+  {
+    "kind": "command",
+    "id": "cmd-007",
+    "protocol_version": 2,
+    "command": "autofill_proposal",
+    "timeout_ms": 300000,
+    "autofill_proposal": {
+      "platform": "nafezly",
+      "project_url": "https://nafezly.com/project/60814",
+      "body": "Experienced Rust and TypeScript engineer ready to deliver cleanly.",
+      "bid_usd": 80.0,
+      "delivery_days": 4,
+      "force_overwrite": true,
+      "submit": true
+    }
+  },
+  {
+    "kind": "autofill_proposal_result",
+    "id": "cmd-007",
+    "protocol_version": 2,
+    "status": "submitted",
+    "fields": [
+      {
+        "field": "body",
+        "outcome": "filled"
+      },
+      {
+        "field": "bid_usd",
+        "outcome": "filled"
+      },
+      {
+        "field": "delivery_days",
+        "outcome": "filled"
+      }
+    ],
+    "tab_url": "https://nafezly.com/project/60814"
+  },
+  {
+    "kind": "autofill_proposal_result",
+    "id": "cmd-008",
+    "protocol_version": 2,
+    "status": "submit_blocked",
+    "fields": [
+      {
+        "field": "body",
+        "outcome": "filled"
+      },
+      {
+        "field": "bid_usd",
+        "outcome": "filled"
+      },
+      {
+        "field": "delivery_days",
+        "outcome": "filled"
+      }
+    ],
+    "submit_block_reason": "captcha_detected",
+    "tab_url": "https://mostaql.com/project/1301637",
+    "error": "Visible CAPTCHA widget detected — stopped before clicking Submit"
   }
 ]

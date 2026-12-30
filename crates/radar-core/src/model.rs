@@ -519,6 +519,15 @@ impl Platform {
         matches!(self, Platform::Mostaql | Platform::Kafiil)
     }
 
+    /// Whether live proposal form and submit-button selectors are verified for guarded auto-submit (`#166`).
+    /// Khamsat remains disabled until `#48` verifies live selectors.
+    pub fn supports_auto_submit(self) -> bool {
+        matches!(
+            self,
+            Platform::Mostaql | Platform::Nafezly | Platform::Kafiil
+        )
+    }
+
     pub fn listing_url(self) -> &'static str {
         match self {
             Platform::Mostaql => "https://mostaql.com/projects",

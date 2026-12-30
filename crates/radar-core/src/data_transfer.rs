@@ -1,4 +1,4 @@
-use crate::apply_rules::{ApplyAction, ApplyRule};
+use crate::apply_rules::{ApplyAction, ApplyRule, AutoSubmitMode};
 use crate::browser_fallback::{
     DEFAULT_MOLI_PROCESS_TIMEOUT_SECS, DEFAULT_MOLI_READINESS_TIMEOUT_SECS,
 };
@@ -110,6 +110,8 @@ pub struct PlatformPreferenceExport {
     pub alerts_muted: bool,
     #[serde(default)]
     pub listing_source_mode: ListingSourceMode,
+    #[serde(default)]
+    pub auto_submit_enabled: bool,
 }
 
 /// Versioned desktop settings JSON payload (#28).
@@ -222,6 +224,10 @@ pub struct SettingsExport {
     pub default_apply_action: ApplyAction,
     #[serde(default)]
     pub apply_rules: Vec<ApplyRule>,
+    #[serde(default)]
+    pub auto_submit_mode: AutoSubmitMode,
+    #[serde(default)]
+    pub auto_submit_min_score: Option<u8>,
 }
 
 /// Strategy for applying incoming `filter_profiles` during settings import (#28).
