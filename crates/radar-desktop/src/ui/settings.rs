@@ -613,7 +613,7 @@ fn analytics_pane(s: &AppState, k: &Kit) -> El {
         ))
 }
 
-fn notifications_pane(s: &AppState, k: &Kit) -> El {
+fn notifications_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let sending_test = s.test_notification_sending;
     let mut test_btn_builder = Button::new(if sending_test {
         "Sending…"
@@ -669,6 +669,63 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
         st.set_notification_click_action(NotificationClickAction::from_index(i));
     })
     .build(click_pill_k);
+
+    let notif_action_opts = [
+        SelectOption::new("prefill_template", "Prefill with template"),
+        SelectOption::new("open_propose", "Open Composer"),
+        SelectOption::new("ai_generate_and_prefill", "Propose with AI"),
+    ];
+    let notif_action_select = Select::options("notif-apply-action-select", notif_action_opts)
+        .label("Popup Prefill button")
+        .appearance(SelectAppearance::Field)
+        .control_size(ControlSize::Regular)
+        .width(210.0)
+        .current(Some(s.notification_apply_action.as_str()))
+        .open_state(&s.notif_apply_action_select, |st: &mut AppState| {
+            &mut st.notif_apply_action_select
+        })
+        .on_choose(|st: &mut AppState, id, _: &mut Tx| {
+            if let Ok(action) = id.parse::<radar_core::ApplyAction>() {
+                st.set_notification_apply_action_now(action);
+            }
+        })
+        .build(k, layer);
+
+    let notif_is_composer = s.notification_apply_action == radar_core::ApplyAction::OpenPropose;
+    let enabled_auto_submit_sites = s
+        .platform_preferences
+        .iter()
+        .filter(|p| p.platform.supports_auto_submit() && p.auto_submit_enabled)
+        .count();
+    let notif_auto_submit_desc = if notif_is_composer {
+        "Unavailable while Popup Prefill button opens Composer"
+    } else if s.notification_apply_auto_submit && enabled_auto_submit_sites == 0 {
+        "Turn on at least one site in Platforms for auto-submit to fire"
+    } else {
+        "Attempt guarded auto-submit when clicking Prefill on a job popup (Apply Rules can override per job)"
+    };
+    let mut notif_auto_submit_ctrl = row().gap(8.0).center_y();
+    if s.notification_apply_auto_submit && !notif_is_composer && enabled_auto_submit_sites == 0 {
+        notif_auto_submit_ctrl = notif_auto_submit_ctrl.child(
+            Button::new("Platforms")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|st: &mut AppState| st.open_platform_settings(None))
+                .build(k)
+                .key("notif-auto-submit-platforms-btn"),
+        );
+    }
+    notif_auto_submit_ctrl = notif_auto_submit_ctrl.child(
+        Switch::new(s.notification_apply_auto_submit)
+            .key("notif-apply-auto-submit-toggle")
+            .label("Auto-submit on popup Prefill")
+            .hide_label()
+            .disabled(notif_is_composer)
+            .on_toggle(|st: &mut AppState| {
+                st.set_notification_apply_auto_submit_now(!st.notification_apply_auto_submit)
+            })
+            .build(k),
+    );
 
     col()
         .w_full()
@@ -877,6 +934,20 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
                             "Clicking a job popup",
                             Some("Choose whether clicking opens Radar or the job page"),
                             click_action_seg,
+                            k,
+                        ),
+                        setting_row(
+                            "Popup Prefill button",
+                            Some(
+                                "Default action when clicking Prefill on a job popup when no saved draft exists (Apply Rules can override per job)",
+                            ),
+                            notif_action_select,
+                            k,
+                        ),
+                        setting_row(
+                            "Auto-submit on popup Prefill",
+                            Some(notif_auto_submit_desc),
+                            notif_auto_submit_ctrl,
                             k,
                         ),
                     ],
@@ -3508,7 +3579,10 @@ pub fn build_dialog(
             crate::ui::settings_advanced::tracked_tuning_pane(s, k),
         ),
         SettingsTab::Analytics => ("settings-pane-analytics", analytics_pane(s, k)),
-        SettingsTab::Notifications => ("settings-pane-notifications", notifications_pane(s, k)),
+        SettingsTab::Notifications => (
+            "settings-pane-notifications",
+            notifications_pane(s, k, layer),
+        ),
         SettingsTab::Platforms => ("settings-pane-platforms", platforms_pane(s, k, now_ms)),
         SettingsTab::Providers => (
             "settings-pane-providers",
@@ -3536,7 +3610,7 @@ pub fn build_dialog(
         ),
         SettingsTab::Scoring => (
             "settings-pane-scoring",
-            crate::ui::settings_ai::scoring_pane(s, k),
+            crate::ui::settings_ai::scoring_pane(s, k, layer),
         ),
         SettingsTab::Guardrails => (
             "settings-pane-guardrails",

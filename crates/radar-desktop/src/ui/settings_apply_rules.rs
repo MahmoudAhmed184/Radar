@@ -40,6 +40,8 @@ pub struct ApplyRuleEditorState {
     pub filter_profile_id: Option<i64>,
     // Overrides (None = inherit)
     pub apply_action: Option<ApplyAction>,
+    pub app_apply_action: Option<ApplyAction>,
+    pub notification_apply_action: Option<ApplyAction>,
     pub default_template_id: Option<i64>,
     pub persona_id: Option<String>,
     pub system_prompt_id: Option<i64>,
@@ -48,6 +50,8 @@ pub struct ApplyRuleEditorState {
     pub price_position_pct: TextEdit,
     pub extra_days: TextEdit,
     pub auto_submit: Option<bool>,
+    pub app_apply_auto_submit: Option<bool>,
+    pub notification_apply_auto_submit: Option<bool>,
     pub auto_apply_on_arrival: Option<bool>,
     pub wizard_step: usize,
     pub error: Option<String>,
@@ -97,6 +101,8 @@ impl ApplyRuleEditorState {
             min_score: TextEdit::new(rule.min_score.map(|v| v.to_string()).unwrap_or_default()),
             filter_profile_id: rule.filter_profile_id,
             apply_action: rule.apply_action,
+            app_apply_action: rule.app_apply_action,
+            notification_apply_action: rule.notification_apply_action,
             default_template_id: rule.default_template_id,
             persona_id: rule.persona_id.clone(),
             system_prompt_id: rule.system_prompt_id,
@@ -109,6 +115,8 @@ impl ApplyRuleEditorState {
             ),
             extra_days: TextEdit::new(rule.extra_days.map(|v| v.to_string()).unwrap_or_default()),
             auto_submit: rule.auto_submit,
+            app_apply_auto_submit: rule.app_apply_auto_submit,
+            notification_apply_auto_submit: rule.notification_apply_auto_submit,
             auto_apply_on_arrival: rule.auto_apply_on_arrival,
             wizard_step: 0,
             error: None,
@@ -183,6 +191,8 @@ impl ApplyRuleEditorState {
             min_score: parse_opt_u8(&self.min_score.text, "Min score", 100)?,
             filter_profile_id: self.filter_profile_id,
             apply_action: self.apply_action,
+            app_apply_action: self.app_apply_action,
+            notification_apply_action: self.notification_apply_action,
             default_template_id: self.default_template_id,
             persona_id: self.persona_id.clone(),
             system_prompt_id: self.system_prompt_id,
@@ -195,6 +205,8 @@ impl ApplyRuleEditorState {
             )?,
             extra_days: parse_opt_u16(&self.extra_days.text, "Extra days", EXTRA_DAYS_MAX)?,
             auto_submit: self.auto_submit,
+            app_apply_auto_submit: self.app_apply_auto_submit,
+            notification_apply_auto_submit: self.notification_apply_auto_submit,
             auto_apply_on_arrival: self.auto_apply_on_arrival,
         };
         validate_apply_rule(&candidate)
@@ -287,6 +299,12 @@ fn summarize_overrides(rule: &ApplyRule, s: &AppState) -> String {
     if let Some(act) = rule.apply_action {
         parts.push(act.display_name().to_string());
     }
+    if let Some(act) = rule.app_apply_action {
+        parts.push(format!("App button: {}", act.short_label()));
+    }
+    if let Some(act) = rule.notification_apply_action {
+        parts.push(format!("Popup button: {}", act.short_label()));
+    }
     if let Some(tid) = rule.default_template_id {
         let name = s
             .default_templates
@@ -341,6 +359,20 @@ fn summarize_overrides(rule: &ApplyRule, s: &AppState) -> String {
             "Auto-submit: On".to_string()
         } else {
             "Auto-submit: Off".to_string()
+        });
+    }
+    if let Some(sub) = rule.app_apply_auto_submit {
+        parts.push(if sub {
+            "App auto-submit: On".to_string()
+        } else {
+            "App auto-submit: Off".to_string()
+        });
+    }
+    if let Some(sub) = rule.notification_apply_auto_submit {
+        parts.push(if sub {
+            "Popup auto-submit: On".to_string()
+        } else {
+            "Popup auto-submit: Off".to_string()
         });
     }
     if let Some(arr) = rule.auto_apply_on_arrival {
@@ -680,6 +712,46 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                     &resolved.apply_action.source,
                     k,
                 ),
+                preview_row(
+                    "ar-prev-app-action",
+                    "App Apply button",
+                    resolved.app_apply_action.value.display_name().to_string(),
+                    &resolved.app_apply_action.source,
+                    k,
+                ),
+                preview_row(
+                    "ar-prev-app-auto-submit",
+                    "App auto-submit",
+                    if resolved.app_apply_auto_submit.value {
+                        "On".to_string()
+                    } else {
+                        "Off".to_string()
+                    },
+                    &resolved.app_apply_auto_submit.source,
+                    k,
+                ),
+                preview_row(
+                    "ar-prev-notif-action",
+                    "Popup Prefill button",
+                    resolved
+                        .notification_apply_action
+                        .value
+                        .display_name()
+                        .to_string(),
+                    &resolved.notification_apply_action.source,
+                    k,
+                ),
+                preview_row(
+                    "ar-prev-notif-auto-submit",
+                    "Popup auto-submit",
+                    if resolved.notification_apply_auto_submit.value {
+                        "On".to_string()
+                    } else {
+                        "Off".to_string()
+                    },
+                    &resolved.notification_apply_auto_submit.source,
+                    k,
+                ),
                 preview_row("ar-prev-template", "Default template", tpl_val, tpl_src, k),
                 preview_row("ar-prev-persona", "Persona", persona_val, persona_src, k),
                 preview_row("ar-prev-sys-prompt", "System prompt", sys_val, sys_src, k),
@@ -819,7 +891,7 @@ pub fn auto_submit_pane(s: &AppState, k: &Kit) -> El {
             ),
         setting_row(
             "Global mode",
-            Some("Off overrides every rule right away"),
+            Some("Off stops arrival auto-submit right away; button toggles live in Scoring and Notifications"),
             auto_submit_mode_seg,
             k,
         ),
@@ -1461,35 +1533,68 @@ pub fn build_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .child(match_card)
         }
         2 => {
-            let seg_k = pill_kit(k, 26.0, 12.0);
-            let action_idx = match ed.apply_action {
-                None => 0,
-                Some(ApplyAction::PrefillTemplate) => 1,
-                Some(ApplyAction::OpenPropose) => 2,
-                Some(ApplyAction::AiGenerateAndPrefill) => 3,
+            let action_opts = || {
+                [
+                    SelectOption::new("inherit", "Inherit"),
+                    SelectOption::new("prefill_template", "Prefill with template"),
+                    SelectOption::new("open_propose", "Open Composer"),
+                    SelectOption::new("ai_generate_and_prefill", "Propose with AI"),
+                ]
             };
-            let action_seg = SegmentedControl::new(
-                &["Inherit", "Prefill", "Composer", "Propose with AI"],
-                Some(action_idx),
-            )
-            .key("ar-apply-action")
-            .label("Apply action")
-            .segment_key(0, "ar-act-inherit")
-            .segment_key(1, "ar-act-prefill")
-            .segment_key(2, "ar-act-composer")
-            .segment_key(3, "ar-act-ai-prefill")
-            .fit()
-            .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
-                if let Some(e) = st.apply_rule_editor.as_mut() {
-                    e.apply_action = match i {
-                        1 => Some(ApplyAction::PrefillTemplate),
-                        2 => Some(ApplyAction::OpenPropose),
-                        3 => Some(ApplyAction::AiGenerateAndPrefill),
-                        _ => None,
-                    };
+            let action_cur =
+                |v: Option<ApplyAction>| v.map(ApplyAction::as_str).unwrap_or("inherit");
+            fn parse_action(id: &str) -> Option<ApplyAction> {
+                if id == "inherit" {
+                    None
+                } else {
+                    id.parse::<ApplyAction>().ok()
                 }
-            })
-            .build(seg_k);
+            }
+            let action_select = Select::options("ar-apply-action", action_opts())
+                .label("Apply action")
+                .appearance(SelectAppearance::Field)
+                .control_size(ControlSize::Regular)
+                .width(196.0)
+                .current(Some(action_cur(ed.apply_action)))
+                .open_state(&s.ar_apply_action_select, |st: &mut AppState| {
+                    &mut st.ar_apply_action_select
+                })
+                .on_choose(|st: &mut AppState, id, _: &mut Tx| {
+                    if let Some(e) = st.apply_rule_editor.as_mut() {
+                        e.apply_action = parse_action(id);
+                    }
+                })
+                .build(k, layer);
+            let app_action_select = Select::options("ar-app-apply-action", action_opts())
+                .label("App Apply button")
+                .appearance(SelectAppearance::Field)
+                .control_size(ControlSize::Regular)
+                .width(196.0)
+                .current(Some(action_cur(ed.app_apply_action)))
+                .open_state(&s.ar_app_apply_action_select, |st: &mut AppState| {
+                    &mut st.ar_app_apply_action_select
+                })
+                .on_choose(|st: &mut AppState, id, _: &mut Tx| {
+                    if let Some(e) = st.apply_rule_editor.as_mut() {
+                        e.app_apply_action = parse_action(id);
+                    }
+                })
+                .build(k, layer);
+            let notif_action_select = Select::options("ar-notif-apply-action", action_opts())
+                .label("Popup Prefill button")
+                .appearance(SelectAppearance::Field)
+                .control_size(ControlSize::Regular)
+                .width(196.0)
+                .current(Some(action_cur(ed.notification_apply_action)))
+                .open_state(&s.ar_notif_apply_action_select, |st: &mut AppState| {
+                    &mut st.ar_notif_apply_action_select
+                })
+                .on_choose(|st: &mut AppState, id, _: &mut Tx| {
+                    if let Some(e) = st.apply_rule_editor.as_mut() {
+                        e.notification_apply_action = parse_action(id);
+                    }
+                })
+                .build(k, layer);
 
             let style_idx = match ed.include_style_examples {
                 None => 0,
@@ -1667,13 +1772,69 @@ pub fn build_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 })
                 .build(k, layer);
 
+            let app_auto_sub_select = Select::options("ar-app-auto-submit", tri_opts())
+                .label("App Apply auto-submit")
+                .appearance(SelectAppearance::Field)
+                .control_size(ControlSize::Regular)
+                .width(136.0)
+                .current(Some(tri_select_val(ed.app_apply_auto_submit)))
+                .open_state(&s.ar_app_auto_submit_select, |st: &mut AppState| {
+                    &mut st.ar_app_auto_submit_select
+                })
+                .on_choose(|st: &mut AppState, id, _: &mut Tx| {
+                    if let Some(e) = st.apply_rule_editor.as_mut() {
+                        e.app_apply_auto_submit = parse_tri_select_val(id);
+                    }
+                })
+                .build(k, layer);
+
+            let notif_auto_sub_select = Select::options("ar-notif-auto-submit", tri_opts())
+                .label("Popup Prefill auto-submit")
+                .appearance(SelectAppearance::Field)
+                .control_size(ControlSize::Regular)
+                .width(136.0)
+                .current(Some(tri_select_val(ed.notification_apply_auto_submit)))
+                .open_state(&s.ar_notif_auto_submit_select, |st: &mut AppState| {
+                    &mut st.ar_notif_auto_submit_select
+                })
+                .on_choose(|st: &mut AppState, id, _: &mut Tx| {
+                    if let Some(e) = st.apply_rule_editor.as_mut() {
+                        e.notification_apply_auto_submit = parse_tri_select_val(id);
+                    }
+                })
+                .build(k, layer);
+
             let overrides_card = group_card(
                 k,
                 vec![
                     setting_row(
                         "Apply action",
                         Some("Override the global Apply action"),
-                        action_seg,
+                        action_select,
+                        k,
+                    ),
+                    setting_row(
+                        "App Apply button",
+                        Some("Override the Apply button setting from Scoring"),
+                        app_action_select,
+                        k,
+                    ),
+                    setting_row(
+                        "App Apply auto-submit",
+                        Some("Override Auto-submit on Apply from Scoring"),
+                        app_auto_sub_select,
+                        k,
+                    ),
+                    setting_row(
+                        "Popup Prefill button",
+                        Some("Override the Popup Prefill button setting from Notifications"),
+                        notif_action_select,
+                        k,
+                    ),
+                    setting_row(
+                        "Popup Prefill auto-submit",
+                        Some("Override Auto-submit on popup Prefill from Notifications"),
+                        notif_auto_sub_select,
                         k,
                     ),
                     setting_row(
@@ -2571,6 +2732,8 @@ impl AppState {
                 min_score: None,
                 filter_profile_id: Some(1),
                 apply_action: Some(ApplyAction::OpenPropose),
+                app_apply_action: None,
+                notification_apply_action: None,
                 default_template_id: None,
                 persona_id: en_persona_id,
                 system_prompt_id: first_sys_id,
@@ -2579,6 +2742,8 @@ impl AppState {
                 price_position_pct: Some(75),
                 extra_days: Some(2),
                 auto_submit: Some(true),
+                app_apply_auto_submit: None,
+                notification_apply_auto_submit: None,
                 auto_apply_on_arrival: Some(true),
             },
             ApplyRule {
@@ -2599,6 +2764,8 @@ impl AppState {
                 min_score: None,
                 filter_profile_id: None,
                 apply_action: Some(ApplyAction::PrefillTemplate),
+                app_apply_action: None,
+                notification_apply_action: None,
                 default_template_id: first_tpl_id,
                 persona_id: None,
                 system_prompt_id: None,
@@ -2607,6 +2774,8 @@ impl AppState {
                 price_position_pct: Some(35),
                 extra_days: Some(1),
                 auto_submit: None,
+                app_apply_auto_submit: None,
+                notification_apply_auto_submit: None,
                 auto_apply_on_arrival: None,
             },
             ApplyRule {
@@ -2627,6 +2796,8 @@ impl AppState {
                 min_score: Some(70),
                 filter_profile_id: None,
                 apply_action: None,
+                app_apply_action: None,
+                notification_apply_action: None,
                 default_template_id: None,
                 persona_id: None,
                 system_prompt_id: None,
@@ -2635,6 +2806,8 @@ impl AppState {
                 price_position_pct: Some(60),
                 extra_days: Some(0),
                 auto_submit: Some(false),
+                app_apply_auto_submit: None,
+                notification_apply_auto_submit: None,
                 auto_apply_on_arrival: Some(false),
             },
         ];

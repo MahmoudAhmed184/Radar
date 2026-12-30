@@ -289,14 +289,32 @@ fn settings_apply_rules_supports_ai_prefill_globally_and_per_rule() {
         ApplyAction::AiGenerateAndPrefill
     );
 
-    // Create a rule overriding apply_action to AiGenerateAndPrefill via the 4-step wizard.
+    // Create a rule overriding apply_action to AiGenerateAndPrefill via the Step 3 dropdown.
     tap(&mut rt, "new-apply-rule-btn");
     rt.update(|st, _| {
         st.apply_rule_editor.as_mut().unwrap().name = rune::TextEdit::new("Auto AI Rust");
     });
     tap(&mut rt, "ar-step-overrides");
-    assert!(has_elem(&rt, "ar-act-ai-prefill"));
-    tap(&mut rt, "ar-act-ai-prefill");
+    assert!(has_elem(&rt, "ar-apply-action-trigger"));
+    assert!(has_elem(&rt, "ar-app-apply-action-trigger"));
+    assert!(has_elem(&rt, "ar-app-auto-submit-trigger"));
+    assert!(has_elem(&rt, "ar-notif-apply-action-trigger"));
+    assert!(has_elem(&rt, "ar-notif-auto-submit-trigger"));
+    tap(&mut rt, "ar-apply-action-trigger");
+    let opt = rt
+        .elements()
+        .into_iter()
+        .find(|e| {
+            !e.exiting
+                && (e.label.as_deref() == Some("Propose with AI")
+                    || e.text.as_deref() == Some("Propose with AI"))
+                && e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("ar-apply-action"))
+        })
+        .and_then(|e| e.key)
+        .expect("missing Propose with AI option");
+    tap(&mut rt, &opt);
     assert_eq!(
         rt.state.apply_rule_editor.as_ref().unwrap().apply_action,
         Some(ApplyAction::AiGenerateAndPrefill)
@@ -349,6 +367,7 @@ fn direct_gemini_ai_prefill_runs_non_blocking_with_concurrent_estimate_and_rule_
             platforms: vec![Platform::Mostaql],
             categories: vec![JobCategory::ProgrammingDevelopment],
             apply_action: Some(ApplyAction::AiGenerateAndPrefill),
+            app_apply_action: Some(ApplyAction::AiGenerateAndPrefill),
             persona_id: Some(en_persona.id.clone()),
             prompt_template_id: Some(2),
             price_position_pct: Some(50),
@@ -474,6 +493,8 @@ fn existing_draft_is_reused_by_main_apply_but_manual_menu_ai_prefill_creates_fre
     );
     let initial_draft_count = s.all_drafts.len();
     s.default_apply_action = ApplyAction::AiGenerateAndPrefill;
+    s.app_apply_action = ApplyAction::AiGenerateAndPrefill;
+    s.app_apply_auto_submit = true;
     s.ai_settings.drafting.mode = ExecutionMode::WebBridge;
     s.ai_settings.estimates.mode = EstimateExecutionMode::WebBridge;
     let bridge = ScriptedBridge::new(Duration::ZERO, |_, _| BridgeDispatchResult::Completed {
@@ -765,6 +786,7 @@ fn privacy_dialog_and_already_applied_confirm_gate_ai_prefill() {
     rt.update(|st, _| {
         st.jobs.iter_mut().find(|j| j.id == 2).unwrap().is_applied = false;
         st.default_apply_action = ApplyAction::AiGenerateAndPrefill;
+        st.app_apply_action = ApplyAction::AiGenerateAndPrefill;
         assert!(handle_shortcut_key(
             st,
             &KeyEvent {
@@ -859,6 +881,7 @@ fn off_ui_pipeline_saves_draft_prefills_without_window_and_opens_composer_view()
             include_keywords: vec!["rust".into()],
             include_mode: KeywordMode::Any,
             apply_action: Some(ApplyAction::AiGenerateAndPrefill),
+            app_apply_action: Some(ApplyAction::AiGenerateAndPrefill),
             persona_id: Some(persona.id.clone()),
             system_prompt_id: Some(sys_prompt.id),
             ..ApplyRule::default()
@@ -1376,6 +1399,8 @@ fn ai_prefill_auto_submit_passes_clean_blocks_preamble_and_aborts_on_generation_
             },
         );
         s.default_apply_action = ApplyAction::AiGenerateAndPrefill;
+        s.app_apply_action = ApplyAction::AiGenerateAndPrefill;
+        s.app_apply_auto_submit = true;
         s.ai_settings.drafting.mode = ExecutionMode::WebBridge;
         let job_id = s
             .jobs

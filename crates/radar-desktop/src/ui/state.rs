@@ -545,7 +545,7 @@ impl SettingsTab {
                 "analytics timezone utc+2 utc cairo africa/cairo dst saved time range reset 7d 30d 90d"
             }
             SettingsTab::Notifications => {
-                "notifications desktop alerts quiet hours silent window cairo test delivery tracked job alerts scraper health warning missing listings coverage gap popup os sound tray badge unread dot group popups batch threshold summary clicking job popup browser url low band"
+                "notifications desktop alerts quiet hours silent window cairo test delivery tracked job alerts scraper health warning missing listings coverage gap popup os sound tray badge unread dot group popups batch threshold summary clicking job popup browser url low band prefill apply button auto-submit composer propose with ai"
             }
             SettingsTab::Platforms => {
                 "platforms marketplaces mostaql khamsat nafezly kafiil enabled disabled health status copy health report listing source rss html fallback local ip desktop alerts auto-submit auto-apply bid quota available bids active projects manual override khamsat categories allowlist proposal sync page limit"
@@ -569,7 +569,7 @@ impl SettingsTab {
                 "profile job preferences available work minimum maximum budget delivery days target skills preferred languages excluded keywords auto-detect connected accounts khamsat categories"
             }
             SettingsTab::Scoring => {
-                "scoring rules decision cutoffs apply minimum draft minimum high mid low score bands weights client trust fit budget client screening hiring rate account age new clients missing stats budget workload limits open in-progress chats conversations offers"
+                "scoring rules decision cutoffs apply button auto-submit prefill composer propose with ai minimum draft minimum high mid low score bands weights client trust fit budget client screening hiring rate account age new clients missing stats budget workload limits open in-progress chats conversations offers"
             }
             SettingsTab::Guardrails => {
                 "guardrails pause job scoring draft regeneration prefill handoff auto-apply arrival global pause account limits enforce minimum bids keep max active projects daily action limit cairo cooldown mark quota outdated hours"
@@ -1139,9 +1139,20 @@ pub struct AppState {
     // Ordered Apply Rules & Guarded Auto-submit (#63, #166)
     pub apply_rules: Vec<ApplyRule>,
     pub default_apply_action: ApplyAction,
+    pub app_apply_action: ApplyAction,
+    pub notification_apply_action: ApplyAction,
+    pub app_apply_auto_submit: bool,
+    pub notification_apply_auto_submit: bool,
+    pub scoring_app_apply_action_select: SelectState,
+    pub notif_apply_action_select: SelectState,
     pub apply_rule_editor: Option<Box<ApplyRuleEditorState>>,
     pub apply_rule_preview_job_id: Option<i64>,
     pub apply_rule_preview_job_select: SelectState,
+    pub ar_apply_action_select: SelectState,
+    pub ar_app_apply_action_select: SelectState,
+    pub ar_notif_apply_action_select: SelectState,
+    pub ar_app_auto_submit_select: SelectState,
+    pub ar_notif_auto_submit_select: SelectState,
     pub ar_filter_profile_select: SelectState,
     pub ar_default_tpl_select: SelectState,
     pub ar_persona_select: SelectState,
@@ -1606,9 +1617,20 @@ impl AppState {
             ai_prefill_async_events: Arc::new(Mutex::new(Vec::new())),
             apply_rules: Vec::new(),
             default_apply_action: ApplyAction::default(),
+            app_apply_action: ApplyAction::default(),
+            notification_apply_action: ApplyAction::default(),
+            app_apply_auto_submit: false,
+            notification_apply_auto_submit: false,
+            scoring_app_apply_action_select: SelectState::default(),
+            notif_apply_action_select: SelectState::default(),
             apply_rule_editor: None,
             apply_rule_preview_job_id: None,
             apply_rule_preview_job_select: SelectState::default(),
+            ar_apply_action_select: SelectState::default(),
+            ar_app_apply_action_select: SelectState::default(),
+            ar_notif_apply_action_select: SelectState::default(),
+            ar_app_auto_submit_select: SelectState::default(),
+            ar_notif_auto_submit_select: SelectState::default(),
             ar_filter_profile_select: SelectState::default(),
             ar_default_tpl_select: SelectState::default(),
             ar_persona_select: SelectState::default(),
@@ -2630,6 +2652,10 @@ impl AppState {
             self.inbox_auto_mark_read = sync.inbox_auto_mark_read;
             self.inbox_show_deferred_banner = sync.inbox_show_deferred_banner;
             self.default_apply_action = sync.default_apply_action;
+            self.app_apply_action = sync.app_apply_action;
+            self.notification_apply_action = sync.notification_apply_action;
+            self.app_apply_auto_submit = sync.app_apply_auto_submit;
+            self.notification_apply_auto_submit = sync.notification_apply_auto_submit;
             self.analytics_timezone = sync.analytics_timezone;
             if !self.analytics_range_loaded_from_store || full {
                 self.analytics.time_range = sync.analytics_time_range;
@@ -6145,6 +6171,10 @@ impl AppState {
         let ctx = ApplyRuleMatchContext::from_job(&job.job, latest_score, &job.matched_profile_ids);
         let defaults = ApplyResolutionDefaults {
             default_apply_action: self.default_apply_action,
+            app_apply_action: self.app_apply_action,
+            notification_apply_action: self.notification_apply_action,
+            app_apply_auto_submit: self.app_apply_auto_submit,
+            notification_apply_auto_submit: self.notification_apply_auto_submit,
             auto_submit_mode: self.apply_policy.auto_submit_mode,
             default_templates: &self.default_templates,
             personas: &self.personas,
@@ -7699,6 +7729,59 @@ impl AppState {
     pub fn set_notification_click_action(&mut self, action: NotificationClickAction) {
         self.notification_prefs.default_click_action = action;
         self.persist_notification_preferences();
+    }
+
+    /// Persists the default action for the reading-pane **Apply** button (`Settings -> Scoring`).
+    pub fn set_app_apply_action_now(&mut self, action: ApplyAction) {
+        if let Some(engine) = &self.engine
+            && let Err(err) = engine.store.set_app_apply_action(action)
+        {
+            self.push_toast(format!("Failed to save Apply button action: {err}"), None);
+            return;
+        }
+        self.app_apply_action = action;
+    }
+
+    /// Persists whether clicking **Apply** in Radar attempts guarded auto-submit.
+    pub fn set_app_apply_auto_submit_now(&mut self, enabled: bool) {
+        if let Some(engine) = &self.engine
+            && let Err(err) = engine.store.set_app_apply_auto_submit(enabled)
+        {
+            self.push_toast(
+                format!("Failed to save Apply auto-submit setting: {err}"),
+                None,
+            );
+            return;
+        }
+        self.app_apply_auto_submit = enabled;
+    }
+
+    /// Persists the default action for the job popup **Prefill** button (`Settings -> Notifications`).
+    pub fn set_notification_apply_action_now(&mut self, action: ApplyAction) {
+        if let Some(engine) = &self.engine
+            && let Err(err) = engine.store.set_notification_apply_action(action)
+        {
+            self.push_toast(
+                format!("Failed to save popup Prefill button action: {err}"),
+                None,
+            );
+            return;
+        }
+        self.notification_apply_action = action;
+    }
+
+    /// Persists whether clicking a job popup's **Prefill** button attempts guarded auto-submit.
+    pub fn set_notification_apply_auto_submit_now(&mut self, enabled: bool) {
+        if let Some(engine) = &self.engine
+            && let Err(err) = engine.store.set_notification_apply_auto_submit(enabled)
+        {
+            self.push_toast(
+                format!("Failed to save popup auto-submit setting: {err}"),
+                None,
+            );
+            return;
+        }
+        self.notification_apply_auto_submit = enabled;
     }
 
     pub fn auto_save_notification_batch_threshold(&mut self) {
