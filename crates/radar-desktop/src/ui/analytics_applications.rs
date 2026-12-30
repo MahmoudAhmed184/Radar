@@ -1,7 +1,8 @@
 use crate::ui::analytics::{fmt_pct, panel_empty};
 use crate::ui::state::AppState;
 use crate::ui::theme::{
-    danger_color, kpi_cell, kpi_strip, platform_tile, success_color, tab_pill, warning_color,
+    danger_color, empty_state, kpi_cell, kpi_strip, platform_tile, success_color, tab_pill,
+    warning_color,
 };
 use radar_core::Platform;
 use radar_storage::{
@@ -184,14 +185,9 @@ fn split_pair(left: El, left_grow: f32, right: El, right_grow: f32, compact: boo
             .w_full()
             .min_w(0.0)
             .gap(16.0)
-            .items_start()
-            .child(el().grow(left_grow).flex_basis(0.0).min_w(0.0).child(left))
-            .child(
-                el().grow(right_grow)
-                    .flex_basis(0.0)
-                    .min_w(0.0)
-                    .child(right),
-            )
+            .items_stretch()
+            .child(left.grow(left_grow).flex_basis(0.0))
+            .child(right.grow(right_grow).flex_basis(0.0))
     }
 }
 
@@ -303,21 +299,7 @@ fn distribution_rows(
     list
 }
 
-fn selected_platforms_label(report: &AnalyticsReport) -> String {
-    if report.query.platforms.is_empty() {
-        "selected platforms".to_string()
-    } else {
-        report
-            .query
-            .platforms
-            .iter()
-            .map(|p| p.display_name())
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-}
-
-pub fn build_applications_kpis(apps: &ApplicationsAnalyticsReport, compact: bool, k: &Kit) -> El {
+fn build_applications_kpis(apps: &ApplicationsAnalyticsReport, compact: bool, k: &Kit) -> El {
     let kpi = &apps.kpi;
     let sub = |s: String| {
         text(s)
@@ -409,7 +391,7 @@ pub fn build_applications_kpis(apps: &ApplicationsAnalyticsReport, compact: bool
     )
 }
 
-fn build_outcomes_panel(apps: &ApplicationsAnalyticsReport, k: &Kit) -> El {
+fn build_outcomes_panel(apps: &ApplicationsAnalyticsReport, compact: bool, k: &Kit) -> El {
     let total = apps.kpi.total_proposals;
     let count_note = if total == 1 {
         "1 bid".to_string()
@@ -424,16 +406,29 @@ fn build_outcomes_panel(apps: &ApplicationsAnalyticsReport, k: &Kit) -> El {
     );
 
     let body = if total == 0 {
-        panel_empty(
-            "analytics-apps-outcomes-empty",
-            &ic::FILE_DOCUMENT,
-            "No proposals in this range",
-            "Submit or sync proposals, or widen the date range and platform filters.",
-            160.0,
-            k,
-        )
+        if compact {
+            panel_empty(
+                "analytics-apps-outcomes-empty",
+                &ic::FILE_DOCUMENT,
+                "No proposals in this range",
+                "Submit or sync proposals, or widen the date range and platform filters.",
+                160.0,
+                k,
+            )
+        } else {
+            el().w_full()
+                .grow(1.0)
+                .min_h(160.0)
+                .min_w(0.0)
+                .child(empty_state(
+                    "analytics-apps-outcomes-empty",
+                    &ic::FILE_DOCUMENT,
+                    "No proposals in this range",
+                    "Submit or sync proposals, or widen the date range and platform filters.",
+                    k,
+                ))
+        }
     } else {
-        // One calm proportional mix bar carrying the outcome ratios at a glance.
         let mut overview_bar = row()
             .w_full()
             .h(8.0)
@@ -588,25 +583,18 @@ fn build_outcomes_panel(apps: &ApplicationsAnalyticsReport, k: &Kit) -> El {
             .child(rows)
             .child(Divider::horizontal().build(k))
             .child(summary)
-            .child(
-                text("Time to outcome begins recording once status history tracking is enabled.")
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
-                    .w_full()
-                    .wrap(),
-            )
     };
 
-    apps_card(
-        "analytics-apps-panel-outcomes",
-        k,
-        col()
-            .w_full()
-            .min_w(0.0)
-            .gap(16.0)
-            .child(header)
-            .child(body),
-    )
+    let mut inner = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(16.0)
+        .child(header)
+        .child(body);
+    if !compact && total == 0 {
+        inner = inner.grow(1.0);
+    }
+    apps_card("analytics-apps-panel-outcomes", k, inner)
 }
 
 fn build_draft_funnel_and_quota_panel(apps: &ApplicationsAnalyticsReport, k: &Kit) -> El {
@@ -697,14 +685,11 @@ fn build_draft_funnel_and_quota_panel(apps: &ApplicationsAnalyticsReport, k: &Ki
             );
         }
         rows.child(
-            text(format!(
-                "{} sent proposals in range (includes unlinked bids)",
-                df.sent_proposals
-            ))
-            .font(k.ty.small)
-            .color(k.c.text_faint)
-            .w_full()
-            .wrap(),
+            text(format!("{} sent in range", df.sent_proposals))
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .w_full()
+                .wrap(),
         )
     };
 
@@ -746,8 +731,8 @@ fn build_draft_funnel_and_quota_panel(apps: &ApplicationsAnalyticsReport, k: &Ki
                         .single_line(),
                 )
                 .child(
-                    text("W/10")
-                        .w(44.0)
+                    text("Win/10")
+                        .w(48.0)
                         .font(k.ty.small)
                         .color(k.c.text_faint)
                         .align(Align::End)
@@ -824,7 +809,7 @@ fn build_draft_funnel_and_quota_panel(apps: &ApplicationsAnalyticsReport, k: &Ki
                 )
                 .child(
                     text(w10_str)
-                        .w(44.0)
+                        .w(48.0)
                         .font(k.ty.small.mono())
                         .color(if q.bids_spent > 0 {
                             k.c.text_muted
@@ -859,7 +844,6 @@ fn build_draft_funnel_and_quota_panel(apps: &ApplicationsAnalyticsReport, k: &Ki
     )
 }
 
-/// Calm open-ledger outcome table without nested card borders or rainbow cell noise.
 fn breakdown_ledger(rows: &[OutcomeBreakdownRow], compact: bool, k: &Kit) -> El {
     let hdr_cell = |label: &'static str, w: f32| {
         text(label)
@@ -1147,10 +1131,7 @@ fn build_breakdowns_panel(s: &AppState, report: &AnalyticsReport, compact: bool,
         BreakdownDimension::Platform => (&b.by_platform, None),
         BreakdownDimension::Category => (
             &b.by_category,
-            Some(
-                "Uses saved proposal category when available, otherwise the linked job category"
-                    .to_string(),
-            ),
+            Some("Proposal category, falling back to linked job".to_string()),
         ),
         BreakdownDimension::Skill => (
             &b.by_skill,
@@ -1174,11 +1155,11 @@ fn build_breakdowns_panel(s: &AppState, report: &AnalyticsReport, compact: bool,
             &b.by_offer_count,
             Some(if b.offers_from_baseline_events > 0 {
                 format!(
-                    "Uses current job offer count ({} from earliest tracked snapshot)",
+                    "Current offer count from job listings ({} from earliest tracked snapshot)",
                     b.offers_from_baseline_events
                 )
             } else {
-                "Uses current job offer count until apply-time snapshots are recorded".to_string()
+                "Current offer count from job listings".to_string()
             }),
         ),
         BreakdownDimension::ScoreTier => (
@@ -1191,36 +1172,31 @@ fn build_breakdowns_panel(s: &AppState, report: &AnalyticsReport, compact: bool,
                 b.mid_score_threshold
             )),
         ),
-        BreakdownDimension::Template => (
-            &b.by_template,
-            Some(format!(
-                "{} of {} bids linked through drafts; direct proposal attribution is not recorded yet",
-                b.draft_linked_proposals, apps.kpi.total_proposals
-            )),
-        ),
-        BreakdownDimension::Persona => (
-            &b.by_persona,
-            Some(format!(
-                "{} of {} bids linked through drafts; direct proposal attribution is not recorded yet",
-                b.draft_linked_proposals, apps.kpi.total_proposals
-            )),
-        ),
-        BreakdownDimension::SendMethod => (
-            &b.by_send_method,
-            Some(format!(
-                "{} of {} bids linked through drafts; direct send-method attribution is not recorded yet",
-                b.draft_linked_proposals, apps.kpi.total_proposals
-            )),
-        ),
+        BreakdownDimension::Template
+        | BreakdownDimension::Persona
+        | BreakdownDimension::SendMethod => {
+            let bucket_rows = match dim {
+                BreakdownDimension::Template => &b.by_template,
+                BreakdownDimension::Persona => &b.by_persona,
+                _ => &b.by_send_method,
+            };
+            (
+                bucket_rows,
+                Some(format!(
+                    "{} of {} bids linked via drafts",
+                    b.draft_linked_proposals, apps.kpi.total_proposals
+                )),
+            )
+        }
         BreakdownDimension::Rule => (&[], None),
     };
 
-    let content = if dim == BreakdownDimension::Rule && !b.rule_attribution_available {
+    let content = if dim == BreakdownDimension::Rule {
         panel_empty(
             "analytics-apps-rule-pending",
             &ic::SLIDERS,
             "No rule attribution yet",
-            "This breakdown appears once proposals record which Apply Rule produced them.",
+            "Apply rule attribution is not recorded for saved proposals.",
             128.0,
             k,
         )
@@ -1257,7 +1233,6 @@ fn build_breakdowns_panel(s: &AppState, report: &AnalyticsReport, compact: bool,
     apps_card("analytics-apps-panel-breakdowns", k, inner)
 }
 
-/// Lead centerpiece chart pairing response timing with its outcome breakdown ledger.
 fn build_response_speed_panel(
     s: &AppState,
     apps: &ApplicationsAnalyticsReport,
@@ -1403,12 +1378,16 @@ fn build_avg_offer_panel(s: &AppState, report: &AnalyticsReport, compact: bool, 
     );
 
     let body = if !cmp.in_scope {
-        let sel = selected_platforms_label(report);
+        let non_offer_selected = report
+            .query
+            .platforms
+            .iter()
+            .any(|p| matches!(p, Platform::Khamsat | Platform::Nafezly));
         panel_empty(
             "analytics-apps-avg-offer-unsupported",
             &ic::STATUS,
             "Platform-limited metric",
-            if sel.contains("Khamsat") || sel.contains("Nafezly") {
+            if non_offer_selected {
                 "Average offer data is available on Mostaql and Kafiil only."
             } else {
                 "Select Mostaql or Kafiil to inspect average offers."
@@ -1630,13 +1609,17 @@ fn build_kafiil_agreed_panel(report: &AnalyticsReport, k: &Kit) -> El {
             .unwrap_or_else(|| "No bids yet".to_string());
 
         let dur_range = ka.duration_stats.as_ref().map(|st| {
-            format!(
-                "{}d–{}d · Med {} (n={})",
-                st.min,
-                st.max,
-                fmt_days(st.median),
-                ka.duration_count
-            )
+            if st.min == st.max {
+                format!("{}d (n={})", st.min, ka.duration_count)
+            } else {
+                format!(
+                    "{}d–{}d · Med {} (n={})",
+                    st.min,
+                    st.max,
+                    fmt_days(st.median),
+                    ka.duration_count
+                )
+            }
         });
         let my_dur = ka
             .my_duration_median
@@ -1903,7 +1886,7 @@ pub fn view_applications_tab(s: &AppState, report: &AnalyticsReport, compact: bo
         .gap(16.0)
         .child(build_applications_kpis(apps, compact, k))
         .child(split_pair(
-            build_outcomes_panel(apps, k),
+            build_outcomes_panel(apps, compact, k),
             3.0,
             build_draft_funnel_and_quota_panel(apps, k),
             2.0,

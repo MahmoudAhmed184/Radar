@@ -20,12 +20,10 @@ pub use analytics::{
 };
 pub use analytics_applications::{
     AnalyticsExtraInputs, ApplicationsAnalyticsKpi, ApplicationsAnalyticsReport,
-    AvgOfferComparison, BidValueTotals, BreakdownDimension, COMMS_BUCKET_LABELS,
-    DURATION_BUCKET_LABELS, DailyCommsActivity, DraftFunnelCounts, DurationStats,
-    KafiilAgreedMetrics, LabeledCount, MostaqlCommsActivity, OFFER_COUNT_LABELS,
-    OutcomeBreakdownRow, OutcomeBreakdowns, PlatformOfferStats, ProposalResultBucket,
-    QuotaEfficiencyRow, RESPONSE_SPEED_LABELS, ResponseSpeedSummary, ResultCountRow,
-    classify_proposal_result,
+    AvgOfferComparison, BidValueTotals, BreakdownDimension, DailyCommsActivity, DraftFunnelCounts,
+    DurationStats, KafiilAgreedMetrics, LabeledCount, MostaqlCommsActivity, OutcomeBreakdownRow,
+    OutcomeBreakdowns, PlatformOfferStats, ProposalResultBucket, QuotaEfficiencyRow,
+    ResponseSpeedSummary, ResultCountRow,
 };
 pub use data_management::{
     AUTO_BACKUP_PREFIX, AUTO_BACKUP_SUFFIX, BACKUP_TEMP_PREFIX, BACKUP_TEMP_SUFFIX,

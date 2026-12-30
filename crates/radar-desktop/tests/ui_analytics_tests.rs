@@ -272,7 +272,7 @@ fn analytics_applications_breakdowns_and_platform_limited_labels() {
     assert!(has_elem(&rt, "analytics-apps-kafiil-price-chart"));
     assert!(has_elem(&rt, "analytics-apps-comms-chart"));
 
-    // Walk every breakdown dimension pill; Rule shows explicit pending #8 notice.
+    // Walk every breakdown dimension pill; Rule shows the empty state.
     for dim in radar_storage::BreakdownDimension::ALL {
         rt.update(|st, _| st.set_analytics_breakdown_dimension(dim));
         for _ in 0..2 {
@@ -288,7 +288,78 @@ fn analytics_applications_breakdowns_and_platform_limited_labels() {
         rt.frame(1.0 / 60.0);
     }
 
-    // Filtering strictly to Khamsat hides misleading zeros and displays platform-limited notices.
+    // Test wide-mode equal card heights at 1600x900 (main-pane > 840pt).
+    let rect_of = |rt: &Runtime<AppState>, key: &str| {
+        rt.elements()
+            .iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .map(|e| e.rect)
+            .unwrap_or_else(|| panic!("missing {key}"))
+    };
+    let assert_same_height = |rt: &Runtime<AppState>, a: &str, b: &str| {
+        let ha = rect_of(rt, a)[3];
+        let hb = rect_of(rt, b)[3];
+        assert!(
+            (ha - hb).abs() < 1.0,
+            "height mismatch: {a}={ha:.1} vs {b}={hb:.1}"
+        );
+    };
+    let mut wide_state = init_analytics_demo();
+    wide_state.set_analytics_tab(radar_desktop::ui::state::AnalyticsTab::Applications);
+    let mut wide_rt = Runtime::new(wide_state, view, (1600.0, 900.0), env);
+    wide_rt.poll = Some(poll);
+    for _ in 0..4 {
+        wide_rt.frame(1.0 / 60.0);
+    }
+    assert_same_height(
+        &wide_rt,
+        "analytics-apps-panel-outcomes",
+        "analytics-apps-panel-funnel-quota",
+    );
+    assert_same_height(
+        &wide_rt,
+        "analytics-apps-panel-kafiil-agreed",
+        "analytics-apps-panel-mostaql-comms",
+    );
+
+    // Empty Proposal outcomes beside populated Draft funnel & quota must match heights cleanly.
+    wide_rt.update(|st, _| {
+        st.sent_applications.clear();
+        st.refresh_analytics();
+    });
+    for _ in 0..4 {
+        wide_rt.frame(1.0 / 60.0);
+    }
+    assert!(has_elem(&wide_rt, "analytics-apps-outcomes-empty"));
+    assert_same_height(
+        &wide_rt,
+        "analytics-apps-panel-outcomes",
+        "analytics-apps-panel-funnel-quota",
+    );
+    let outcomes_card = rect_of(&wide_rt, "analytics-apps-panel-outcomes");
+    let outcomes_empty = rect_of(&wide_rt, "analytics-apps-outcomes-empty");
+    let empty_center_y = outcomes_empty[1] + outcomes_empty[3] * 0.5;
+    let card_center_y = outcomes_card[1] + outcomes_card[3] * 0.5;
+    assert!(
+        empty_center_y > card_center_y - 10.0,
+        "empty outcomes state stuck near top: empty={outcomes_empty:?}, card={outcomes_card:?}"
+    );
+
+    // Overview and Market two-up rows also match heights in wide mode.
+    tap(&mut wide_rt, "analytics-tab-overview");
+    assert_same_height(
+        &wide_rt,
+        "analytics-panel-platform-share",
+        "analytics-panel-posting-time",
+    );
+    tap(&mut wide_rt, "analytics-tab-market");
+    assert_same_height(
+        &wide_rt,
+        "analytics-panel-categories",
+        "analytics-panel-skills",
+    );
+
+    // Khamsat excludes platform-limited metrics.
     tap(&mut rt, "analytics-filter-trigger");
     tap(&mut rt, "analytics-platform-khamsat");
     tap(&mut rt, "analytics-filter-trigger");
@@ -296,7 +367,7 @@ fn analytics_applications_breakdowns_and_platform_limited_labels() {
     assert!(has_elem(&rt, "analytics-apps-kafiil-unsupported"));
     assert!(has_elem(&rt, "analytics-apps-comms-unsupported"));
 
-    // Filtering strictly to Kafiil enables avg_offer + agreed price/duration, disables comms.
+    // Kafiil enables avg_offer and agreed price/duration, disables comms.
     tap(&mut rt, "analytics-filter-trigger");
     tap(&mut rt, "analytics-platform-khamsat");
     tap(&mut rt, "analytics-platform-kafiil");
@@ -305,7 +376,7 @@ fn analytics_applications_breakdowns_and_platform_limited_labels() {
     assert!(has_elem(&rt, "analytics-apps-kafiil-price-chart"));
     assert!(has_elem(&rt, "analytics-apps-comms-unsupported"));
 
-    // Filtering strictly to Mostaql enables avg_offer + comms, disables Kafiil agreed.
+    // Mostaql enables avg_offer and comms, disables Kafiil agreed.
     tap(&mut rt, "analytics-filter-trigger");
     tap(&mut rt, "analytics-platform-kafiil");
     tap(&mut rt, "analytics-platform-mostaql");
@@ -313,4 +384,24 @@ fn analytics_applications_breakdowns_and_platform_limited_labels() {
     assert!(has_elem(&rt, "analytics-apps-avg-offer-chart"));
     assert!(has_elem(&rt, "analytics-apps-kafiil-unsupported"));
     assert!(has_elem(&rt, "analytics-apps-comms-chart"));
+
+    // Compact stacked mode must keep cards non-overlapping with non-zero heights.
+    let mut compact_state = init_analytics_demo();
+    compact_state.sent_applications.clear();
+    compact_state.set_analytics_tab(radar_desktop::ui::state::AnalyticsTab::Applications);
+    let mut compact_rt = Runtime::new(compact_state, view, (920.0, 900.0), env);
+    compact_rt.poll = Some(poll);
+    for _ in 0..4 {
+        compact_rt.frame(1.0 / 60.0);
+    }
+    let out_rect = rect_of(&compact_rt, "analytics-apps-panel-outcomes");
+    let quota_rect = rect_of(&compact_rt, "analytics-apps-panel-funnel-quota");
+    assert!(
+        out_rect[3] >= 160.0,
+        "empty outcomes collapsed in compact mode: {out_rect:?}"
+    );
+    assert!(
+        quota_rect[1] >= out_rect[1] + out_rect[3] - 0.5,
+        "stacked compact cards overlapped: outcomes={out_rect:?}, quota={quota_rect:?}"
+    );
 }

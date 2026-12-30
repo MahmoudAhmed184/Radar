@@ -572,8 +572,7 @@ pub(crate) fn query_analytics_conn(
     let same_scope_as_base =
         effective_query.scope == AnalyticsScope::All && effective_query.profile_ids.is_empty();
 
-    // 1b. Query Applications analytics (real proposals, drafts, tracked_events, score tiers,
-    //     platform-scoped bid comparisons) so KPI totals and profile pipeline rows use real bids.
+    // Query Applications analytics first so KPI totals and profile pipeline rows use real bids.
     let apps_output = query_applications_analytics_conn(conn, &effective_query)?;
     let linked_proposal_job_ids = apps_output.linked_proposal_job_ids;
 
@@ -754,7 +753,12 @@ pub(crate) fn query_analytics_conn(
         bookmarked_count,
         proposals_count: apps_output.report.kpi.total_proposals,
         proposals_won: apps_output.report.kpi.won,
-        proposals_pending: apps_output.report.kpi.pending,
+        proposals_pending: apps_output
+            .report
+            .results
+            .iter()
+            .find(|r| r.bucket == crate::ProposalResultBucket::Pending)
+            .map_or(0, |r| r.count),
     };
 
     // 3. Build zero-filled job volume trend buckets through today in UTC+2.
