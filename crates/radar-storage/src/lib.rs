@@ -1,4 +1,5 @@
 pub mod analytics;
+mod apply_rules_store;
 pub mod data_management;
 pub mod desktop_store;
 mod persona_store;
@@ -32,7 +33,7 @@ pub use desktop_store::{
     normalize_note,
 };
 pub use persona_store::PersonaError;
-pub use prefill_store::{PrefillProposalLookup, QueuePrefillDraftParams, QueuePrefillResult};
+pub use prefill_store::{QueuePrefillDraftParams, QueuePrefillResult};
 pub use scoring_store::DraftSaveOutcome;
 pub use search::{
     Fts5TableSpec, ParsedSearchQuery, append_fts5_search_predicates, build_search_text_norm,

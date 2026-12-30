@@ -1,3 +1,6 @@
+use crate::apply_rules_store::{
+    insert_apply_rule_for_import_conn, list_apply_rules_conn, update_apply_rule_for_import_conn,
+};
 use crate::desktop_store::{
     CURRENT_DESKTOP_SCHEMA_VERSION, get_quiet_hours_conn, get_sync_state_conn,
     list_filter_profiles_conn, reevaluate_all_jobs_conn,
@@ -14,9 +17,10 @@ use radar_core::{
     PERSONA_MAX_COUNT, Platform, PlatformPreferenceExport, PrefillPricingConfig, ProxyMode,
     RestoreResult, SETTINGS_EXPORT_SCHEMA_VERSION, SettingsExport, SettingsImportMode,
     SettingsImportPreview, SettingsImportResult, clamp_moli_timeouts, format_utc_secs,
-    strip_proxy_credentials, truncate_utc_secs, validate_backup_retention_count,
-    validate_cleanup_cutoff_days, validate_hhmm_pair, validate_notification_batch_threshold,
-    validate_persona_export, validate_proposal_auto_sync_settings, validate_proxy_url,
+    strip_proxy_credentials, truncate_utc_secs, validate_apply_rule,
+    validate_backup_retention_count, validate_cleanup_cutoff_days, validate_hhmm_pair,
+    validate_notification_batch_threshold, validate_persona_export,
+    validate_proposal_auto_sync_settings, validate_proxy_url,
     validate_tracked_event_retention_days, validate_ui_zoom,
 };
 use rusqlite::{Connection, OpenFlags, params};
@@ -145,6 +149,16 @@ fn validate_settings_export(export: &SettingsExport) -> Result<(), StorageError>
         .map_err(StorageError::SettingsImport)?;
     validate_backup_retention_count(export.backup_retention_count)
         .map_err(StorageError::SettingsImport)?;
+    let mut seen_rule_ids = HashSet::new();
+    for rule in &export.apply_rules {
+        if rule.id > 0 && !seen_rule_ids.insert(rule.id) {
+            return Err(StorageError::SettingsImport(format!(
+                "duplicate apply rule id {} in import file",
+                rule.id
+            )));
+        }
+        validate_apply_rule(rule).map_err(StorageError::SettingsImport)?;
+    }
     Ok(())
 }
 
@@ -1111,6 +1125,7 @@ impl DesktopStore {
         let sync = get_sync_state_conn(&conn)?;
         let quiet_hours_config = get_quiet_hours_conn(&conn)?;
         let filter_profiles = list_filter_profiles_conn(&conn)?;
+        let apply_rules = list_apply_rules_conn(&conn)?;
         let prefill_cfg = get_prefill_settings_conn(&conn)?;
         let apply_policy = get_apply_policy_conn(&conn)?;
         let ai_settings = get_ai_settings_conn(&conn)?;
@@ -1204,6 +1219,8 @@ impl DesktopStore {
             update_channel: sync.update_channel,
             update_auto_check: sync.update_auto_check,
             tuning: sync.tuning.clamped(),
+            default_apply_action: sync.default_apply_action,
+            apply_rules,
         })
     }
 
@@ -1317,7 +1334,8 @@ impl DesktopStore {
                  backup_retention_count = ?28,
                  update_channel = ?29,
                  update_auto_check = ?30,
-                 tuning_json = ?31
+                 tuning_json = ?31,
+                 default_apply_action = ?32
              WHERE id = 1",
             params![
                 export.theme_mode.as_str(),
@@ -1351,6 +1369,7 @@ impl DesktopStore {
                 export.update_channel.as_str(),
                 export.update_auto_check as i64,
                 tuning_json,
+                export.default_apply_action.as_str(),
             ],
         )?;
         let d = export.drafting_model_config.normalized();
@@ -1488,6 +1507,30 @@ impl DesktopStore {
                 export.default_persona_id.as_deref().unwrap_or(""),
                 mode,
             )?;
+        }
+
+        // Import Apply Rules after filter_profiles and personas without ID remapping (#63):
+        // missing optional FK targets are cleared back to NULL/inherit automatically.
+        let existing_rule_ids: HashSet<i64> = list_apply_rules_conn(&tx)?
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        match mode {
+            SettingsImportMode::Merge => {
+                for rule in &export.apply_rules {
+                    if rule.id > 0 && existing_rule_ids.contains(&rule.id) {
+                        update_apply_rule_for_import_conn(&tx, rule)?;
+                    } else {
+                        insert_apply_rule_for_import_conn(&tx, rule, rule.id > 0)?;
+                    }
+                }
+            }
+            SettingsImportMode::Replace => {
+                tx.execute("DELETE FROM apply_rules", [])?;
+                for rule in &export.apply_rules {
+                    insert_apply_rule_for_import_conn(&tx, rule, rule.id > 0)?;
+                }
+            }
         }
 
         // Reset `proposal_sync_state` on import so stale cursors cannot break #13 syncing.

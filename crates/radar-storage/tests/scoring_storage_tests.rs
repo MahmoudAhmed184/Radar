@@ -623,7 +623,7 @@ fn v26_to_v27_migration_persists_bands_weights_tier_reasons_and_provenance() {
         let ver: i64 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 39);
+        assert_eq!(ver, radar_storage::CURRENT_DESKTOP_SCHEMA_VERSION);
         for col in [
             "baseline_score",
             "baseline_sub_scores_json",
@@ -644,7 +644,7 @@ fn v26_to_v27_migration_persists_bands_weights_tier_reasons_and_provenance() {
         .unwrap()
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(v39_ver, 39);
+    assert_eq!(v39_ver, radar_storage::CURRENT_DESKTOP_SCHEMA_VERSION);
     let mut bridge_dec = static_rec.clone();
     bridge_dec.model_name = Some("bridge:chatgpt".into());
     bridge_dec.thinking_level = None;

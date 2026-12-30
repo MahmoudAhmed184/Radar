@@ -32,32 +32,6 @@ pub struct QueuePrefillDraftParams {
     pub mark_job_read: bool,
 }
 
-/// Result of looking up the best existing proposal text for notification Prefill (`#16`).
-#[derive(Debug, Clone, PartialEq)]
-pub enum PrefillProposalLookup {
-    Draft(Box<ProposalDraft>),
-    Template(ResolvedDefaultTemplate),
-    None,
-}
-
-impl PrefillProposalLookup {
-    pub fn proposal_source(&self) -> &'static str {
-        match self {
-            PrefillProposalLookup::Draft(_) => "draft",
-            PrefillProposalLookup::Template(_) => "template",
-            PrefillProposalLookup::None => "none",
-        }
-    }
-
-    pub fn proposal_text(&self) -> Option<&str> {
-        match self {
-            PrefillProposalLookup::Draft(d) => Some(d.draft_text.trim()),
-            PrefillProposalLookup::Template(r) => Some(r.template.body.trim()),
-            PrefillProposalLookup::None => None,
-        }
-    }
-}
-
 /// Outcome of attempting to atomically supersede/queue a Prefill draft.
 #[derive(Debug, Clone)]
 pub enum QueuePrefillResult {
@@ -348,6 +322,19 @@ fn clean_optional_category(raw: Option<&str>) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+pub(crate) fn list_default_templates_conn(
+    conn: &Connection,
+) -> Result<Vec<DefaultTemplate>, StorageError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, name, category, normalized_category, body, is_default, updated_at
+         FROM default_templates
+         ORDER BY is_default DESC, id ASC",
+    )?;
+    let rows = stmt.query_map([], row_to_default_template)?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(StorageError::from)
+}
+
 impl DesktopStore {
     // --- `#32` Singleton Prefill Pricing & Delivery Settings ---
 
@@ -368,14 +355,7 @@ impl DesktopStore {
 
     pub fn list_default_templates(&self) -> Result<Vec<DefaultTemplate>, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, name, category, normalized_category, body, is_default, updated_at
-             FROM default_templates
-             ORDER BY is_default DESC, id ASC",
-        )?;
-        let rows = stmt.query_map([], row_to_default_template)?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(StorageError::from)
+        list_default_templates_conn(&conn)
     }
 
     pub fn get_default_template(&self, id: i64) -> Result<Option<DefaultTemplate>, StorageError> {
@@ -576,63 +556,49 @@ impl DesktopStore {
         }))
     }
 
-    /// Read-only proposal lookup for notification Prefill (`#16`):
-    /// 1. Non-blank `drafts` matching `job_id` or `(job_id IS NULL AND platform AND external_job_id)`,
-    ///    ordered strictly by status `queued` -> `final` -> `draft`, then `job_id` match before
-    ///    `(platform, external_job_id)` match, then newest `updated_at DESC, id DESC`.
-    /// 2. Falls back to `#19`'s static `default_templates` via `normalized_category` -> `is_default = 1`.
-    /// 3. Returns `PrefillProposalLookup::None` when neither yields non-blank text.
-    pub fn lookup_prefill_proposal(
+    /// Read-only reusable draft lookup shared by app **Apply** and notification **Prefill** (`#16`, `#63`):
+    /// returns the highest-priority non-blank saved draft matching `job_id` or
+    /// `(job_id IS NULL AND platform AND external_job_id)`, ordered strictly by status
+    /// `queued` -> `final` -> `draft`, then `job_id` match before `(platform, external_job_id)`,
+    /// then newest `updated_at DESC, id DESC`.
+    pub fn find_reusable_draft_for_job(
         &self,
         job: &DesktopJob,
-    ) -> Result<PrefillProposalLookup, StorageError> {
-        let draft = {
-            let conn = self.conn.lock().expect("desktop db mutex poisoned");
-            // Filter blank text in Rust via `str::trim()` so tabs, newlines, CRs, and Unicode
-            // whitespace are all treated as blank (SQLite's single-arg `trim()` strips only ' ').
-            let mut stmt = conn.prepare(
-                "SELECT id, job_id, platform, external_job_id, system_prompt_id, template_id,
-                        prompt_template_id, draft_text, model_name, execution_mode, provider,
-                        prompt_snapshot, suggested_bid, suggested_days, currency, request_id,
-                        error_reason, expires_at, user_edited, style_example_ids_json,
-                        linter_flags_json, persona_id, persona_name, status, created_at, updated_at
-                 FROM drafts
-                 WHERE (job_id = ?1 OR (job_id IS NULL AND platform = ?2 AND external_job_id = ?3))
-                   AND status IN ('queued', 'final', 'draft')
-                   AND trim(draft_text, char(9, 10, 11, 12, 13, 32)) != ''
-                 ORDER BY
-                     CASE status
-                         WHEN 'queued' THEN 0
-                         WHEN 'final' THEN 1
-                         WHEN 'draft' THEN 2
-                     END ASC,
-                     CASE WHEN job_id = ?1 THEN 0 ELSE 1 END ASC,
-                     updated_at DESC,
-                     id DESC",
-            )?;
-            let mut rows = stmt.query_map(
-                params![job.id, job.job.platform.as_str(), job.job.external_id],
-                row_to_draft,
-            )?;
-            let mut matched = None;
-            for row in rows.by_ref() {
-                let d = row?;
-                if !d.draft_text.trim().is_empty() {
-                    matched = Some(d);
-                    break;
-                }
+    ) -> Result<Option<ProposalDraft>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        // Filter blank text in Rust via `str::trim()` so tabs, newlines, CRs, and Unicode
+        // whitespace are all treated as blank (SQLite's single-arg `trim()` strips only ' ').
+        let mut stmt = conn.prepare(
+            "SELECT id, job_id, platform, external_job_id, system_prompt_id, template_id,
+                    prompt_template_id, draft_text, model_name, execution_mode, provider,
+                    prompt_snapshot, suggested_bid, suggested_days, currency, request_id,
+                    error_reason, expires_at, user_edited, style_example_ids_json,
+                    linter_flags_json, persona_id, persona_name, status, created_at, updated_at
+             FROM drafts
+             WHERE (job_id = ?1 OR (job_id IS NULL AND platform = ?2 AND external_job_id = ?3))
+               AND status IN ('queued', 'final', 'draft')
+               AND trim(draft_text, char(9, 10, 11, 12, 13, 32)) != ''
+             ORDER BY
+                 CASE status
+                     WHEN 'queued' THEN 0
+                     WHEN 'final' THEN 1
+                     WHEN 'draft' THEN 2
+                 END ASC,
+                 CASE WHEN job_id = ?1 THEN 0 ELSE 1 END ASC,
+                 updated_at DESC,
+                 id DESC",
+        )?;
+        let mut rows = stmt.query_map(
+            params![job.id, job.job.platform.as_str(), job.job.external_id],
+            row_to_draft,
+        )?;
+        for row in rows.by_ref() {
+            let d = row?;
+            if !d.draft_text.trim().is_empty() {
+                return Ok(Some(d));
             }
-            matched
-        };
-        if let Some(d) = draft {
-            return Ok(PrefillProposalLookup::Draft(Box::new(d)));
         }
-        if let Some(tpl) =
-            self.resolve_default_template_for_job(job.job.platform, job.job.category.as_deref())?
-        {
-            return Ok(PrefillProposalLookup::Template(tpl));
-        }
-        Ok(PrefillProposalLookup::None)
+        Ok(None)
     }
 
     // --- `#19` Prefill Draft Lifecycle ---

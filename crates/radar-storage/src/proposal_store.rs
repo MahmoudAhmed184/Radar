@@ -1345,6 +1345,60 @@ pub(crate) fn update_ai_settings_conn(
     Ok(())
 }
 
+pub(crate) fn get_last_used_template_id_conn(
+    conn: &Connection,
+) -> Result<Option<i64>, StorageError> {
+    conn.query_row(
+        "SELECT last_used_template_id FROM sync_state WHERE id = 1",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(StorageError::from)
+}
+
+pub(crate) fn list_system_prompts_conn(
+    conn: &Connection,
+) -> Result<Vec<SystemPrompt>, StorageError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, name, prompt_text, is_default, updated_at
+         FROM system_prompts ORDER BY is_default DESC, id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        let updated_raw: String = r.get(4)?;
+        Ok(SystemPrompt {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            prompt_text: r.get(2)?,
+            is_default: r.get::<_, i64>(3)? != 0,
+            updated_at: parse_dt(Some(updated_raw)).unwrap_or_else(Utc::now),
+        })
+    })?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(StorageError::from)
+}
+
+pub(crate) fn list_prompt_templates_conn(
+    conn: &Connection,
+) -> Result<Vec<PromptTemplate>, StorageError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, name, category, body, system_prompt_id, updated_at
+         FROM prompt_templates ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        let updated_raw: String = r.get(5)?;
+        Ok(PromptTemplate {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            category: r.get(2)?,
+            body: r.get(3)?,
+            system_prompt_id: r.get(4)?,
+            updated_at: parse_dt(Some(updated_raw)).unwrap_or_else(Utc::now),
+        })
+    })?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(StorageError::from)
+}
+
 impl DesktopStore {
     // --- Drafting and bridge settings (zero secrets in SQLite) ---
 
@@ -1360,12 +1414,7 @@ impl DesktopStore {
 
     pub fn get_last_used_template_id(&self) -> Result<Option<i64>, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        conn.query_row(
-            "SELECT last_used_template_id FROM sync_state WHERE id = 1",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(StorageError::from)
+        get_last_used_template_id_conn(&conn)
     }
 
     pub fn set_last_used_template_id(&self, template_id: Option<i64>) -> Result<(), StorageError> {
@@ -1390,22 +1439,7 @@ impl DesktopStore {
 
     pub fn list_system_prompts(&self) -> Result<Vec<SystemPrompt>, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, name, prompt_text, is_default, updated_at
-             FROM system_prompts ORDER BY is_default DESC, id ASC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            let updated_raw: String = r.get(4)?;
-            Ok(SystemPrompt {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                prompt_text: r.get(2)?,
-                is_default: r.get::<_, i64>(3)? != 0,
-                updated_at: parse_dt(Some(updated_raw)).unwrap_or_else(Utc::now),
-            })
-        })?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(StorageError::from)
+        list_system_prompts_conn(&conn)
     }
 
     pub fn create_system_prompt(
@@ -1550,23 +1584,7 @@ impl DesktopStore {
 
     pub fn list_prompt_templates(&self) -> Result<Vec<PromptTemplate>, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, name, category, body, system_prompt_id, updated_at
-             FROM prompt_templates ORDER BY id ASC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            let updated_raw: String = r.get(5)?;
-            Ok(PromptTemplate {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                category: r.get(2)?,
-                body: r.get(3)?,
-                system_prompt_id: r.get(4)?,
-                updated_at: parse_dt(Some(updated_raw)).unwrap_or_else(Utc::now),
-            })
-        })?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(StorageError::from)
+        list_prompt_templates_conn(&conn)
     }
 
     pub fn create_prompt_template(

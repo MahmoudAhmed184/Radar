@@ -9,8 +9,8 @@ use crate::{
 };
 use chrono::Utc;
 use radar_core::{
-    AnalyticsTimeRange, AnalyticsTimezone, BackupCadence, BrowserFallbackConfig, CompiledProfile,
-    CoverageWarning, DEFAULT_BACKUP_RETENTION_COUNT, DEFAULT_CLEANUP_CUTOFF_DAYS,
+    AnalyticsTimeRange, AnalyticsTimezone, ApplyAction, BackupCadence, BrowserFallbackConfig,
+    CompiledProfile, CoverageWarning, DEFAULT_BACKUP_RETENTION_COUNT, DEFAULT_CLEANUP_CUTOFF_DAYS,
     DEFAULT_HIGH_SCORE_THRESHOLD, DEFAULT_MID_SCORE_THRESHOLD, DEFAULT_MOLI_PATH,
     DEFAULT_MOLI_PROCESS_TIMEOUT_SECS, DEFAULT_MOLI_READINESS_TIMEOUT_SECS,
     DEFAULT_NOTIFICATION_BATCH_THRESHOLD, DEFAULT_TRACKED_EVENT_RETENTION_DAYS, DEFAULT_UI_ZOOM,
@@ -148,6 +148,7 @@ pub struct SyncState {
     pub update_auto_check: bool,
     pub update_server_url: String,
     pub tuning: TuningSettings,
+    pub default_apply_action: ApplyAction,
 }
 
 impl SyncState {
@@ -396,7 +397,7 @@ const FTS_BACKFILL_BATCH_SIZE: usize = 200;
 
 /// Latest desktop SQLite `PRAGMA user_version`. Keep in sync with the highest migration in
 /// `DesktopStore::init_connection` so existing databases always run newly added migrations.
-pub const CURRENT_DESKTOP_SCHEMA_VERSION: i64 = 39;
+pub const CURRENT_DESKTOP_SCHEMA_VERSION: i64 = 40;
 
 /// Local desktop SQLite (WAL mode) repository mirroring synced/fallback jobs,
 /// filter profiles, quiet hours, local fallback config, and v2 drafting tables:
@@ -709,6 +710,7 @@ impl DesktopStore {
         migrate_v36_to_v37(&mut conn)?;
         migrate_v37_to_v38(&mut conn)?;
         crate::scoring_store::migrate_v38_to_v39(&mut conn)?;
+        crate::apply_rules_store::migrate_v39_to_v40(&mut conn)?;
         crate::analytics::normalize_job_timestamps(&mut conn)?;
         conn.execute_batch("PRAGMA optimize=0x10002;")
             .map_err(|e| map_sqlite_err(path, e))?;
@@ -1683,6 +1685,25 @@ impl DesktopStore {
             params![normalized],
         )?;
         Ok(normalized)
+    }
+
+    pub fn get_default_apply_action(&self) -> Result<ApplyAction, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let raw: String = conn.query_row(
+            "SELECT default_apply_action FROM sync_state WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(ApplyAction::from_str(&raw).unwrap_or(ApplyAction::PrefillTemplate))
+    }
+
+    pub fn set_default_apply_action(&self, action: ApplyAction) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET default_apply_action = ?1 WHERE id = 1",
+            params![action.as_str()],
+        )?;
+        Ok(())
     }
 
     /// Flushes WAL pages into the main database file (`PRAGMA wal_checkpoint(TRUNCATE)`) and
@@ -3605,7 +3626,8 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
                 last_history_prune_at, tracked_event_retention_days,
                 auto_backup_enabled, backup_cadence, backup_retention_count,
                 backup_dir, last_auto_backup_at,
-                update_channel, update_auto_check, update_server_url, tuning_json
+                update_channel, update_auto_check, update_server_url, tuning_json,
+                default_apply_action
          FROM sync_state WHERE id = 1",
     )?;
     stmt.query_row([], |r| {
@@ -3635,6 +3657,7 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
         let update_auto_check = r.get::<_, i64>(41)? != 0;
         let update_server_url_raw: String = r.get(42)?;
         let tuning_json: String = r.get(43)?;
+        let default_apply_action_raw = crate::col_str(r, 44)?;
         let tuning = TuningSettings::from_json_clamped(&tuning_json);
         let (readiness_secs, process_secs) = clamp_moli_timeouts(
             u64::try_from(readiness_raw).unwrap_or(DEFAULT_MOLI_READINESS_TIMEOUT_SECS),
@@ -3715,6 +3738,8 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
             update_auto_check,
             update_server_url: update_server_url_raw.trim().to_string(),
             tuning,
+            default_apply_action: ApplyAction::from_str(default_apply_action_raw)
+                .unwrap_or(ApplyAction::PrefillTemplate),
         })
     })
     .map_err(StorageError::from)
