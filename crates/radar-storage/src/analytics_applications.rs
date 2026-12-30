@@ -1,10 +1,4 @@
-//! Read-only Applications analytics queries backing the Analytics -> Applications tab (#9).
-//!
-//! Computes real proposal outcome funnels, multi-dimension breakdowns (including draft-based
-//! attribution and score tiers), response speed vs. outcome, quota efficiency, USD bid value
-//! totals, and strictly platform-scoped bid comparison charts (`avg_offer_amount` on
-//! Mostaql/Kafiil, `agreed_price`/`agreed_duration_days` on Kafiil only, and
-//! `ongoing_communications` activity on Mostaql only).
+//! Read-only Applications analytics queries for Analytics -> Applications.
 
 use crate::StorageError;
 use crate::analytics::{
@@ -24,19 +18,12 @@ use rusqlite::types::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 
-/// Half-open response-speed bucket labels (`submitted_at - posted_at`).
-pub const RESPONSE_SPEED_LABELS: [&str; 6] = ["<15m", "15m–1h", "1–6h", "6–24h", "1–3d", "3d+"];
+const RESPONSE_SPEED_LABELS: [&str; 6] = ["<15m", "15m–1h", "1–6h", "6–24h", "1–3d", "3d+"];
+const OFFER_COUNT_LABELS: [&str; 6] = ["0", "1–4", "5–9", "10–19", "20+", "Unknown"];
+const DURATION_BUCKET_LABELS: [&str; 5] = ["1–3d", "4–7d", "8–14d", "15–30d", "31d+"];
+const COMMS_BUCKET_LABELS: [&str; 5] = ["0", "1", "2–3", "4–5", "6+"];
 
-/// Offer-count competition bucket labels.
-pub const OFFER_COUNT_LABELS: [&str; 6] = ["0", "1–4", "5–9", "10–19", "20+", "Unknown"];
-
-/// Kafiil agreed-duration bucket labels (days).
-pub const DURATION_BUCKET_LABELS: [&str; 5] = ["1–3d", "4–7d", "8–14d", "15–30d", "31d+"];
-
-/// Mostaql `ongoing_communications` bucket labels.
-pub const COMMS_BUCKET_LABELS: [&str; 5] = ["0", "1", "2–3", "4–5", "6+"];
-
-/// Dimension selector for the interactive Applications breakdowns panel.
+/// Dimension selector for the Applications breakdowns panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BreakdownDimension {
     #[default]
@@ -67,22 +54,6 @@ impl BreakdownDimension {
         BreakdownDimension::SendMethod,
         BreakdownDimension::Rule,
     ];
-
-    pub fn key(self) -> &'static str {
-        match self {
-            BreakdownDimension::Platform => "platform",
-            BreakdownDimension::Category => "category",
-            BreakdownDimension::Skill => "skill",
-            BreakdownDimension::Language => "language",
-            BreakdownDimension::BudgetBand => "budget",
-            BreakdownDimension::OfferCount => "offers",
-            BreakdownDimension::ScoreTier => "score_tier",
-            BreakdownDimension::Template => "template",
-            BreakdownDimension::Persona => "persona",
-            BreakdownDimension::SendMethod => "send_method",
-            BreakdownDimension::Rule => "rule",
-        }
-    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -134,23 +105,9 @@ impl ProposalResultBucket {
             ProposalResultBucket::Unknown => "Unknown",
         }
     }
-
-    pub fn short_label(self) -> &'static str {
-        match self {
-            ProposalResultBucket::Pending => "Pending",
-            ProposalResultBucket::Won => "Won",
-            ProposalResultBucket::Lost => "Lost",
-            ProposalResultBucket::ClosedNoHire => "Closed",
-            ProposalResultBucket::Withdrawn => "Withdrawn",
-            ProposalResultBucket::Cancelled => "Cancelled",
-            ProposalResultBucket::Unknown => "Unknown",
-        }
-    }
 }
 
-/// Classifies a proposal into a single mutually exclusive result bucket.
-/// Explicit manual outcomes (`Won`, `Lost`, `Withdrawn`) override derived status labels.
-pub fn classify_proposal_result(
+fn classify_proposal_result(
     status: ProposalStatus,
     outcome: Option<ProposalOutcome>,
 ) -> ProposalResultBucket {
@@ -206,7 +163,6 @@ pub struct OutcomeBreakdownRow {
     pub cancelled: u64,
     pub unknown: u64,
     pub decided_count: u64,
-    pub win_rate_of_all_pct: Option<f64>,
     pub win_rate_of_decided_pct: Option<f64>,
     pub bid_usd_total: f64,
     pub bid_usd_count: u64,
@@ -226,7 +182,6 @@ impl OutcomeBreakdownRow {
             cancelled: 0,
             unknown: 0,
             decided_count: 0,
-            win_rate_of_all_pct: None,
             win_rate_of_decided_pct: None,
             bid_usd_total: 0.0,
             bid_usd_count: 0,
@@ -252,14 +207,11 @@ impl OutcomeBreakdownRow {
 
     fn finalize(&mut self) {
         self.decided_count = self.won + self.lost + self.closed_no_hire;
-        self.win_rate_of_all_pct =
-            (self.total > 0).then_some(self.won as f64 * 100.0 / self.total as f64);
         self.win_rate_of_decided_pct =
             (self.decided_count > 0).then_some(self.won as f64 * 100.0 / self.decided_count as f64);
     }
 }
 
-/// All Applications breakdown tables.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OutcomeBreakdowns {
     pub by_platform: Vec<OutcomeBreakdownRow>,
@@ -276,10 +228,8 @@ pub struct OutcomeBreakdowns {
     pub by_persona: Vec<OutcomeBreakdownRow>,
     pub by_send_method: Vec<OutcomeBreakdownRow>,
     pub draft_linked_proposals: u64,
-    pub rule_attribution_available: bool,
 }
 
-/// Response speed (`submitted_at - posted_at`) vs. outcome summary.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResponseSpeedSummary {
     pub buckets: Vec<OutcomeBreakdownRow>,
@@ -288,10 +238,8 @@ pub struct ResponseSpeedSummary {
     pub negative_delta_skipped: u64,
     pub median_secs: Option<i64>,
     pub won_median_secs: Option<i64>,
-    pub non_won_median_secs: Option<i64>,
 }
 
-/// Per-platform bid quota efficiency entry.
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuotaEfficiencyRow {
     pub platform: Platform,
@@ -303,40 +251,27 @@ pub struct QuotaEfficiencyRow {
     pub max_bids_limit: Option<u32>,
 }
 
-/// Valid USD proposal value totals and averages with explicit sample counts.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BidValueTotals {
-    pub total_usd: f64,
-    pub total_count: u64,
     pub pending_usd: f64,
     pub pending_count: u64,
     pub won_usd: f64,
     pub won_count: u64,
-    pub lost_usd: f64,
-    pub lost_count: u64,
-    pub closed_usd: f64,
-    pub closed_count: u64,
-    pub withdrawn_or_cancelled_usd: f64,
-    pub withdrawn_or_cancelled_count: u64,
     pub non_usd_or_missing_count: u64,
     pub avg_won_bid_usd: Option<f64>,
     pub avg_lost_bid_usd: Option<f64>,
 }
 
-/// Market `avg_offer_amount` vs. user's bids for a single supported platform.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlatformOfferStats {
     pub platform: Platform,
     pub in_scope: bool,
     pub market_count: u64,
     pub market_stats: Option<BudgetStats>,
-    pub market_mean: Option<f64>,
     pub my_bid_count: u64,
     pub my_bid_median: Option<f64>,
-    pub my_bid_mean: Option<f64>,
 }
 
-/// `avg_offer_amount` comparison scoped strictly to Mostaql and Kafiil.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AvgOfferComparison {
     pub in_scope: bool,
@@ -347,23 +282,19 @@ pub struct AvgOfferComparison {
     pub non_usd_skipped: u64,
 }
 
-/// Simple labeled count bar entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LabeledCount {
     pub label: &'static str,
     pub count: u64,
 }
 
-/// Duration summary statistics in days.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DurationStats {
     pub min: u32,
     pub median: f64,
     pub max: u32,
-    pub mean: f64,
 }
 
-/// `agreed_price` and `agreed_duration_days` comparison scoped strictly to Kafiil.
 #[derive(Debug, Clone, PartialEq)]
 pub struct KafiilAgreedMetrics {
     pub in_scope: bool,
@@ -380,17 +311,13 @@ pub struct KafiilAgreedMetrics {
     pub non_usd_price_skipped: u64,
 }
 
-/// Daily tracked communications activity bar point (Mostaql only).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DailyCommsActivity {
     pub date: NaiveDate,
     pub label: String,
     pub comms_increased: u64,
-    pub status_changed: u64,
-    pub total_events: u64,
 }
 
-/// `ongoing_communications` distribution and tracked activity scoped strictly to Mostaql.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MostaqlCommsActivity {
     pub in_scope: bool,
@@ -404,27 +331,16 @@ pub struct MostaqlCommsActivity {
     pub activity_by_day: Vec<DailyCommsActivity>,
 }
 
-/// Headline KPI metrics displayed at the top of the Applications tab.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ApplicationsAnalyticsKpi {
     pub total_proposals: u64,
-    pub pending: u64,
     pub won: u64,
-    pub lost: u64,
-    pub closed_no_hire: u64,
-    pub withdrawn: u64,
-    pub cancelled: u64,
-    pub unknown: u64,
     pub decided_count: u64,
     pub win_rate_of_decided_pct: Option<f64>,
-    pub win_rate_of_all_pct: Option<f64>,
     pub wins_per_10_bids: Option<f64>,
-    pub median_response_secs: Option<i64>,
     pub excluded_unlinked_for_scope: u64,
-    pub time_to_outcome_available: bool,
 }
 
-/// Complete typed Applications analytics report attached to [`crate::AnalyticsReport`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ApplicationsAnalyticsReport {
     pub kpi: ApplicationsAnalyticsKpi,
@@ -439,7 +355,6 @@ pub struct ApplicationsAnalyticsReport {
     pub mostaql_comms: MostaqlCommsActivity,
 }
 
-/// Internal result bundle returned to `query_analytics_conn`.
 pub(crate) struct ApplicationsQueryOutput {
     pub report: ApplicationsAnalyticsReport,
     pub linked_proposal_job_ids: HashSet<i64>,
@@ -467,10 +382,6 @@ fn draft_status_rank(status: &str) -> u8 {
 fn should_replace_draft(existing: &DraftAttrib, candidate: &DraftAttrib) -> bool {
     (candidate.rank, candidate.updated_at.as_str(), candidate.id)
         > (existing.rank, existing.updated_at.as_str(), existing.id)
-}
-
-fn has_table(conn: &Connection, name: &str) -> Result<bool, StorageError> {
-    table_exists(conn, name)
 }
 
 fn date_bounds_utc(query: &AnalyticsQuery) -> Option<(String, String)> {
@@ -558,23 +469,25 @@ fn mean_f64(values: &[f64]) -> Option<f64> {
     Some(values.iter().sum::<f64>() / values.len() as f64)
 }
 
-fn compute_duration_stats(values: &mut [u32]) -> Option<DurationStats> {
+fn median_u32(values: &mut [u32]) -> Option<f64> {
     if values.is_empty() {
         return None;
     }
     values.sort_unstable();
     let mid = values.len() / 2;
-    let median = if values.len() % 2 == 1 {
-        f64::from(values[mid])
+    if values.len() % 2 == 1 {
+        Some(f64::from(values[mid]))
     } else {
-        (f64::from(values[mid - 1]) + f64::from(values[mid])) / 2.0
-    };
-    let sum: f64 = values.iter().map(|&d| f64::from(d)).sum();
+        Some((f64::from(values[mid - 1]) + f64::from(values[mid])) / 2.0)
+    }
+}
+
+fn compute_duration_stats(values: &mut [u32]) -> Option<DurationStats> {
+    let median = median_u32(values)?;
     Some(DurationStats {
         min: values[0],
         median,
         max: values[values.len() - 1],
-        mean: sum / values.len() as f64,
     })
 }
 
@@ -713,7 +626,7 @@ fn empty_budget_buckets() -> [BudgetBucket; 7] {
 
 fn read_policy_thresholds(conn: &Connection) -> (u8, u8) {
     let defaults = ApplyPolicy::default();
-    if !has_table(conn, "apply_policies").unwrap_or(false) {
+    if !table_exists(conn, "apply_policies").unwrap_or(false) {
         return defaults.normalized_band_thresholds();
     }
     conn.query_row(
@@ -744,7 +657,7 @@ fn load_latest_score_tiers(
     mid: u8,
 ) -> Result<HashMap<i64, ScoreTier>, StorageError> {
     let mut map = HashMap::new();
-    if !has_table(conn, "apply_decisions")? {
+    if !table_exists(conn, "apply_decisions")? {
         return Ok(map);
     }
     let mut stmt = conn.prepare_cached(
@@ -784,7 +697,7 @@ struct LoadedDrafts {
 
 fn load_sync_quotas(conn: &Connection) -> Result<HashMap<Platform, SyncQuota>, StorageError> {
     let mut map = HashMap::new();
-    if !has_table(conn, "proposal_sync_state")? {
+    if !table_exists(conn, "proposal_sync_state")? {
         return Ok(map);
     }
     let mut stmt = conn.prepare_cached(
@@ -820,7 +733,7 @@ fn load_drafts_and_funnel(
     let mut by_ext: HashMap<(Platform, String), DraftAttrib> = HashMap::new();
     let mut funnel = DraftFunnelCounts::default();
 
-    if !has_table(conn, "drafts")? {
+    if !table_exists(conn, "drafts")? {
         return Ok(LoadedDrafts {
             by_job_id,
             by_ext,
@@ -828,9 +741,9 @@ fn load_drafts_and_funnel(
         });
     }
 
-    let has_pt = has_table(conn, "prompt_templates")?;
-    let has_dt = has_table(conn, "default_templates")?;
-    let has_personas = has_table(conn, "freelancer_personas")?;
+    let has_pt = table_exists(conn, "prompt_templates")?;
+    let has_dt = table_exists(conn, "default_templates")?;
+    let has_personas = table_exists(conn, "freelancer_personas")?;
 
     let pt_col = if has_pt { "pt.name" } else { "NULL" };
     let dt_col = if has_dt { "dt.name" } else { "NULL" };
@@ -956,7 +869,7 @@ fn load_earliest_tracked_offers(
     conn: &Connection,
 ) -> Result<HashMap<(Platform, String), u32>, StorageError> {
     let mut map = HashMap::new();
-    if !has_table(conn, "tracked_events")? {
+    if !table_exists(conn, "tracked_events")? {
         return Ok(map);
     }
     let mut stmt = conn.prepare_cached(
@@ -1056,14 +969,10 @@ fn query_platform_job_comparisons(
             clauses.push("is_matched = 1".to_string());
         }
 
-        let where_sql = if clauses.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", clauses.join(" AND "))
-        };
         let sql = format!(
             "SELECT platform, currency, client_metrics_json, agreed_price, agreed_duration_days
-             FROM jobs {where_sql}"
+             FROM jobs WHERE {}",
+            clauses.join(" AND ")
         );
         let mut stmt = conn.prepare_cached(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(binds))?;
@@ -1133,10 +1042,8 @@ fn query_platform_job_comparisons(
             platform,
             in_scope,
             market_count: market.len() as u64,
-            market_mean: mean_f64(market),
             market_stats: compute_budget_stats(market),
             my_bid_count: my_bids.len() as u64,
-            my_bid_mean: mean_f64(&my_bids),
             my_bid_median: median_f64(&mut my_bids),
         }
     };
@@ -1155,20 +1062,7 @@ fn query_platform_job_comparisons(
     };
 
     let mut my_kafiil_bids = my_bids_by_platform[platform_index(Platform::Kafiil)].clone();
-    let my_kafiil_duration_median = {
-        my_kafiil_durations.sort_unstable();
-        if my_kafiil_durations.is_empty() {
-            None
-        } else {
-            let mid = my_kafiil_durations.len() / 2;
-            Some(if my_kafiil_durations.len() % 2 == 1 {
-                f64::from(my_kafiil_durations[mid])
-            } else {
-                (f64::from(my_kafiil_durations[mid - 1]) + f64::from(my_kafiil_durations[mid]))
-                    / 2.0
-            })
-        }
-    };
+    let my_kafiil_duration_median = median_u32(my_kafiil_durations);
     let kafiil_agreed = KafiilAgreedMetrics {
         in_scope: kafiil_in_scope,
         price_count: kafiil_agreed_prices.len() as u64,
@@ -1187,15 +1081,14 @@ fn query_platform_job_comparisons(
         non_usd_price_skipped: kafiil_price_non_usd_skipped,
     };
 
-    // Mostaql tracked_events ongoing_communications activity.
     let mut comms_increased_events = 0_u64;
     let mut status_changed_events = 0_u64;
     let mut total_tracked_events = 0_u64;
     let mut distinct_comms_jobs = HashSet::<String>::new();
-    let mut by_day: BTreeMap<NaiveDate, (u64, u64, u64)> = BTreeMap::new();
+    let mut by_day: BTreeMap<NaiveDate, u64> = BTreeMap::new();
     let scope_active = query.scope == AnalyticsScope::Matched || !query.profile_ids.is_empty();
 
-    if mostaql_in_scope && has_table(conn, "tracked_events")? {
+    if mostaql_in_scope && table_exists(conn, "tracked_events")? {
         let mut ev_clauses = vec!["e.platform = 'mostaql'".to_string()];
         let mut ev_binds: Vec<Value> = Vec::new();
         if let Some((start, end)) = date_bounds {
@@ -1229,16 +1122,11 @@ fn query_platform_job_comparisons(
             }
             total_tracked_events += 1;
             let kind = TrackedEventKind::from_str(kind_raw).ok();
-            let day_entry = parse_effective_utc(recorded_raw).map(|dt| {
+            if let Some(dt) = parse_effective_utc(recorded_raw) {
                 let date = local_components_in_tz(dt, query.timezone).0;
-                by_day.entry(date).or_insert((0, 0, 0))
-            });
-            if let Some(entry) = day_entry {
-                entry.2 += 1;
+                let entry = by_day.entry(date).or_insert(0);
                 if kind == Some(TrackedEventKind::CommsIncreased) {
-                    entry.0 += 1;
-                } else if kind == Some(TrackedEventKind::StatusChanged) {
-                    entry.1 += 1;
+                    *entry += 1;
                 }
             }
             if kind == Some(TrackedEventKind::CommsIncreased) {
@@ -1252,12 +1140,10 @@ fn query_platform_job_comparisons(
 
     let activity_by_day = by_day
         .into_iter()
-        .map(|(date, (comms, status, total))| DailyCommsActivity {
+        .map(|(date, comms)| DailyCommsActivity {
             date,
             label: date.format("%b %d").to_string(),
             comms_increased: comms,
-            status_changed: status,
-            total_events: total,
         })
         .collect();
 
@@ -1344,14 +1230,13 @@ pub(crate) fn query_applications_analytics_conn(
         .collect();
     let mut all_response_secs = Vec::<i64>::new();
     let mut won_response_secs = Vec::<i64>::new();
-    let mut non_won_response_secs = Vec::<i64>::new();
     let mut missing_link_or_posted_at = 0_u64;
     let mut negative_delta_skipped = 0_u64;
 
     let mut excluded_unlinked_for_scope = 0_u64;
     let mut linked_proposal_job_ids = HashSet::<i64>::new();
 
-    if has_table(conn, "proposals")? {
+    if table_exists(conn, "proposals")? {
         let mut clauses = Vec::new();
         let mut binds: Vec<Value> = Vec::new();
         if let Some((start, end)) = &date_bounds {
@@ -1457,8 +1342,6 @@ pub(crate) fn query_applications_analytics_conn(
             if let Some(usd) = valid_usd {
                 result_usd_totals[bucket_idx] += usd;
                 result_usd_counts[bucket_idx] += 1;
-                values.total_usd += usd;
-                values.total_count += 1;
                 my_bids_by_platform[platform_index(platform)].push(usd);
                 match bucket {
                     ProposalResultBucket::Pending => {
@@ -1471,19 +1354,9 @@ pub(crate) fn query_applications_analytics_conn(
                         won_bids.push(usd);
                     }
                     ProposalResultBucket::Lost => {
-                        values.lost_usd += usd;
-                        values.lost_count += 1;
                         lost_bids.push(usd);
                     }
-                    ProposalResultBucket::ClosedNoHire => {
-                        values.closed_usd += usd;
-                        values.closed_count += 1;
-                    }
-                    ProposalResultBucket::Withdrawn | ProposalResultBucket::Cancelled => {
-                        values.withdrawn_or_cancelled_usd += usd;
-                        values.withdrawn_or_cancelled_count += 1;
-                    }
-                    ProposalResultBucket::Unknown => {}
+                    _ => {}
                 }
             } else {
                 values.non_usd_or_missing_count += 1;
@@ -1496,10 +1369,8 @@ pub(crate) fn query_applications_analytics_conn(
                 my_kafiil_durations.push(days);
             }
 
-            // Platform
             platform_rows[platform_index(platform)].record(bucket, valid_usd);
 
-            // Category
             let raw_cat = prop_cat
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1518,7 +1389,7 @@ pub(crate) fn query_applications_analytics_conn(
                 valid_usd,
             );
 
-            // Skills (union of proposal + linked job skills, normalized Arabic/English dedup).
+            // Union of proposal + linked job skills, normalized for Arabic/English dedup.
             row_seen_norms.clear();
             row_seen_raws.clear();
             for json_str in [Some(prop_skills_json), job_skills_json]
@@ -1554,7 +1425,6 @@ pub(crate) fn query_applications_analytics_conn(
                 }
             }
 
-            // Language
             record_map_row(
                 &mut language_map,
                 language_label(prop_lang).to_string(),
@@ -1562,7 +1432,6 @@ pub(crate) fn query_applications_analytics_conn(
                 valid_usd,
             );
 
-            // Budget band (from linked job USD midpoint)
             let b_idx = if job_id.is_some() {
                 compute_budget_band_for_job(job_budget_min, job_budget_max, job_currency)
             } else {
@@ -1570,7 +1439,7 @@ pub(crate) fn query_applications_analytics_conn(
             };
             budget_rows[b_idx].record(bucket, valid_usd);
 
-            // Offers count (current job count, falling back to earliest tracked snapshot)
+            // Current job offer count, falling back to earliest tracked snapshot.
             let offers = job_offers.and_then(|v| u32::try_from(v).ok()).or_else(|| {
                 let ext = ext_job_id?;
                 if earliest_tracked_offers.is_none() {
@@ -1586,7 +1455,7 @@ pub(crate) fn query_applications_analytics_conn(
             });
             offer_rows[offer_bucket_index(offers)].record(bucket, valid_usd);
 
-            // Score tier (aligned with #6 / #92 apply_policies bands)
+            // Score tier from apply_policies bands.
             let score_idx = match job_id.and_then(|jid| score_tiers.get(&jid).copied()) {
                 Some(ScoreTier::High) => 0,
                 Some(ScoreTier::Mid) => 1,
@@ -1640,7 +1509,7 @@ pub(crate) fn query_applications_analytics_conn(
                 );
             }
 
-            // Response speed (`submitted_at - posted_at` only; never falls back to `scraped_at`)
+            // Uses submitted_at - posted_at only; never falls back to scraped_at.
             match (
                 submitted_at_raw.and_then(parse_effective_utc),
                 job_posted_raw.and_then(parse_effective_utc),
@@ -1654,8 +1523,6 @@ pub(crate) fn query_applications_analytics_conn(
                         all_response_secs.push(delta);
                         if bucket == ProposalResultBucket::Won {
                             won_response_secs.push(delta);
-                        } else {
-                            non_won_response_secs.push(delta);
                         }
                     }
                 }
@@ -1671,12 +1538,9 @@ pub(crate) fn query_applications_analytics_conn(
 
     let total_proposals: u64 = result_counts.iter().sum();
     draft_funnel.sent_proposals = total_proposals;
-    let pending = result_counts[ProposalResultBucket::Pending as usize];
     let won = result_counts[ProposalResultBucket::Won as usize];
     let lost = result_counts[ProposalResultBucket::Lost as usize];
     let closed_no_hire = result_counts[ProposalResultBucket::ClosedNoHire as usize];
-    let withdrawn = result_counts[ProposalResultBucket::Withdrawn as usize];
-    let cancelled = result_counts[ProposalResultBucket::Cancelled as usize];
     let unknown = result_counts[ProposalResultBucket::Unknown as usize];
     let decided_count = won + lost + closed_no_hire;
 
@@ -1775,7 +1639,6 @@ pub(crate) fn query_applications_analytics_conn(
     let sample_count = all_response_secs.len() as u64;
     let median_response_secs = median_i64(&mut all_response_secs);
     let won_median_secs = median_i64(&mut won_response_secs);
-    let non_won_median_secs = median_i64(&mut non_won_response_secs);
 
     let (avg_offer_comparison, kafiil_agreed, mostaql_comms) = query_platform_job_comparisons(
         conn,
@@ -1787,23 +1650,13 @@ pub(crate) fn query_applications_analytics_conn(
 
     let kpi = ApplicationsAnalyticsKpi {
         total_proposals,
-        pending,
         won,
-        lost,
-        closed_no_hire,
-        withdrawn,
-        cancelled,
-        unknown,
         decided_count,
         win_rate_of_decided_pct: (decided_count > 0)
             .then_some(won as f64 * 100.0 / decided_count as f64),
-        win_rate_of_all_pct: (total_proposals > 0)
-            .then_some(won as f64 * 100.0 / total_proposals as f64),
         wins_per_10_bids: (total_proposals > 0)
             .then_some(won as f64 * 10.0 / total_proposals as f64),
-        median_response_secs,
         excluded_unlinked_for_scope,
-        time_to_outcome_available: false,
     };
 
     Ok(ApplicationsQueryOutput {
@@ -1826,7 +1679,6 @@ pub(crate) fn query_applications_analytics_conn(
                 by_persona: finalize_sorted_rows(persona_map, Some(15)),
                 by_send_method: finalize_sorted_rows(send_method_map, None),
                 draft_linked_proposals,
-                rule_attribution_available: false,
             },
             response_speed: ResponseSpeedSummary {
                 buckets: speed_rows,
@@ -1835,7 +1687,6 @@ pub(crate) fn query_applications_analytics_conn(
                 negative_delta_skipped,
                 median_secs: median_response_secs,
                 won_median_secs,
-                non_won_median_secs,
             },
             quota_efficiency,
             values,

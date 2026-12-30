@@ -814,7 +814,7 @@ fn applications_analytics_counts_real_proposals_outcomes_breakdowns_speed_and_sc
         false,
     );
 
-    // Job with NULL posted_at (must NOT fall back to scraped_at for response speed!).
+    // Job with NULL posted_at (must not fall back to scraped_at for response speed).
     let j_no_posted = insert_job(
         "n1",
         Platform::Nafezly,
@@ -891,8 +891,8 @@ fn applications_analytics_counts_real_proposals_outcomes_breakdowns_speed_and_sc
         })
         .unwrap();
 
-    // Draft created 35 days ago (OUTSIDE 30d draft funnel!) linked to j_won sent inside 30d!
-    // Must STILL attribute template/persona/send method to j_won's proposal.
+    // Draft created 35 days ago (outside 30d funnel) linked to j_won sent inside 30d;
+    // must still attribute template/persona/send method to j_won.
     let old_draft = store
         .create_draft(&ProposalDraft {
             id: 0,
@@ -1017,8 +1017,8 @@ fn applications_analytics_counts_real_proposals_outcomes_breakdowns_speed_and_sc
             .unwrap();
     }
 
-    // Sync proposals covering ALL 6 core buckets + an unlinked hidden proposal + non-USD bid.
-    // Notice j_won, j_lost, j_kafiil, j_no_posted have jobs.is_applied == 0!
+    // Proposals covering all 6 core buckets plus an unlinked hidden proposal and a non-USD bid.
+    // j_won, j_lost, j_kafiil, and j_no_posted all have jobs.is_applied == 0.
     store
         .ingest_synced_proposals(&ProposalSyncPayload {
             platform: Platform::Mostaql,
@@ -1049,7 +1049,7 @@ fn applications_analytics_counts_real_proposals_outcomes_breakdowns_speed_and_sc
                     body: Some("Body".into()),
                     submitted_at: Some(now - Duration::days(5) + Duration::hours(4)),
                 },
-                // Unlinked closed-without-hire proposal (soft-hidden too -> must still count!).
+                // Unlinked closed-without-hire proposal (soft-hidden, must still count).
                 SyncedProposal {
                     external_bid_id: Some("b3".into()),
                     external_job_id: Some("unlinked-closed".into()),
@@ -1154,36 +1154,34 @@ fn applications_analytics_counts_real_proposals_outcomes_breakdowns_speed_and_sc
     let report = store.query_analytics(&AnalyticsQuery::new(now)).unwrap();
     let apps = &report.applications;
 
-    // 1. Real proposal KPI replaces jobs.is_applied (which is 0!).
+    // Real proposal KPI replaces jobs.is_applied (which is 0).
     assert_eq!(report.kpi.proposals_count, 6);
     assert_eq!(report.kpi.proposals_won, 1);
     assert_eq!(report.kpi.proposals_pending, 1);
     assert_eq!(apps.kpi.total_proposals, 6);
-    assert_eq!(apps.kpi.pending, 1);
     assert_eq!(apps.kpi.won, 1);
-    assert_eq!(apps.kpi.lost, 1); // manual override on Closed b2!
-    assert_eq!(apps.kpi.closed_no_hire, 1); // hidden b3 still counted!
-    assert_eq!(apps.kpi.withdrawn, 1);
-    assert_eq!(apps.kpi.cancelled, 1);
     assert_eq!(apps.kpi.decided_count, 3); // won + lost + closed_no_hire
     assert!((apps.kpi.wins_per_10_bids.unwrap() - (10.0 / 6.0)).abs() < 0.01);
-    assert!(!apps.kpi.time_to_outcome_available);
 
     let find_result =
         |b: ProposalResultBucket| apps.results.iter().find(|r| r.bucket == b).unwrap();
+    assert_eq!(find_result(ProposalResultBucket::Pending).count, 1);
     assert_eq!(find_result(ProposalResultBucket::Won).count, 1);
-    assert_eq!(find_result(ProposalResultBucket::ClosedNoHire).count, 1);
+    assert_eq!(find_result(ProposalResultBucket::Lost).count, 1); // manual override on Closed b2
+    assert_eq!(find_result(ProposalResultBucket::ClosedNoHire).count, 1); // hidden b3 still counted
+    assert_eq!(find_result(ProposalResultBucket::Withdrawn).count, 1);
+    assert_eq!(find_result(ProposalResultBucket::Cancelled).count, 1);
 
-    // 2. USD value totals exclude EUR proposal cleanly.
-    assert!((apps.values.total_usd - 2320.0).abs() < 0.01);
-    assert_eq!(apps.values.total_count, 5);
+    // USD value totals exclude EUR proposal.
     assert_eq!(apps.values.non_usd_or_missing_count, 1);
     assert!((apps.values.pending_usd - 250.0).abs() < 0.01);
     assert!((apps.values.won_usd - 420.0).abs() < 0.01);
-    assert!((apps.values.lost_usd - 1200.0).abs() < 0.01);
+    assert_eq!(apps.values.avg_won_bid_usd, Some(420.0));
+    assert_eq!(apps.values.avg_lost_bid_usd, Some(1200.0));
+    assert!((find_result(ProposalResultBucket::Lost).usd_total - 1200.0).abs() < 0.01);
 
-    // 3. Draft funnel only counts draft created inside 30d window (b2 failed),
-    //    while attribution STILL links the 35d-old draft to j_won!
+    // Draft funnel only counts draft created inside 30d window (b2 failed),
+    // while attribution still links the 35d-old draft to j_won.
     assert_eq!(apps.draft_funnel.total_drafts, 1);
     assert_eq!(apps.draft_funnel.failed, 1);
     assert_eq!(apps.draft_funnel.sent_proposals, 6);
@@ -1206,9 +1204,8 @@ fn applications_analytics_counts_real_proposals_outcomes_breakdowns_speed_and_sc
             .iter()
             .any(|r| r.label == "Direct Gemini API" && r.won == 1)
     );
-    assert!(!apps.breakdowns.rule_attribution_available);
 
-    // 4. Score tier uses apply_policies bands (High 85+, Mid 60-84, Low <60).
+    // Score tier uses apply_policies bands (High 85+, Mid 60-84, Low <60).
     let high_tier = apps
         .breakdowns
         .by_score_tier
@@ -1226,7 +1223,7 @@ fn applications_analytics_counts_real_proposals_outcomes_breakdowns_speed_and_sc
     assert_eq!(apps.breakdowns.high_score_threshold, 85);
     assert_eq!(apps.breakdowns.mid_score_threshold, 60);
 
-    // 5. Offers fallback reads earliest tracked_events snapshot for j_no_posted (7 -> "5–9").
+    // Offers fallback reads earliest tracked_events snapshot for j_no_posted (7 -> "5–9").
     assert_eq!(apps.breakdowns.offers_from_baseline_events, 1);
     assert!(
         apps.breakdowns
@@ -1235,7 +1232,7 @@ fn applications_analytics_counts_real_proposals_outcomes_breakdowns_speed_and_sc
             .any(|r| r.label == "5–9" && r.cancelled == 1)
     );
 
-    // 6. Skill merge counts distinct normalized Rust proposals (j_won + j_lost = 2).
+    // Skill merge counts distinct normalized Rust proposals (j_won + j_lost = 2).
     assert!(
         apps.breakdowns
             .by_skill
@@ -1246,13 +1243,13 @@ fn applications_analytics_counts_real_proposals_outcomes_breakdowns_speed_and_sc
                 && r.lost == 1)
     );
 
-    // 7. Response speed uses ONLY linked posted_at (m1=20m, m2=4h, k1=10m; n1 has NULL posted_at).
+    // Response speed uses only linked posted_at (m1=20m, m2=4h, k1=10m; n1 has NULL posted_at).
     assert_eq!(apps.response_speed.sample_count, 3);
     assert_eq!(apps.response_speed.missing_link_or_posted_at, 3);
     assert_eq!(apps.response_speed.median_secs, Some(1200)); // 20m
     assert_eq!(apps.response_speed.won_median_secs, Some(1200));
 
-    // 8. Quota efficiency includes Mostaql synced quota.
+    // Quota efficiency includes Mostaql synced quota.
     let m_quota = apps
         .quota_efficiency
         .iter()
@@ -1262,7 +1259,7 @@ fn applications_analytics_counts_real_proposals_outcomes_breakdowns_speed_and_sc
     assert_eq!(m_quota.available_bids, Some(18));
     assert_eq!(m_quota.max_bids_limit, Some(30));
 
-    // 9. Platform-scoped comparisons on All platforms.
+    // Platform-scoped comparisons on All platforms.
     assert!(apps.avg_offer_comparison.in_scope);
     assert_eq!(apps.avg_offer_comparison.mostaql.market_count, 1);
     assert_eq!(apps.avg_offer_comparison.kafiil.market_count, 1);
@@ -1276,7 +1273,7 @@ fn applications_analytics_counts_real_proposals_outcomes_breakdowns_speed_and_sc
     assert_eq!(apps.mostaql_comms.comms_increased_events, 1);
     assert_eq!(apps.mostaql_comms.status_changed_events, 1);
 
-    // 10. Filtering to Khamsat excludes all three platform-limited comparisons cleanly.
+    // Khamsat excludes all three platform-limited comparisons.
     let khamsat_report = store
         .query_analytics(&AnalyticsQuery {
             range: AnalyticsTimeRange::Days30,
@@ -1291,7 +1288,7 @@ fn applications_analytics_counts_real_proposals_outcomes_breakdowns_speed_and_sc
     assert!(!khamsat_report.applications.kafiil_agreed.in_scope);
     assert!(!khamsat_report.applications.mostaql_comms.in_scope);
 
-    // 11. Matched scope excludes unlinked proposals and reports the excluded count explicitly.
+    // Matched scope excludes unlinked proposals and reports the excluded count.
     let matched_report = store
         .query_analytics(&AnalyticsQuery {
             range: AnalyticsTimeRange::Days30,

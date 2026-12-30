@@ -24,11 +24,11 @@ const HOUR_LABELS: [&str; 24] = [
     "16", "17", "18", "19", "20", "21", "22", "23",
 ];
 
-pub(crate) fn fmt_count(v: f32) -> String {
+fn fmt_count(v: f32) -> String {
     format!("{v:.0}")
 }
 
-pub(crate) fn fmt_usd(v: f64) -> String {
+fn fmt_usd(v: f64) -> String {
     if v >= 1_000.0 {
         format!("${v:.0}")
             .chars()
@@ -58,7 +58,7 @@ pub(crate) fn fmt_pct(v: Option<f64>) -> String {
     }
 }
 
-pub(crate) fn panel_card(key: &'static str, k: &Kit, content: El) -> El {
+fn panel_card(key: &'static str, k: &Kit, content: El) -> El {
     col()
         .key(key)
         .w_full()
@@ -71,12 +71,7 @@ pub(crate) fn panel_card(key: &'static str, k: &Kit, content: El) -> El {
         .child(content)
 }
 
-pub(crate) fn card_header(
-    title: &'static str,
-    subtitle: Option<String>,
-    trailing: Option<El>,
-    k: &Kit,
-) -> El {
+fn card_header(title: &'static str, subtitle: Option<String>, trailing: Option<El>, k: &Kit) -> El {
     let mut left = col().gap(2.0).min_w(0.0).child(
         text(title)
             .font(k.ty.ui_medium)
@@ -1196,7 +1191,7 @@ fn build_profiles_table_panel(s: &AppState, report: &AnalyticsReport, k: &Kit) -
     )
 }
 
-pub(crate) fn two_up(left: El, right: El, compact: bool) -> El {
+fn two_up(left: El, right: El, compact: bool) -> El {
     if compact {
         col().w_full().min_w(0.0).gap(14.0).child(left).child(right)
     } else {
@@ -1204,9 +1199,9 @@ pub(crate) fn two_up(left: El, right: El, compact: bool) -> El {
             .w_full()
             .min_w(0.0)
             .gap(14.0)
-            .items_start()
-            .child(el().grow(1.0).flex_basis(0.0).min_w(0.0).child(left))
-            .child(el().grow(1.0).flex_basis(0.0).min_w(0.0).child(right))
+            .items_stretch()
+            .child(left.grow(1.0).flex_basis(0.0))
+            .child(right.grow(1.0).flex_basis(0.0))
     }
 }
 
