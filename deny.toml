@@ -8,8 +8,8 @@ unmaintained = "workspace"
 unsound = "all"
 yanked = "warn"
 ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono is marked unmaintained upstream (chronotope/chrono#1768; all versions affected). Migration tracked in https://github.com/MahmoudAhmed184/Radar/issues/125." },
-    { id = "RUSTSEC-2026-0555", reason = "chrono-tz is marked unmaintained upstream (chronotope/chrono#1768; all versions affected). Migration tracked in https://github.com/MahmoudAhmed184/Radar/issues/125." },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is marked unmaintained upstream (chronotope/chrono#1768; all versions affected). Migration tracked in https://github.com/MahmoudAhmed184/Radar/issues/1." },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz is marked unmaintained upstream (chronotope/chrono#1768; all versions affected). Migration tracked in https://github.com/MahmoudAhmed184/Radar/issues/1." },
 ]
 
 [sources]

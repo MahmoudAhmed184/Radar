@@ -3,6 +3,10 @@
 All notable changes to Radar are recorded in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.1.0-alpha.1] - 2026-12-30
+
+Initial alpha release of Radar under a proprietary All Rights Reserved license, with cross-platform desktop builds, headless server, companion extension, and signed self-update pipeline.
+
 ## [0.8.0] - 2026-12-30
 
 Settings redesign with 25 per-feature tabs and a 4-step Apply Rule wizard, split independent workflow pause switches, Apply Rules, Propose with AI, guarded auto-submit and auto-apply on arrival, optional model score checks, RSS polling fallback, SQLite keyset pagination, and advanced tuning controls.
