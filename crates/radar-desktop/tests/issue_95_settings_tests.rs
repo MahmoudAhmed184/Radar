@@ -252,7 +252,7 @@ async fn appearance_inbox_analytics_and_prefill_settings_persist_and_apply_live(
         system_dark: true,
         scale: 1.0,
     };
-    s.open_settings(SettingsTab::Scoring);
+    s.open_settings(SettingsTab::Guardrails);
     let mut rt = Runtime::new(s, view, (1280.0 * 1.25, 800.0 * 1.25), env);
     let pump = |rt: &mut Runtime<AppState>| {
         for _ in 0..4 {
@@ -273,9 +273,12 @@ async fn appearance_inbox_analytics_and_prefill_settings_persist_and_apply_live(
         })
     };
     assert!(has_key(&all_scoring, "pol-quota-stale-hours-input"));
-    // Check Mostaql quota row itself is NOT "Out of date" (Kafiil/Nafezly also have none -> disabled by 0!).
+    // Check Mostaql quota row itself is NOT "Out of date" (quota_stale_hours=0 disables it).
+    rt.update(|st, _| st.open_platform_settings(Some(Platform::Mostaql)));
+    pump(&mut rt);
+    let plat_els = rt.elements();
     assert!(
-        !has_text(&all_scoring, "Out of date"),
+        !has_text(&plat_els, "Out of date"),
         "quota_stale_hours=0 must disable Out of date badge on stale quotas"
     );
 

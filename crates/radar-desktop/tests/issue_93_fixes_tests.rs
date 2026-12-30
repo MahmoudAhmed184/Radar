@@ -677,7 +677,7 @@ fn active_project_limit_does_not_overwrite_profile_cap_and_cleanup_cutoff_persis
         }
         assert_eq!(rt.state.cleanup_cutoff_days, 180);
         assert_eq!(rt.state.cleanup_cutoff_input.text, "180");
-        assert!(any_text_contains(&rt, "more than 180 days"));
+        assert!(any_text_contains(&rt, "older than 180 days"));
         assert_eq!(store.get_sync_state().unwrap().cleanup_cutoff_days, 180);
 
         // Also confirm storage rejects invalid bridge_port (8787 and 0).

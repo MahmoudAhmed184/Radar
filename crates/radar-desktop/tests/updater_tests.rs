@@ -1108,7 +1108,7 @@ fn headless_settings_updates_controls_render_validate_persist_and_suppress_backg
     assert_eq!(evaluate_start_policy(true), Decision::Headless);
     assert!(!evaluate_start_policy(true).allowed());
 
-    // Search routes update queries directly to SettingsTab::Server.
+    // Search routes update queries directly to SettingsTab::About.
     for q in [
         "updates",
         "release channel",
@@ -1116,8 +1116,8 @@ fn headless_settings_updates_controls_render_validate_persist_and_suppress_backg
         "update server url",
     ] {
         assert!(
-            SettingsTab::Server.matches_search(q),
-            "SettingsTab::Server should match search query '{q}'"
+            SettingsTab::About.matches_search(q),
+            "SettingsTab::About should match search query '{q}'"
         );
     }
 
@@ -1134,7 +1134,7 @@ fn headless_settings_updates_controls_render_validate_persist_and_suppress_backg
     s.engine = Some(engine);
     s.reload_from_store_immediate();
     s.set_monitoring_mode(radar_core::MonitoringMode::Local);
-    s.open_settings(SettingsTab::Server);
+    s.open_settings(SettingsTab::About);
 
     let env = Env {
         system_dark: true,
@@ -1150,20 +1150,32 @@ fn headless_settings_updates_controls_render_validate_persist_and_suppress_backg
             .any(|e| !e.exiting && e.key.as_deref() == Some(key))
     };
 
-    // Baseline controls present in Settings -> Server -> Updates.
+    // Baseline controls present in Settings -> About (with custom update server URL under Advanced).
     for key in [
         "updates-section",
         "updates-current-version-badge",
         "updates-check-btn",
         "updates-channel-seg",
         "updates-autocheck-toggle",
-        "updates-server-url-input",
-        "updates-server-url-save-btn",
+        "adv-about-toggle",
     ] {
         assert!(has(&rt, key), "missing update control '{key}'");
     }
     assert!(!has(&rt, "updates-progress-bar"));
     assert!(!has(&rt, "updates-restart-btn"));
+    assert!(!has(&rt, "adv-about-body"));
+
+    // Expand Advanced to edit the custom update server URL override.
+    rt.click("adv-about-toggle");
+    rt.frame(1.0 / 60.0);
+    for key in [
+        "adv-about-body",
+        "updates-server-url-input",
+        "updates-server-url-save-btn",
+        "updates-server-url-clear-btn",
+    ] {
+        assert!(has(&rt, key), "missing advanced update control '{key}'");
+    }
 
     // Toggle channel to Beta and auto-check off -> persists to DesktopStore.
     rt.update(|st, _| {

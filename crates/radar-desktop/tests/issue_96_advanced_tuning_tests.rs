@@ -137,8 +137,17 @@ fn all_advanced_sections_start_collapsed_clamp_on_save_and_reset_to_defaults() {
     rt.frame(1.0 / 60.0);
 
     // Every Advanced section is collapsed by default.
-    let tabs_and_keys = [
+    type AdvEntry = (
+        Option<Platform>,
+        SettingsTab,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+    );
+    let tabs_and_keys: &[AdvEntry] = &[
         (
+            None,
             SettingsTab::Server,
             "adv-server-toggle",
             "adv-server-body",
@@ -146,13 +155,15 @@ fn all_advanced_sections_start_collapsed_clamp_on_save_and_reset_to_defaults() {
             "adv-server-reset",
         ),
         (
-            SettingsTab::Sources,
-            "adv-sources-toggle",
-            "adv-sources-body",
-            "adv-sources-save",
-            "adv-sources-reset",
+            Some(Platform::Mostaql),
+            SettingsTab::Platforms,
+            "adv-platform-toggle",
+            "adv-platform-body",
+            "adv-platform-save",
+            "adv-platform-reset",
         ),
         (
+            None,
             SettingsTab::Providers,
             "adv-providers-toggle",
             "adv-providers-body",
@@ -160,6 +171,7 @@ fn all_advanced_sections_start_collapsed_clamp_on_save_and_reset_to_defaults() {
             "adv-providers-reset",
         ),
         (
+            None,
             SettingsTab::Bridge,
             "adv-bridge-toggle",
             "adv-bridge-body",
@@ -167,13 +179,7 @@ fn all_advanced_sections_start_collapsed_clamp_on_save_and_reset_to_defaults() {
             "adv-bridge-reset",
         ),
         (
-            SettingsTab::Applications,
-            "adv-apps-toggle",
-            "adv-apps-body",
-            "adv-apps-save",
-            "adv-apps-reset",
-        ),
-        (
+            None,
             SettingsTab::Drafting,
             "adv-drafting-toggle",
             "adv-drafting-body",
@@ -181,16 +187,48 @@ fn all_advanced_sections_start_collapsed_clamp_on_save_and_reset_to_defaults() {
             "adv-drafting-reset",
         ),
         (
+            None,
+            SettingsTab::General,
+            "adv-general-toggle",
+            "adv-general-body",
+            "adv-general-save",
+            "adv-general-reset",
+        ),
+        (
+            None,
             SettingsTab::Appearance,
             "adv-appearance-toggle",
             "adv-appearance-body",
             "adv-appearance-save",
             "adv-appearance-reset",
         ),
+        (
+            None,
+            SettingsTab::Inbox,
+            "adv-inbox-toggle",
+            "adv-inbox-body",
+            "adv-inbox-save",
+            "adv-inbox-reset",
+        ),
+        (
+            None,
+            SettingsTab::About,
+            "adv-about-toggle",
+            "adv-about-body",
+            "updates-server-url-save-btn",
+            "updates-server-url-clear-btn",
+        ),
     ];
 
-    for (tab, toggle, body, _, _) in tabs_and_keys {
-        rt.update(move |st, _| st.open_settings(tab));
+    for (scope, tab, toggle, body, _, _) in tabs_and_keys {
+        let (scope, tab) = (*scope, *tab);
+        rt.update(move |st, _| {
+            if scope.is_some() {
+                st.open_platform_settings(scope);
+            } else {
+                st.open_settings(tab);
+            }
+        });
         rt.frame(1.0 / 60.0);
         assert!(has_elem(&rt, toggle), "missing {toggle} on {tab:?}");
         assert!(
@@ -235,34 +273,52 @@ fn all_advanced_sections_start_collapsed_clamp_on_save_and_reset_to_defaults() {
     tap(&mut rt, "adv-providers-reset");
     assert_eq!(store.get_tuning().unwrap().gemini_http_timeout_secs, 45);
 
-    // Appearance: expand, update debounce / toast / search limit, verify live persistence & reset.
+    // General / Appearance / Inbox: expand relocated Advanced tuning sections, verify persistence & reset.
+    rt.update(|st, _| st.open_settings(SettingsTab::General));
+    rt.frame(1.0 / 60.0);
+    tap(&mut rt, "adv-general-toggle");
+    assert!(has_elem(&rt, "adv-general-body"));
+    rt.update(|st, _| {
+        st.tuning_inputs.note_autosave_debounce_ms = TextEdit::new("1200");
+    });
+    tap(&mut rt, "adv-general-save");
+    assert_eq!(store.get_tuning().unwrap().note_autosave_debounce_ms, 1200);
+    assert!((rt.state.note_autosave_debounce_secs() - 1.2).abs() < 1e-9);
+    tap(&mut rt, "adv-general-reset");
+
     rt.update(|st, _| st.open_settings(SettingsTab::Appearance));
     rt.frame(1.0 / 60.0);
     tap(&mut rt, "adv-appearance-toggle");
     assert!(has_elem(&rt, "adv-appearance-body"));
     rt.update(|st, _| {
-        st.tuning_inputs.note_autosave_debounce_ms = TextEdit::new("1200");
         st.tuning_inputs.toast_duration_secs = TextEdit::new("6.5");
-        st.tuning_inputs.search_result_limit = TextEdit::new("150");
     });
     tap(&mut rt, "adv-appearance-save");
-    let app_t = store.get_tuning().unwrap();
-    assert_eq!(app_t.note_autosave_debounce_ms, 1200);
-    assert!((app_t.toast_duration_secs - 6.5).abs() < 1e-9);
-    assert_eq!(app_t.search_result_limit, 150);
-    assert!((rt.state.note_autosave_debounce_secs() - 1.2).abs() < 1e-9);
+    assert!((store.get_tuning().unwrap().toast_duration_secs - 6.5).abs() < 1e-9);
     tap(&mut rt, "adv-appearance-reset");
+
+    rt.update(|st, _| st.open_settings(SettingsTab::Inbox));
+    rt.frame(1.0 / 60.0);
+    tap(&mut rt, "adv-inbox-toggle");
+    assert!(has_elem(&rt, "adv-inbox-body"));
+    rt.update(|st, _| {
+        st.tuning_inputs.search_result_limit = TextEdit::new("150");
+    });
+    tap(&mut rt, "adv-inbox-save");
+    assert_eq!(store.get_tuning().unwrap().search_result_limit, 150);
+    tap(&mut rt, "adv-inbox-reset");
     assert_eq!(store.get_tuning().unwrap(), TuningSettings::default());
 
-    // Search routes "advanced" and tuning terms to expected Settings tabs.
+    // Search routes tuning terms to their redesigned Settings tabs.
     assert!(SettingsTab::Server.matches_search("coverage gap"));
-    assert!(SettingsTab::Sources.matches_search("manual check cooldown"));
+    assert!(SettingsTab::Tracked.matches_search("manual check cooldown"));
     assert!(SettingsTab::Providers.matches_search("http timeout"));
     assert!(SettingsTab::Bridge.matches_search("prompt character cap"));
-    assert!(SettingsTab::Applications.matches_search("khamsat"));
+    assert!(SettingsTab::Platforms.matches_search("khamsat"));
     assert!(SettingsTab::Drafting.matches_search("linter minimum length"));
     assert!(SettingsTab::Appearance.matches_search("toast duration"));
-    assert!(SettingsTab::Appearance.matches_search("search result limit"));
+    assert!(SettingsTab::Inbox.matches_search("search result limit"));
+    assert!(SettingsTab::General.matches_search("note autosave"));
 }
 
 #[tokio::test]
@@ -335,12 +391,12 @@ async fn remote_mode_syncs_server_and_sources_tuning_and_proposal_sync_respects_
     assert_eq!(srv_t.coverage_gap_outage_mins, 9);
     assert_eq!(srv_t.coverage_gap_min_listings, 14);
 
-    // Sources tuning also syncs to radar-server.
+    // Tracked tuning also syncs to radar-server.
     rt.update(|st, _| {
         st.tuning_inputs.tracked_warning_cap = TextEdit::new("12");
         st.tuning_inputs.tracked_active_cap = TextEdit::new("18");
         st.tuning_inputs.tracked_manual_check_cooldown_secs = TextEdit::new("25");
-        st.save_sources_advanced_tuning();
+        st.save_tracked_tuning();
     });
     for _ in 0..40 {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -422,38 +478,72 @@ fn collapsed_advanced_sections_keep_element_count_and_frame_cost_minimal() {
     let mut s = init_demo();
     s.ai_settings.gemini_privacy_confirmed = true;
     let mut rt = Runtime::new(s, view, (1280.0, 860.0), Env::new(true, 1.0));
-    let tabs = [
-        (SettingsTab::Server, "adv-server-toggle", "adv-server-body"),
+    let tabs: &[(Option<Platform>, SettingsTab, &str, &str)] = &[
         (
-            SettingsTab::Sources,
-            "adv-sources-toggle",
-            "adv-sources-body",
+            None,
+            SettingsTab::Server,
+            "adv-server-toggle",
+            "adv-server-body",
         ),
         (
+            Some(Platform::Mostaql),
+            SettingsTab::Platforms,
+            "adv-platform-toggle",
+            "adv-platform-body",
+        ),
+        (
+            None,
             SettingsTab::Providers,
             "adv-providers-toggle",
             "adv-providers-body",
         ),
-        (SettingsTab::Bridge, "adv-bridge-toggle", "adv-bridge-body"),
         (
-            SettingsTab::Applications,
-            "adv-apps-toggle",
-            "adv-apps-body",
+            None,
+            SettingsTab::Bridge,
+            "adv-bridge-toggle",
+            "adv-bridge-body",
         ),
         (
+            None,
             SettingsTab::Drafting,
             "adv-drafting-toggle",
             "adv-drafting-body",
         ),
         (
+            None,
+            SettingsTab::General,
+            "adv-general-toggle",
+            "adv-general-body",
+        ),
+        (
+            None,
             SettingsTab::Appearance,
             "adv-appearance-toggle",
             "adv-appearance-body",
         ),
+        (
+            None,
+            SettingsTab::Inbox,
+            "adv-inbox-toggle",
+            "adv-inbox-body",
+        ),
+        (
+            None,
+            SettingsTab::About,
+            "adv-about-toggle",
+            "adv-about-body",
+        ),
     ];
 
-    for (tab, toggle, body) in tabs {
-        rt.update(move |st, _| st.open_settings(tab));
+    for (scope, tab, toggle, body) in tabs {
+        let (scope, tab) = (*scope, *tab);
+        rt.update(move |st, _| {
+            if scope.is_some() {
+                st.open_platform_settings(scope);
+            } else {
+                st.open_settings(tab);
+            }
+        });
         for _ in 0..2 {
             rt.frame(1.0 / 60.0);
         }

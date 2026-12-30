@@ -461,7 +461,7 @@ async fn e2e_scrape_score_cache_draft_prefill_and_fail_fast_pause_on_auth_error(
     )
     .unwrap();
     let pol = store.get_apply_policy().unwrap();
-    assert!(pol.global_paused);
+    assert!(pol.all_workflow_paused());
     assert!(pol.pause_reason.as_deref().unwrap().contains("Auth"));
     assert_eq!(sink.prefill_failures.lock().unwrap().len(), 1);
 }
@@ -511,8 +511,8 @@ fn headless_ui_settings_prefill_instant_save_and_applications_drafts_review_queu
     state.save_scoring_policy_instant(false);
     assert_eq!(state.apply_policy.high_score_threshold, 78);
 
-    state.pol_low_threshold_input = rune::TextEdit::new("54");
-    state.on_low_threshold_input_changed(false);
+    state.pol_mid_threshold_input = rune::TextEdit::new("55");
+    state.save_scoring_policy_instant(false);
     assert_eq!(state.apply_policy.mid_score_threshold, 55);
     assert_eq!(state.pol_mid_threshold_input.text, "55");
     assert_eq!(state.apply_policy.low_score_max(), 54);
@@ -525,7 +525,7 @@ fn headless_ui_settings_prefill_instant_save_and_applications_drafts_review_queu
     assert_eq!(state.apply_policy.weight_fit, 55);
     assert_eq!(state.apply_policy.weight_budget, 25);
 
-    // Render Settings -> Scoring headless and verify key controls + disabled #145 slot exist.
+    // Render Settings -> Scoring, Score check, Profile, Guardrails, Platforms, and Activity headless.
     state.open_settings(SettingsTab::Scoring);
     let mut rt = Runtime::new(
         state,
@@ -536,15 +536,12 @@ fn headless_ui_settings_prefill_instant_save_and_applications_drafts_review_queu
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);
     }
-    assert!(rt.find("settings-scoring-model-section").is_some());
-    assert!(rt.find("scoring-model-enabled-toggle").is_some());
-    assert!(rt.find("scoring-model-status-badge").is_some());
-    assert!(rt.find("scoring-model-issue-link").is_none());
+    assert!(rt.find("scoring-status-row").is_some());
+    assert!(rt.find("scoring-open-guardrails-btn").is_some());
     assert!(rt.find("settings-scoring-policy-section").is_some());
     assert!(rt.find("settings-score-bands-section").is_some());
     assert!(rt.find("pol-high-threshold-input").is_some());
     assert!(rt.find("pol-mid-threshold-input").is_some());
-    assert!(rt.find("pol-low-threshold-input").is_some());
     assert!(rt.find("pol-band-preview").is_some());
     assert!(rt.find("pol-weight-client-trust-input").is_some());
     assert!(rt.find("pol-weight-fit-input").is_some());
@@ -552,16 +549,56 @@ fn headless_ui_settings_prefill_instant_save_and_applications_drafts_review_queu
     assert!(rt.find("pol-weights-preview").is_some());
     assert!(rt.find("settings-client-screening-section").is_some());
     assert!(rt.find("settings-client-workload-section").is_some());
-    assert!(rt.find("settings-safety-limits-section").is_some());
-    assert!(rt.find("settings-freelancer-profile-section").is_some());
-    assert!(rt.find("settings-quota-readout-section").is_some());
-    assert!(rt.find("settings-kafiil-quota-row").is_some());
-    assert!(rt.find("settings-nafezly-quota-row").is_some());
-    assert!(rt.find("scoring-audit-log-list").is_some());
     assert!(rt.find("pol-allow-new-client-toggle").is_some());
     assert!(rt.find("pol-allow-missing-client-toggle").is_some());
-    assert!(rt.find("pol-enforce-account-guardrails-toggle").is_some());
+    assert!(rt.find("scoring-global-pause-toggle").is_none());
+
+    rt.update(|s, _| s.open_settings(SettingsTab::ScoreCheck));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("settings-scoring-model-section").is_some());
+    assert!(rt.find("scoring-model-enabled-toggle").is_some());
+    assert!(rt.find("scoring-model-status-badge").is_some());
+    assert!(rt.find("scoring-model-issue-link").is_none());
+
+    rt.update(|s, _| s.open_settings(SettingsTab::Profile));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("settings-freelancer-profile-section").is_some());
+    assert!(rt.find("profile-open-khamsat-btn").is_some());
     assert!(rt.find("fp-active-cap-input").is_none());
+
+    rt.update(|s, _| s.open_settings(SettingsTab::Guardrails));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("guardrails-pause-job-scoring-toggle").is_some());
+    assert!(rt.find("guardrails-pause-draft-regen-toggle").is_some());
+    assert!(rt.find("guardrails-pause-prefill-handoff-toggle").is_some());
+    assert!(rt.find("guardrails-pause-auto-apply-toggle").is_some());
+    assert!(rt.find("settings-guardrails-account-section").is_some());
+    assert!(rt.find("settings-guardrails-pacing-section").is_some());
+    assert!(rt.find("pol-enforce-account-guardrails-toggle").is_some());
+
+    rt.update(|s, _| s.open_platform_settings(Some(Platform::Kafiil)));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("settings-kafiil-quota-row").is_some());
+
+    rt.update(|s, _| s.open_platform_settings(Some(Platform::Nafezly)));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("settings-nafezly-quota-row").is_some());
+
+    rt.update(|s, _| s.open_settings(SettingsTab::Activity));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("scoring-audit-log-list").is_some());
     assert!(rt.find("default-tpl-empty-new-btn").is_none());
 
     // 2. Applications -> Drafts: ranked queue, linter flags, inline edit blocks shortcuts, regenerate confirm (same Runtime).
@@ -1493,7 +1530,7 @@ fn handoff_draft_to_prefill_handles_already_bid_without_marking_failed_or_pausin
     assert!(updated.error_reason.is_none());
 
     // 4. Global policy is NOT paused and no failure notification sent.
-    assert!(!store.get_apply_policy().unwrap().global_paused);
+    assert!(!store.get_apply_policy().unwrap().any_workflow_paused());
     assert!(sink.prefill_failures.lock().unwrap().is_empty());
 }
 
@@ -1611,7 +1648,7 @@ async fn scoring_refinement_respects_toggle_privacy_gates_all_three_modes_and_cl
         priv_audit.error_code.as_deref(),
         Some("privacy_not_confirmed")
     );
-    assert!(!store.get_apply_policy().unwrap().global_paused);
+    assert!(!store.get_apply_policy().unwrap().any_workflow_paused());
 
     // 2. Global pause & daily cap stop Stage 2a refinement with zero calls.
     ai.gemini_privacy_confirmed = true;
@@ -1944,7 +1981,7 @@ async fn scoring_refinement_respects_toggle_privacy_gates_all_three_modes_and_cl
     .unwrap();
     assert!(!bad_out.decision.llm_refined);
     assert!(bad_out.fallback_reason.is_some());
-    assert!(!store.get_apply_policy().unwrap().global_paused);
+    assert!(!store.get_apply_policy().unwrap().any_workflow_paused());
     let bad_audit = store.list_apply_audit_log(1).unwrap().pop().unwrap();
     assert_eq!(bad_audit.stage_reached, "stage2a_fallback");
     assert_eq!(bad_audit.error_code.as_deref(), Some("schema_mismatch"));

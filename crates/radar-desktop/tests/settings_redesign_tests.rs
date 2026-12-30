@@ -126,26 +126,34 @@ impl BridgeDispatchPort for RecordingBridge {
 }
 
 #[test]
-fn all_17_settings_tabs_have_no_ampersand_render_expected_controls_and_route_search() {
-    assert_eq!(SettingsTab::ALL.len(), 17);
+fn all_25_settings_tabs_have_no_ampersand_render_expected_controls_and_route_search() {
+    assert_eq!(SettingsTab::ALL.len(), 25);
     let expected_labels = [
         "General",
         "Appearance",
         "Inbox",
+        "Tracked",
         "Analytics",
         "Notifications",
+        "Platforms",
         "Providers",
         "Bridge",
         "Drafting",
         "Estimates",
+        "Score check",
+        "Profile",
         "Scoring",
+        "Guardrails",
         "Apply Rules",
+        "Auto-submit",
+        "Auto-apply",
         "Prefill",
         "Applications",
-        "Sources",
         "Server",
         "Network",
+        "Activity",
         "Maintenance",
+        "About",
     ];
     for (tab, label) in SettingsTab::ALL.iter().zip(expected_labels) {
         assert_eq!(tab.label(), label);
@@ -162,13 +170,29 @@ fn all_17_settings_tabs_have_no_ampersand_render_expected_controls_and_route_sea
         ("proxy", SettingsTab::Network),
         ("auto-sync", SettingsTab::Applications),
         ("auto-read", SettingsTab::Inbox),
+        ("search result limit", SettingsTab::Inbox),
+        ("note autosave", SettingsTab::General),
+        ("tracked", SettingsTab::Tracked),
+        ("manual check cooldown", SettingsTab::Tracked),
         ("timezone", SettingsTab::Analytics),
-        ("quota_stale_hours", SettingsTab::Scoring),
+        ("mostaql", SettingsTab::Platforms),
+        ("khamsat", SettingsTab::Platforms),
+        ("score check", SettingsTab::ScoreCheck),
+        ("target skills", SettingsTab::Profile),
+        ("scoring", SettingsTab::Scoring),
+        ("pause job scoring", SettingsTab::Guardrails),
+        ("quota outdated", SettingsTab::Guardrails),
         ("apply rules", SettingsTab::ApplyRules),
         ("default action", SettingsTab::ApplyRules),
+        ("auto-submit", SettingsTab::AutoSubmit),
+        ("auto-apply", SettingsTab::AutoApply),
         ("templates", SettingsTab::Prefill),
+        ("scoring decisions", SettingsTab::Activity),
+        ("automation log", SettingsTab::Activity),
         ("cleanup", SettingsTab::Maintenance),
         ("backup", SettingsTab::Maintenance),
+        ("updates", SettingsTab::About),
+        ("license", SettingsTab::About),
         ("zoom", SettingsTab::Appearance),
         ("browser", SettingsTab::General),
         ("minimized", SettingsTab::General),
@@ -182,13 +206,19 @@ fn all_17_settings_tabs_have_no_ampersand_render_expected_controls_and_route_sea
     // Moved keywords should no longer point to their old homes.
     assert!(!SettingsTab::Server.matches_search("moli"));
     assert!(!SettingsTab::Server.matches_search("proxy"));
+    assert!(!SettingsTab::Server.matches_search("updates"));
     assert!(!SettingsTab::Appearance.matches_search("auto-read"));
     assert!(!SettingsTab::Appearance.matches_search("timezone"));
     assert!(!SettingsTab::Appearance.matches_search("browser"));
     assert!(!SettingsTab::Appearance.matches_search("minimized"));
+    assert!(!SettingsTab::Appearance.matches_search("search result limit"));
+    assert!(!SettingsTab::Appearance.matches_search("note autosave"));
+    assert!(!SettingsTab::Scoring.matches_search("khamsat"));
+    assert!(!SettingsTab::Scoring.matches_search("target skills"));
+    assert!(!SettingsTab::Scoring.matches_search("pause job scoring"));
     assert!(!SettingsTab::Prefill.matches_search("quota_stale_hours"));
 
-    // Render all 16 tabs headless at both 1280x800 and 960x620.
+    // Render all 25 tabs headless at both 1280x800 and 960x620.
     let env = Env {
         system_dark: true,
         scale: 1.0,
@@ -214,6 +244,14 @@ fn all_17_settings_tabs_have_no_ampersand_render_expected_controls_and_route_sea
             ],
         ),
         (
+            SettingsTab::Tracked,
+            &[
+                "tracked-warn-cap",
+                "tracked-active-cap",
+                "tracked-cooldown-secs",
+            ],
+        ),
+        (
             SettingsTab::Analytics,
             &[
                 "settings-analytics-tz-seg",
@@ -224,6 +262,15 @@ fn all_17_settings_tabs_have_no_ampersand_render_expected_controls_and_route_sea
         (
             SettingsTab::Notifications,
             &["quiet-toggle", "notif-batch-threshold-input"],
+        ),
+        (
+            SettingsTab::Platforms,
+            &[
+                "platforms-scope-all",
+                "platforms-scope-mostaql",
+                "platforms-scope-khamsat",
+                "sources-copy-health-report",
+            ],
         ),
         (
             SettingsTab::Providers,
@@ -265,11 +312,45 @@ fn all_17_settings_tabs_have_no_ampersand_render_expected_controls_and_route_sea
             ],
         ),
         (
-            SettingsTab::Scoring,
+            SettingsTab::ScoreCheck,
             &[
                 "scoring-model-enabled-toggle",
                 "scoring-model-status-badge",
-                "scoring-global-pause-toggle",
+                "scoring-privacy-status-badge",
+            ],
+        ),
+        (
+            SettingsTab::Profile,
+            &[
+                "fp-available-toggle",
+                "fp-min-budget-input",
+                "fp-target-skills-input",
+                "profile-open-khamsat-btn",
+            ],
+        ),
+        (
+            SettingsTab::Scoring,
+            &[
+                "scoring-status-row",
+                "scoring-open-guardrails-btn",
+                "pol-min-score-input",
+                "pol-draft-threshold-input",
+                "pol-high-threshold-input",
+                "pol-mid-threshold-input",
+            ],
+        ),
+        (
+            SettingsTab::Guardrails,
+            &[
+                "guardrails-pause-job-scoring-toggle",
+                "guardrails-pause-draft-regen-toggle",
+                "guardrails-pause-prefill-handoff-toggle",
+                "guardrails-pause-auto-apply-toggle",
+                "pol-enforce-account-guardrails-toggle",
+                "pol-credit-floor-input",
+                "pol-active-limit-input",
+                "pol-daily-cap-input",
+                "pol-cooldown-secs-input",
                 "pol-quota-stale-hours-input",
             ],
         ),
@@ -281,6 +362,23 @@ fn all_17_settings_tabs_have_no_ampersand_render_expected_controls_and_route_sea
                 "apply-rule-preview-job-select-trigger",
             ],
         ),
+        (
+            SettingsTab::AutoSubmit,
+            &[
+                "settings-auto-submit-mode-seg",
+                "auto-submit-min-score-input",
+                "auto-submit-open-platforms-btn",
+            ],
+        ),
+        (
+            SettingsTab::AutoApply,
+            &[
+                "auto-apply-global-toggle",
+                "auto-apply-respect-quiet-hours",
+                "auto-apply-open-platforms-btn",
+                "auto-apply-open-guardrails-btn",
+            ],
+        ),
         (SettingsTab::Prefill, &["new-default-tpl-open-btn"]),
         (
             SettingsTab::Applications,
@@ -288,11 +386,8 @@ fn all_17_settings_tabs_have_no_ampersand_render_expected_controls_and_route_sea
                 "proposal-auto-sync-toggle",
                 "proposal-auto-sync-interval-input",
                 "proposal-post-prefill-delay-input",
+                "apps-open-platforms-btn",
             ],
-        ),
-        (
-            SettingsTab::Sources,
-            &["src-enabled-mostaql", "sources-copy-health-report"],
         ),
         (SettingsTab::Server, &["monitoring-mode-seg", "server-url"]),
         (
@@ -300,12 +395,31 @@ fn all_17_settings_tabs_have_no_ampersand_render_expected_controls_and_route_sea
             &["browser-fallback-card", "proxy-settings-card"],
         ),
         (
+            SettingsTab::Activity,
+            &[
+                "activity-log-switcher",
+                "activity-tab-scoring",
+                "activity-tab-automation",
+            ],
+        ),
+        (
             SettingsTab::Maintenance,
             &[
-                "storage-auto-vacuum-badge",
+                "storage-health-badge",
                 "storage-export-settings-btn",
                 "storage-cleanup-cutoff-input",
                 "storage-tracked-retention-input",
+            ],
+        ),
+        (
+            SettingsTab::About,
+            &[
+                "updates-current-version-badge",
+                "updates-check-btn",
+                "updates-channel-seg",
+                "updates-autocheck-toggle",
+                "about-privacy-badge",
+                "about-view-license-btn",
             ],
         ),
     ];
@@ -325,14 +439,44 @@ fn all_17_settings_tabs_have_no_ampersand_render_expected_controls_and_route_sea
             for key in *keys {
                 assert!(has_elem(&rt, key), "missing {key} in {tab:?} at {w}x{h}");
             }
-            // Scoring refinement is enabled to toggle, off by default, and hides model controls until enabled.
-            if *tab == SettingsTab::Scoring {
+            // Score check is enabled to toggle, off by default, and hides model controls until enabled.
+            if *tab == SettingsTab::ScoreCheck {
                 assert!(!elem_of(&rt, "scoring-model-enabled-toggle").disabled);
                 assert!(!has_elem(&rt, "scoring-model-mode-select-trigger"));
                 assert!(!has_elem(&rt, "scoring-gemini-params-card"));
                 assert!(!has_elem(&rt, "scoring-model-issue-link"));
             }
+            // Scoring tab holds rules only — no duplicate pause toggle.
+            if *tab == SettingsTab::Scoring {
+                assert!(!has_elem(&rt, "scoring-global-pause-toggle"));
+            }
         }
+
+        // Scoped Mostaql & Khamsat views in Platforms show their consolidated per-site controls.
+        rt.update(|st, _| st.open_platform_settings(Some(radar_core::Platform::Mostaql)));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        for key in [
+            "src-enabled-mostaql",
+            "fb-mostaql",
+            "src-alerts-mostaql",
+            "auto-submit-plat-mostaql",
+            "auto-apply-plat-mostaql",
+            "quota-available-bids-input",
+            "quota-active-projects-input",
+            "quota-manual-save-btn",
+        ] {
+            assert!(
+                has_elem(&rt, key),
+                "missing {key} in Mostaql scope at {w}x{h}"
+            );
+        }
+        rt.update(|st, _| st.open_platform_settings(Some(radar_core::Platform::Khamsat)));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(has_elem(&rt, "fp-khamsat-cats-input"));
     }
 }
 
@@ -409,8 +553,8 @@ fn drafting_and_estimates_hide_irrelevant_controls_and_stay_independent() {
         "gemini-draft-only"
     );
 
-    // Scoring refinement tab is independent of Drafting and Estimates across all three modes.
-    tap(&mut rt, "settings-tab-scoring");
+    // Score check tab is independent of Drafting and Estimates across all three modes.
+    tap(&mut rt, "settings-tab-score-check");
     assert!(!rt.state.ai_settings.scoring.enabled);
     assert!(!has_elem(&rt, "scoring-model-mode-select-trigger"));
     rt.update(|st, _| st.toggle_scoring_model_enabled());
@@ -421,8 +565,9 @@ fn drafting_and_estimates_hide_irrelevant_controls_and_stay_independent() {
     assert!(has_elem(&rt, "scoring-model-gemini-input"));
     assert!(has_elem(&rt, "scoring-gemini-params-card"));
     assert!(!has_elem(&rt, "scoring-bridge-target-seg"));
-    // Unconfirmed privacy shows notice row in Gemini modes.
-    assert!(has_elem(&rt, "scoring-privacy-warning-row"));
+    // Unconfirmed privacy shows Pending status badge and Review notice button.
+    assert!(has_elem(&rt, "scoring-privacy-status-badge"));
+    assert!(has_elem(&rt, "scoring-privacy-review-btn"));
 
     rt.update(|st, _| {
         st.ai_settings.scoring.mode = EstimateExecutionMode::DirectApi;
@@ -461,7 +606,7 @@ fn drafting_and_estimates_hide_irrelevant_controls_and_stay_independent() {
     assert!(!has_elem(&rt, "scoring-model-decisions-input"));
     assert!(!has_elem(&rt, "scoring-model-gemini-input"));
     assert!(!has_elem(&rt, "scoring-gemini-params-card"));
-    assert!(!has_elem(&rt, "scoring-privacy-warning-row"));
+    assert!(has_elem(&rt, "scoring-privacy-status-badge"));
     assert!(has_elem(&rt, "scoring-bridge-target-seg"));
     assert_eq!(
         rt.state.ai_settings.estimates.bridge_target,

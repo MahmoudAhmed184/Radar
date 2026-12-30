@@ -289,21 +289,19 @@ fn settings_apply_rules_supports_ai_prefill_globally_and_per_rule() {
         ApplyAction::AiGenerateAndPrefill
     );
 
-    // Create a rule overriding apply_action to AiGenerateAndPrefill.
+    // Create a rule overriding apply_action to AiGenerateAndPrefill via the 4-step wizard.
     tap(&mut rt, "new-apply-rule-btn");
-    assert!(has_elem(&rt, "ar-act-ai-prefill"));
     rt.update(|st, _| {
         st.apply_rule_editor.as_mut().unwrap().name = rune::TextEdit::new("Auto AI Rust");
     });
-    rt.update(|_, tx| tx.scroll_to_y("ar-editor-scroll", 400.0));
-    for _ in 0..3 {
-        rt.frame(1.0 / 60.0);
-    }
+    tap(&mut rt, "ar-step-overrides");
+    assert!(has_elem(&rt, "ar-act-ai-prefill"));
     tap(&mut rt, "ar-act-ai-prefill");
     assert_eq!(
         rt.state.apply_rule_editor.as_ref().unwrap().apply_action,
         Some(ApplyAction::AiGenerateAndPrefill)
     );
+    tap(&mut rt, "ar-step-review");
     tap(&mut rt, "ar-save-btn");
     assert!(rt.state.apply_rule_editor.is_none());
     let created = rt.state.apply_rules.last().unwrap();
@@ -1348,7 +1346,7 @@ fn ai_prefill_auto_submit_passes_clean_blocks_preamble_and_aborts_on_generation_
     let make_state = |output: Result<&'static str, &'static str>, submit_ok: bool| {
         let mut s = demo_state();
         s.all_drafts.clear();
-        s.apply_policy.global_paused = false;
+        s.apply_policy.set_all_workflow_paused(false, None);
         s.apply_policy.auto_submit_mode = AutoSubmitMode::DefaultOn;
         s.apply_policy.auto_submit_min_score = None;
         s.apply_policy.credit_floor = 0;

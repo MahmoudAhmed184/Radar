@@ -401,20 +401,28 @@ fn settings_apply_rules_crud_reordering_preview_and_inbox_isolation() {
     let order_after_up: Vec<i64> = rt.state.apply_rules.iter().map(|r| r.id).collect();
     assert_eq!(order_after_up, vec![1, 2, 3]);
 
-    // 3. Create a brand new Apply Rule via the modal editor.
+    // 3. Create a brand new Apply Rule via the 4-step wizard dialog.
     tap(&mut rt, "new-apply-rule-btn");
     assert!(rt.state.apply_rule_editor.is_some());
     assert!(has_elem(&rt, "ar-name"));
-    assert!(has_elem(&rt, "ar-save-btn"));
+    assert!(has_elem(&rt, "ar-next-btn"));
+    assert!(!has_elem(&rt, "ar-save-btn"));
     rt.update(|st, _| {
         let ed = st.apply_rule_editor.as_mut().unwrap();
         ed.name = TextEdit::new("Catch-all Pricing Rule");
+    });
+    tap(&mut rt, "ar-next-btn"); // Match
+    assert!(has_elem(&rt, "ar-wizard-step-match"));
+    tap(&mut rt, "ar-next-btn"); // Overrides
+    assert!(has_elem(&rt, "ar-wizard-step-overrides"));
+    rt.update(|st, _| {
+        let ed = st.apply_rule_editor.as_mut().unwrap();
         ed.price_position_pct = TextEdit::new("45");
         ed.extra_days = TextEdit::new("4");
     });
-    for _ in 0..2 {
-        rt.frame(1.0 / 60.0);
-    }
+    tap(&mut rt, "ar-next-btn"); // Review
+    assert!(has_elem(&rt, "ar-wizard-step-review"));
+    assert!(has_elem(&rt, "ar-save-btn"));
     tap(&mut rt, "ar-save-btn");
     assert!(rt.state.apply_rule_editor.is_none());
     assert_eq!(rt.state.apply_rules.len(), 4);
@@ -438,6 +446,7 @@ fn settings_apply_rules_crud_reordering_preview_and_inbox_isolation() {
     rt.update(|st, _| {
         st.apply_rule_editor.as_mut().unwrap().name = TextEdit::new("Updated Pricing Rule");
     });
+    tap(&mut rt, "ar-step-review");
     tap(&mut rt, "ar-save-btn");
     assert_eq!(
         rt.state
@@ -456,7 +465,7 @@ fn settings_apply_rules_crud_reordering_preview_and_inbox_isolation() {
     }
     let preview_before = text_inside(&rt, "apply-rule-preview-summary");
     assert!(
-        preview_before.contains("High-budget Rust & Extensions"),
+        preview_before.contains("High-budget Rust and Extensions"),
         "got: {preview_before}"
     );
     tap(&mut rt, "apply-rule-toggle-1");
@@ -579,7 +588,7 @@ fn auto_submit_settings_confirm_dialog_kill_switch_khamsat_lock_indicator_and_au
 
     let mut s = demo_state();
     s.all_drafts.clear();
-    s.apply_policy.global_paused = false;
+    s.apply_policy.set_all_workflow_paused(false, None);
     s.apply_policy.auto_submit_mode = AutoSubmitMode::Off;
     s.seed_demo_auto_submit_audit_log();
     for p in &mut s.platform_preferences {
@@ -603,14 +612,25 @@ fn auto_submit_settings_confirm_dialog_kill_switch_khamsat_lock_indicator_and_au
     // 1. Off by default -> no armed indicator on Apply button.
     assert!(!has_elem(&rt, "apply-auto-submit-indicator"));
 
-    // 2. Open Settings -> Apply Rules: verify card, risk warning, audit log list, and Khamsat locked.
-    rt.update(|st, _| st.open_settings(SettingsTab::ApplyRules));
+    // 2. Open Settings -> Auto-submit for card & risk warning, and Activity for automation log.
+    rt.update(|st, _| st.open_settings(SettingsTab::AutoSubmit));
     for _ in 0..4 {
         rt.frame(1.0 / 60.0);
     }
     assert!(has_elem(&rt, "settings-auto-submit-card"));
     assert!(has_elem(&rt, "auto-submit-risk-warning"));
+
+    rt.update(|st, _| st.open_settings(SettingsTab::Activity));
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    tap(&mut rt, "activity-tab-automation");
     assert!(has_elem(&rt, "auto-submit-audit-log-list"));
+
+    rt.update(|st, _| st.open_settings(SettingsTab::AutoSubmit));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
 
     // Leaving Off requires confirmation dialog.
     rt.update(|st, _| st.request_auto_submit_mode(AutoSubmitMode::DefaultOn));
@@ -661,7 +681,7 @@ fn auto_submit_settings_confirm_dialog_kill_switch_khamsat_lock_indicator_and_au
     assert!(!has_elem(&rt, "apply-auto-submit-indicator"));
 
     // Auto-apply on arrival settings card, confirm dialog, Khamsat lock, kill switch, and rule editor.
-    rt.update(|st, _| st.open_settings(SettingsTab::ApplyRules));
+    rt.update(|st, _| st.open_settings(SettingsTab::AutoApply));
     for _ in 0..4 {
         rt.frame(1.0 / 60.0);
     }
@@ -708,12 +728,21 @@ fn auto_submit_settings_confirm_dialog_kill_switch_khamsat_lock_indicator_and_au
     assert!(!rt.state.apply_policy.auto_apply_on_arrival_enabled);
     assert!(!rt.state.pending_auto_apply_enable_confirm);
 
-    // Rule editor exposes ar-auto-apply-on override & preview row.
-    rt.update(|st, _| st.open_new_apply_rule_editor());
+    // Rule editor exposes Auto-submit & Auto-apply on arrival selects on Step 3 (Overrides),
+    // and Apply Rules Quick Preview renders ar-prev-auto-apply.
+    rt.update(|st, _| {
+        st.open_settings(SettingsTab::ApplyRules);
+        st.open_new_apply_rule_editor();
+    });
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);
     }
-    assert!(has_elem(&rt, "ar-auto-apply-on"));
-    assert!(has_elem(&rt, "ar-auto-apply-off"));
+    tap(&mut rt, "ar-step-overrides");
+    assert!(has_elem(&rt, "ar-auto-submit-trigger"));
+    assert!(has_elem(&rt, "ar-auto-apply-arrival-trigger"));
+    rt.update(|st, _| st.close_apply_rule_editor());
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
     assert!(has_elem(&rt, "ar-prev-auto-apply"));
 }

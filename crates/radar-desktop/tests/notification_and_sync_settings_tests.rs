@@ -483,11 +483,11 @@ fn settings_notifications_and_connections_ui_controls_validate_persist_and_signa
         ProposalSyncTrigger::SettingsChanged
     ));
 
-    // Coverage-gap popup view="sources" routes to Settings -> Sources.
+    // Coverage-gap popup view="sources" routes to Settings -> Platforms.
     rt.state.settings_open = false;
     rt.state.open_from_notification(None, Some("sources"));
     assert!(rt.state.settings_open);
-    assert_eq!(rt.state.settings_tab, SettingsTab::Sources);
+    assert_eq!(rt.state.settings_tab, SettingsTab::Platforms);
 }
 
 #[tokio::test]

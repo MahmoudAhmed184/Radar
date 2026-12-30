@@ -536,9 +536,9 @@ fn detect_ui_buttons_confirmation_flow_and_non_overwrite_guards() {
     state.auth_fetch_port = Some(port);
     state.reload_scoring_from_store();
     state.reload_ai_from_store();
-    state.open_settings(SettingsTab::Scoring);
+    state.open_settings(SettingsTab::Profile);
 
-    assert!(SettingsTab::Scoring.matches_search("detect"));
+    assert!(SettingsTab::Profile.matches_search("detect"));
     assert!(SettingsTab::Drafting.matches_search("detect"));
     assert!(SettingsTab::Prefill.matches_search("detect"));
 
