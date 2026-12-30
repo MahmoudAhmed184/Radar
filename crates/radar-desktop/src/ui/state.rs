@@ -546,7 +546,7 @@ impl SettingsTab {
                 "analytics timezone utc+2 utc cairo africa/cairo dst saved time range reset 7d 30d 90d"
             }
             SettingsTab::Notifications => {
-                "notifications desktop alerts quiet hours silent window cairo test delivery tracked job alerts scraper health warning missing listings coverage gap popup os sound tray badge unread dot group popups batch threshold summary clicking job popup browser url low band prefill apply button auto-submit composer propose with ai"
+                "notifications desktop alerts quiet hours silent window cairo test delivery tracked job alerts scraper health warning missing listings coverage gap popup os sound tray badge unread dot group popups batch threshold summary clicking job popup browser url low band prefill apply button auto-submit override rules composer propose with ai"
             }
             SettingsTab::Platforms => {
                 "platforms marketplaces mostaql khamsat nafezly kafiil enabled disabled health status copy health report listing source rss html fallback local ip desktop alerts auto-submit auto-apply bid quota available bids active projects manual override khamsat categories allowlist proposal sync page limit"
@@ -570,7 +570,7 @@ impl SettingsTab {
                 "profile job preferences available work minimum maximum budget delivery days target skills preferred languages excluded keywords auto-detect connected accounts khamsat categories"
             }
             SettingsTab::Scoring => {
-                "scoring rules decision cutoffs apply button auto-submit prefill composer propose with ai minimum draft minimum high mid low score bands weights client trust fit budget client screening hiring rate account age new clients missing stats budget workload limits open in-progress chats conversations offers"
+                "scoring rules decision cutoffs apply button auto-submit override rules prefill composer propose with ai minimum draft minimum high mid low score bands weights client trust fit budget client screening hiring rate account age new clients missing stats budget workload limits open in-progress chats conversations offers"
             }
             SettingsTab::Guardrails => {
                 "guardrails pause job scoring draft regeneration prefill handoff auto-apply arrival global pause account limits enforce minimum bids keep max active projects daily action limit cairo cooldown mark quota outdated hours"
@@ -1145,6 +1145,8 @@ pub struct AppState {
     pub notification_apply_action: ApplyAction,
     pub app_apply_auto_submit: bool,
     pub notification_apply_auto_submit: bool,
+    pub app_apply_override_rules: bool,
+    pub notification_apply_override_rules: bool,
     pub scoring_app_apply_action_select: SelectState,
     pub notif_apply_action_select: SelectState,
     pub apply_rule_editor: Option<Box<ApplyRuleEditorState>>,
@@ -1624,6 +1626,8 @@ impl AppState {
             notification_apply_action: ApplyAction::default(),
             app_apply_auto_submit: false,
             notification_apply_auto_submit: false,
+            app_apply_override_rules: false,
+            notification_apply_override_rules: false,
             scoring_app_apply_action_select: SelectState::default(),
             notif_apply_action_select: SelectState::default(),
             apply_rule_editor: None,
@@ -2662,6 +2666,8 @@ impl AppState {
             self.notification_apply_action = sync.notification_apply_action;
             self.app_apply_auto_submit = sync.app_apply_auto_submit;
             self.notification_apply_auto_submit = sync.notification_apply_auto_submit;
+            self.app_apply_override_rules = sync.app_apply_override_rules;
+            self.notification_apply_override_rules = sync.notification_apply_override_rules;
             self.analytics_timezone = sync.analytics_timezone;
             if !self.analytics_range_loaded_from_store || full {
                 self.analytics.time_range = sync.analytics_time_range;
@@ -6203,6 +6209,8 @@ impl AppState {
             notification_apply_action: self.notification_apply_action,
             app_apply_auto_submit: self.app_apply_auto_submit,
             notification_apply_auto_submit: self.notification_apply_auto_submit,
+            app_apply_override_rules: self.app_apply_override_rules,
+            notification_apply_override_rules: self.notification_apply_override_rules,
             auto_submit_mode: self.apply_policy.auto_submit_mode,
             default_templates: &self.default_templates,
             personas: &self.personas,
@@ -7810,6 +7818,34 @@ impl AppState {
             return;
         }
         self.notification_apply_auto_submit = enabled;
+    }
+
+    /// Persists whether the reading-pane **Apply** button ignores Apply Rules overrides.
+    pub fn set_app_apply_override_rules_now(&mut self, enabled: bool) {
+        if let Some(engine) = &self.engine
+            && let Err(err) = engine.store.set_app_apply_override_rules(enabled)
+        {
+            self.push_toast(
+                format!("Failed to save Apply override setting: {err}"),
+                None,
+            );
+            return;
+        }
+        self.app_apply_override_rules = enabled;
+    }
+
+    /// Persists whether the job popup **Prefill** button ignores Apply Rules overrides.
+    pub fn set_notification_apply_override_rules_now(&mut self, enabled: bool) {
+        if let Some(engine) = &self.engine
+            && let Err(err) = engine.store.set_notification_apply_override_rules(enabled)
+        {
+            self.push_toast(
+                format!("Failed to save popup override setting: {err}"),
+                None,
+            );
+            return;
+        }
+        self.notification_apply_override_rules = enabled;
     }
 
     pub fn auto_save_notification_batch_threshold(&mut self) {

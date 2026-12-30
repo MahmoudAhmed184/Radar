@@ -84,6 +84,8 @@ fn import_settings_and_cleanup_dialogs_render_counts_and_modes() {
         notification_apply_action: radar_core::ApplyAction::default(),
         app_apply_auto_submit: false,
         notification_apply_auto_submit: false,
+        app_apply_override_rules: false,
+        notification_apply_override_rules: false,
         auto_submit_mode: radar_core::AutoSubmitMode::Off,
         auto_submit_min_score: None,
         apply_rules: Vec::new(),

@@ -535,6 +535,7 @@ pub enum ApplySettingSource {
     CategoryDefault,
     LanguageDefault,
     GlobalDefault,
+    GlobalOverride,
 }
 
 impl ApplySettingSource {
@@ -554,6 +555,7 @@ impl ApplySettingSource {
             ApplySettingSource::CategoryDefault => "Category default".to_string(),
             ApplySettingSource::LanguageDefault => "Language default".to_string(),
             ApplySettingSource::GlobalDefault => "Global default".to_string(),
+            ApplySettingSource::GlobalOverride => "Override".to_string(),
         }
     }
 }
@@ -580,6 +582,8 @@ pub struct ApplyResolutionDefaults<'a> {
     pub notification_apply_action: ApplyAction,
     pub app_apply_auto_submit: bool,
     pub notification_apply_auto_submit: bool,
+    pub app_apply_override_rules: bool,
+    pub notification_apply_override_rules: bool,
     pub auto_submit_mode: AutoSubmitMode,
     pub default_templates: &'a [DefaultTemplate],
     pub personas: &'a [FreelancerPersona],
@@ -658,9 +662,9 @@ impl ResolvedApplySettings {
             let reason = match r.source {
                 ApplySettingSource::Rule { .. } => TemplateMatchReason::ApplyRule,
                 ApplySettingSource::CategoryDefault => TemplateMatchReason::CategoryMatch,
-                ApplySettingSource::LanguageDefault | ApplySettingSource::GlobalDefault => {
-                    TemplateMatchReason::GlobalDefault
-                }
+                ApplySettingSource::LanguageDefault
+                | ApplySettingSource::GlobalDefault
+                | ApplySettingSource::GlobalOverride => TemplateMatchReason::GlobalDefault,
             };
             ResolvedDefaultTemplate {
                 template: r.value.clone(),
@@ -685,46 +689,6 @@ impl ResolvedApplySettings {
             && platform_auto_submit_enabled
             && matches!(
                 action,
-                ApplyAction::PrefillTemplate | ApplyAction::AiGenerateAndPrefill
-            )
-    }
-
-    /// Returns whether auto-submit is armed by policy/platform/rule gating for a fresh Apply click
-    /// (before runtime score/cap/quota/content/DOM guardrails execute) (`#166`).
-    pub fn is_auto_submit_armed(
-        &self,
-        mode: AutoSubmitMode,
-        platform: Platform,
-        platform_auto_submit_enabled: bool,
-        prefill_handoff_paused: bool,
-    ) -> bool {
-        !prefill_handoff_paused
-            && mode != AutoSubmitMode::Off
-            && platform.supports_auto_submit()
-            && platform_auto_submit_enabled
-            && self.auto_submit.value
-            && matches!(
-                self.apply_action.value,
-                ApplyAction::PrefillTemplate | ApplyAction::AiGenerateAndPrefill
-            )
-    }
-
-    /// Returns whether background arrival auto-apply is armed by global/platform/rule gating
-    /// (before schedule/score/cap/quota/bridge/content guardrails execute) (`#167`).
-    pub fn is_auto_apply_on_arrival_armed(
-        &self,
-        global_enabled: bool,
-        platform: Platform,
-        platform_enabled: bool,
-        auto_apply_or_prefill_paused: bool,
-    ) -> bool {
-        !auto_apply_or_prefill_paused
-            && global_enabled
-            && platform.supports_auto_submit()
-            && platform_enabled
-            && self.auto_apply_on_arrival.value
-            && matches!(
-                self.apply_action.value,
                 ApplyAction::PrefillTemplate | ApplyAction::AiGenerateAndPrefill
             )
     }
@@ -888,7 +852,8 @@ pub fn resolve_apply_settings(
             });
         }
 
-        if app_apply_action.is_none()
+        if !defaults.app_apply_override_rules
+            && app_apply_action.is_none()
             && let Some(action) = rule.app_apply_action
         {
             app_apply_action = Some(ResolvedSetting {
@@ -897,7 +862,8 @@ pub fn resolve_apply_settings(
             });
         }
 
-        if notification_apply_action.is_none()
+        if !defaults.notification_apply_override_rules
+            && notification_apply_action.is_none()
             && let Some(action) = rule.notification_apply_action
         {
             notification_apply_action = Some(ResolvedSetting {
@@ -985,7 +951,8 @@ pub fn resolve_apply_settings(
             });
         }
 
-        if app_apply_auto_submit.is_none()
+        if !defaults.app_apply_override_rules
+            && app_apply_auto_submit.is_none()
             && let Some(sub) = rule.app_apply_auto_submit
         {
             app_apply_auto_submit = Some(ResolvedSetting {
@@ -994,7 +961,8 @@ pub fn resolve_apply_settings(
             });
         }
 
-        if notification_apply_auto_submit.is_none()
+        if !defaults.notification_apply_override_rules
+            && notification_apply_auto_submit.is_none()
             && let Some(sub) = rule.notification_apply_auto_submit
         {
             notification_apply_auto_submit = Some(ResolvedSetting {
@@ -1019,27 +987,54 @@ pub fn resolve_apply_settings(
         value: defaults.default_apply_action,
         source: ApplySettingSource::GlobalDefault,
     });
-    let app_apply_action = app_apply_action.unwrap_or(ResolvedSetting {
-        value: defaults.app_apply_action,
-        source: ApplySettingSource::GlobalDefault,
-    });
-    let notification_apply_action = notification_apply_action.unwrap_or(ResolvedSetting {
-        value: defaults.notification_apply_action,
-        source: ApplySettingSource::GlobalDefault,
-    });
+    let app_apply_action = if defaults.app_apply_override_rules {
+        ResolvedSetting {
+            value: defaults.app_apply_action,
+            source: ApplySettingSource::GlobalOverride,
+        }
+    } else {
+        app_apply_action.unwrap_or(ResolvedSetting {
+            value: defaults.app_apply_action,
+            source: ApplySettingSource::GlobalDefault,
+        })
+    };
+    let notification_apply_action = if defaults.notification_apply_override_rules {
+        ResolvedSetting {
+            value: defaults.notification_apply_action,
+            source: ApplySettingSource::GlobalOverride,
+        }
+    } else {
+        notification_apply_action.unwrap_or(ResolvedSetting {
+            value: defaults.notification_apply_action,
+            source: ApplySettingSource::GlobalDefault,
+        })
+    };
     let auto_submit = auto_submit.unwrap_or(ResolvedSetting {
         value: defaults.auto_submit_mode == AutoSubmitMode::DefaultOn,
         source: ApplySettingSource::GlobalDefault,
     });
-    let app_apply_auto_submit = app_apply_auto_submit.unwrap_or(ResolvedSetting {
-        value: defaults.app_apply_auto_submit,
-        source: ApplySettingSource::GlobalDefault,
-    });
-    let notification_apply_auto_submit =
+    let app_apply_auto_submit = if defaults.app_apply_override_rules {
+        ResolvedSetting {
+            value: defaults.app_apply_auto_submit,
+            source: ApplySettingSource::GlobalOverride,
+        }
+    } else {
+        app_apply_auto_submit.unwrap_or(ResolvedSetting {
+            value: defaults.app_apply_auto_submit,
+            source: ApplySettingSource::GlobalDefault,
+        })
+    };
+    let notification_apply_auto_submit = if defaults.notification_apply_override_rules {
+        ResolvedSetting {
+            value: defaults.notification_apply_auto_submit,
+            source: ApplySettingSource::GlobalOverride,
+        }
+    } else {
         notification_apply_auto_submit.unwrap_or(ResolvedSetting {
             value: defaults.notification_apply_auto_submit,
             source: ApplySettingSource::GlobalDefault,
-        });
+        })
+    };
     let auto_apply_on_arrival = auto_apply_on_arrival.unwrap_or(ResolvedSetting {
         value: false,
         source: ApplySettingSource::GlobalDefault,
@@ -1248,6 +1243,8 @@ mod tests {
             notification_apply_action: ApplyAction::PrefillTemplate,
             app_apply_auto_submit: false,
             notification_apply_auto_submit: false,
+            app_apply_override_rules: false,
+            notification_apply_override_rules: false,
             auto_submit_mode: AutoSubmitMode::Off,
             default_templates,
             personas,
@@ -1886,77 +1883,106 @@ mod tests {
             ..ApplyRule::default()
         };
 
-        // 1. Global Off is a hard kill switch even when rule sets Some(true).
+        // 1. Global Off resolves unmatched auto_submit to false; explicit rule resolves true.
         let mut d = make_defaults(&tpls, &personas, &sys, &pts);
         d.auto_submit_mode = AutoSubmitMode::Off;
         let res_off = resolve_apply_settings(std::slice::from_ref(&rule_on), &ctx, &d);
         assert!(res_off.auto_submit.value);
-        assert!(!res_off.is_auto_submit_armed(AutoSubmitMode::Off, Platform::Mostaql, true, false));
 
         // 2. RulesOnly requires a rule with Some(true); unmatched jobs stay false.
         d.auto_submit_mode = AutoSubmitMode::RulesOnly;
         let res_unmatched = resolve_apply_settings(&[], &ctx, &d);
         assert!(!res_unmatched.auto_submit.value);
-        assert!(!res_unmatched.is_auto_submit_armed(
-            AutoSubmitMode::RulesOnly,
-            Platform::Mostaql,
-            true,
-            false
-        ));
         let res_armed = resolve_apply_settings(std::slice::from_ref(&rule_on), &ctx, &d);
-        assert!(res_armed.is_auto_submit_armed(
-            AutoSubmitMode::RulesOnly,
+        assert!(res_armed.auto_submit.value);
+
+        // 3. DefaultOn resolves unmatched true and lets Some(false) override it.
+        d.auto_submit_mode = AutoSubmitMode::DefaultOn;
+        let res_default_on = resolve_apply_settings(&[], &ctx, &d);
+        assert!(res_default_on.auto_submit.value);
+        let res_rule_off = resolve_apply_settings(&[rule_off], &ctx, &d);
+        assert!(!res_rule_off.auto_submit.value);
+
+        // 4. OpenPropose action is never armed by is_button_auto_submit_armed.
+        assert!(!res_armed.is_button_auto_submit_armed(
+            ApplyAction::OpenPropose,
+            true,
             Platform::Mostaql,
             true,
             false
         ));
-        // Platform toggle off, global pause, or Khamsat always block.
-        assert!(!res_armed.is_auto_submit_armed(
-            AutoSubmitMode::RulesOnly,
-            Platform::Mostaql,
-            false,
-            false
-        ));
-        assert!(!res_armed.is_auto_submit_armed(
-            AutoSubmitMode::RulesOnly,
-            Platform::Mostaql,
+        assert!(!res_armed.is_button_auto_submit_armed(
+            ApplyAction::PrefillTemplate,
             true,
-            true
-        ));
-        assert!(!res_armed.is_auto_submit_armed(
-            AutoSubmitMode::RulesOnly,
             Platform::Khamsat,
             true,
             false
         ));
-
-        // 3. DefaultOn arms unmatched jobs and lets Some(false) disarm them.
-        d.auto_submit_mode = AutoSubmitMode::DefaultOn;
-        let res_default_on = resolve_apply_settings(&[], &ctx, &d);
-        assert!(res_default_on.is_auto_submit_armed(
-            AutoSubmitMode::DefaultOn,
-            Platform::Nafezly,
+        assert!(res_armed.is_button_auto_submit_armed(
+            ApplyAction::PrefillTemplate,
             true,
-            false
-        ));
-        let res_rule_off = resolve_apply_settings(&[rule_off], &ctx, &d);
-        assert!(!res_rule_off.auto_submit.value);
-        assert!(!res_rule_off.is_auto_submit_armed(
-            AutoSubmitMode::DefaultOn,
-            Platform::Nafezly,
-            true,
-            false
-        ));
-
-        // 4. OpenPropose action is never armed.
-        d.default_apply_action = ApplyAction::OpenPropose;
-        let res_open = resolve_apply_settings(std::slice::from_ref(&rule_on), &ctx, &d);
-        assert!(!res_open.is_auto_submit_armed(
-            AutoSubmitMode::DefaultOn,
             Platform::Mostaql,
             true,
             false
         ));
+    }
+
+    #[test]
+    fn button_override_rules_flags_bypass_only_that_button_rule_overrides() {
+        let tpls = sample_templates();
+        let personas = sample_personas();
+        let sys = sample_system_prompts();
+        let pts = sample_prompt_templates();
+        let job = make_job(
+            Platform::Mostaql,
+            "Build Rust API",
+            "Need Rust service",
+            Some("برمجة، تطوير المواقع والتطبيقات"),
+            Some((400.0, 800.0)),
+            Some(3),
+        );
+        let ctx = ApplyRuleMatchContext::from_job(&job, Some(88), &[]);
+        let rule = ApplyRule {
+            id: 7,
+            name: "Override Both".into(),
+            enabled: true,
+            sort_order: 0,
+            app_apply_action: Some(ApplyAction::AiGenerateAndPrefill),
+            app_apply_auto_submit: Some(true),
+            notification_apply_action: Some(ApplyAction::OpenPropose),
+            notification_apply_auto_submit: Some(true),
+            extra_days: Some(5),
+            ..ApplyRule::default()
+        };
+        let mut d = make_defaults(&tpls, &personas, &sys, &pts);
+        d.app_apply_action = ApplyAction::PrefillTemplate;
+        d.app_apply_auto_submit = false;
+        d.app_apply_override_rules = true;
+        d.notification_apply_action = ApplyAction::PrefillTemplate;
+        d.notification_apply_auto_submit = false;
+        d.notification_apply_override_rules = false;
+
+        let res = resolve_apply_settings(&[rule], &ctx, &d);
+        assert_eq!(res.app_apply_action.value, ApplyAction::PrefillTemplate);
+        assert_eq!(
+            res.app_apply_action.source,
+            ApplySettingSource::GlobalOverride
+        );
+        assert!(!res.app_apply_auto_submit.value);
+        assert_eq!(
+            res.app_apply_auto_submit.source,
+            ApplySettingSource::GlobalOverride
+        );
+        assert_eq!(
+            res.notification_apply_action.value,
+            ApplyAction::OpenPropose
+        );
+        assert!(matches!(
+            res.notification_apply_action.source,
+            ApplySettingSource::Rule { rule_id: 7, .. }
+        ));
+        assert!(res.notification_apply_auto_submit.value);
+        assert_eq!(res.extra_days.value, 5);
     }
 
     #[test]
@@ -2004,15 +2030,13 @@ mod tests {
         };
         let excluded = resolve_apply_settings(&[exclude_rule, enable_rule.clone()], &ctx, &d);
         assert!(!excluded.auto_apply_on_arrival.value);
-        assert!(!excluded.is_auto_apply_on_arrival_armed(true, Platform::Mostaql, true, false));
 
-        // Enable rule alone arms Mostaql when global + platform toggles are on and not paused.
+        // Enable rule resolves true with rule provenance.
         let enabled = resolve_apply_settings(&[enable_rule], &ctx, &d);
         assert!(enabled.auto_apply_on_arrival.value);
-        assert!(enabled.is_auto_apply_on_arrival_armed(true, Platform::Mostaql, true, false));
-        assert!(!enabled.is_auto_apply_on_arrival_armed(false, Platform::Mostaql, true, false));
-        assert!(!enabled.is_auto_apply_on_arrival_armed(true, Platform::Mostaql, false, false));
-        assert!(!enabled.is_auto_apply_on_arrival_armed(true, Platform::Mostaql, true, true));
-        assert!(!enabled.is_auto_apply_on_arrival_armed(true, Platform::Khamsat, true, false));
+        assert!(matches!(
+            enabled.auto_apply_on_arrival.source,
+            ApplySettingSource::Rule { rule_id: 2, .. }
+        ));
     }
 }

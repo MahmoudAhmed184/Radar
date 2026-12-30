@@ -392,6 +392,7 @@ fn summarize_overrides(rule: &ApplyRule, s: &AppState) -> String {
 fn source_badge(src: &ApplySettingSource, k: &Kit) -> El {
     let variant = match src {
         ApplySettingSource::Rule { .. } => BadgeVariant::Success,
+        ApplySettingSource::GlobalOverride => BadgeVariant::Warning,
         ApplySettingSource::CategoryDefault | ApplySettingSource::LanguageDefault => {
             BadgeVariant::Neutral
         }
@@ -470,7 +471,9 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         k,
         vec![setting_row(
             "Default Apply action",
-            Some("Used when no draft exists and no rule matches"),
+            Some(
+                "Used by auto-apply on arrival when no rule matches (button defaults live in Scoring and Notifications)",
+            ),
             default_action_seg,
             k,
         )],
@@ -707,7 +710,7 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 ),
                 preview_row(
                     "ar-prev-action",
-                    "Apply action",
+                    "Arrival Apply action",
                     resolved.apply_action.value.display_name().to_string(),
                     &resolved.apply_action.source,
                     k,
@@ -1809,7 +1812,7 @@ pub fn build_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 vec![
                     setting_row(
                         "Apply action",
-                        Some("Override the global Apply action"),
+                        Some("Override the action for auto-apply on arrival"),
                         action_select,
                         k,
                     ),
@@ -1901,7 +1904,7 @@ pub fn build_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                     ),
                     setting_row(
                         "Auto-submit",
-                        Some("Choose Inherit, Off, or On"),
+                        Some("Override auto-submit for auto-apply on arrival"),
                         auto_sub_select,
                         k,
                     ),

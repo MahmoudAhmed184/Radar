@@ -1685,10 +1685,26 @@ fn notification_defaults_and_rule_overrides_are_independent_of_app_and_global_mo
     // 2. Explicit rule override on notification_apply_action overrides Notifications default to OpenComposer.
     let mut updated = rule;
     updated.notification_apply_action = Some(radar_core::ApplyAction::OpenPropose);
+    updated.notification_apply_auto_submit = Some(false);
     store.update_apply_rule(&updated).unwrap();
     let out2 = handle_notification_prefill(&deps, "mostaql:77011", None);
     assert!(matches!(
         out2,
         NotificationPrefillOutcome::OpenComposer { job_id: id, .. } if id == job_id
     ));
+
+    // 3. Turning on notification_apply_override_rules ignores all Apply Rule overrides for popup Prefill.
+    store.set_notification_apply_override_rules(true).unwrap();
+    let out3 = handle_notification_prefill(&deps, "mostaql:77011", None);
+    assert!(matches!(
+        out3,
+        NotificationPrefillOutcome::Dispatched {
+            proposal_source: "template",
+            ..
+        }
+    ));
+    assert!(
+        transport.calls.lock().unwrap()[1].1,
+        "notification_apply_override_rules=true must bypass rule.notification_apply_auto_submit=false"
+    );
 }

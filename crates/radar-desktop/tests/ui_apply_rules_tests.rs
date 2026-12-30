@@ -832,15 +832,33 @@ fn scoring_and_notifications_button_defaults_and_rule_overrides_are_independent(
     assert!(rt.state.composer.is_none());
     assert_eq!(transport.calls().len(), 1);
 
-    // Settings -> Scoring exposes the App Apply button dropdown + toggle.
+    // Turning on Override Apply Rules ignores matching rules for the App Apply button.
+    rt.update(|st, _| {
+        st.composer = None;
+        st.app_apply_override_rules = true;
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(!has_elem(&rt, "apply-auto-submit-indicator"));
+    tap(&mut rt, "apply-btn");
+    assert_eq!(rt.state.composer.as_ref().map(|c| c.job_id), Some(job_id));
+    assert_eq!(transport.calls().len(), 1);
+    rt.update(|st, _| {
+        st.composer = None;
+        st.app_apply_override_rules = false;
+    });
+
+    // Settings -> Scoring exposes the App Apply button dropdown + toggles.
     rt.update(|st, _| st.open_settings(SettingsTab::Scoring));
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);
     }
     assert!(has_elem(&rt, "scoring-app-apply-action-select-trigger"));
     assert!(has_elem(&rt, "scoring-app-apply-auto-submit-toggle"));
+    assert!(has_elem(&rt, "scoring-app-apply-override-rules-toggle"));
 
-    // Settings -> Notifications exposes the Popup Prefill button dropdown + toggle.
+    // Settings -> Notifications exposes the Popup Prefill button dropdown + toggles.
     rt.update(|st, _| st.open_settings(SettingsTab::Notifications));
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);
@@ -851,6 +869,7 @@ fn scoring_and_notifications_button_defaults_and_rule_overrides_are_independent(
     }
     assert!(has_elem(&rt, "notif-apply-action-select-trigger"));
     assert!(has_elem(&rt, "notif-apply-auto-submit-toggle"));
+    assert!(has_elem(&rt, "notif-apply-override-rules-toggle"));
 
     // Apply Rules Quick Preview shows all 5 action/auto-submit rows.
     rt.update(|st, _| st.open_settings(SettingsTab::ApplyRules));
