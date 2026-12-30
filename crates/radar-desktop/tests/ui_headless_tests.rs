@@ -2003,9 +2003,12 @@ fn coverage_warning_strip_sources_last_new_job_and_copy_health_report() {
     assert!(!copied.contains("super-secret-token"));
     assert!(!copied.contains("100.64.0.9"));
     assert!(!copied.contains("khamsat.com/?k=1"));
-    assert_eq!(
-        rt.state.toasts.entries()[0].options.message,
-        "Sanitized health report copied"
+    assert!(
+        rt.state
+            .toasts
+            .entries()
+            .iter()
+            .any(|e| e.options.message == "Sanitized health report copied")
     );
 
     // Dismissing from Sources clears both the row and the Inbox notice strip.

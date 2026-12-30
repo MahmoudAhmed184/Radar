@@ -217,6 +217,8 @@ fn inbox_draft_button_composer_switcher_examples_and_save_to_submitted_dialog() 
     rt.state.composer.as_mut().unwrap().draft_id = None;
     rt.state.composer.as_mut().unwrap().body = rune::TextEdit::new("");
     rt.state.run_composer_generate();
+    assert!(rt.state.gemini_privacy_dialog_open);
+    rt.state.cancel_gemini_privacy_dialog();
     let saved_toasts_after = rt
         .state
         .toasts

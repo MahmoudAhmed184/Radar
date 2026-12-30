@@ -4,7 +4,7 @@ use radar_core::{
     PrefillRequest, ProjectType, TransportError,
 };
 use radar_desktop::ui::ai_prefill::AiPrefillStage;
-use radar_desktop::ui::state::{AppState, SettingsTab};
+use radar_desktop::ui::state::{AppState, PendingGeminiPrivacyAction, SettingsTab, ToastItem};
 use radar_desktop::ui::{handle_shortcut_key, poll, view};
 use radar_desktop::{
     AutofillDispatchOutcome, BridgeDispatchPort, BridgeDispatchResult, PrefillTransportPort,
@@ -743,12 +743,15 @@ fn privacy_dialog_and_already_applied_confirm_gate_ai_prefill() {
     // Confirming already-applied opens Gemini privacy dialog (since unconfirmed).
     tap(&mut rt, "prefill-already-applied-confirm");
     assert!(rt.state.gemini_privacy_dialog_open);
-    assert_eq!(rt.state.pending_ai_prefill, Some(2));
+    assert_eq!(
+        rt.state.pending_gemini_privacy_action,
+        Some(PendingGeminiPrivacyAction::AiPrefill(2))
+    );
 
-    // Canceling clears pending_ai_prefill without running anything.
+    // Canceling clears pending_gemini_privacy_action without running anything.
     tap(&mut rt, "gemini-privacy-cancel");
     assert!(!rt.state.gemini_privacy_dialog_open);
-    assert_eq!(rt.state.pending_ai_prefill, None);
+    assert_eq!(rt.state.pending_gemini_privacy_action, None);
     assert!(rt.state.ai_prefill_in_flight.is_empty());
 
     // Confirming runs AI prefill (and note `A` shortcut works on unapplied jobs too).
@@ -764,12 +767,20 @@ fn privacy_dialog_and_already_applied_confirm_gate_ai_prefill() {
         ));
     });
     assert!(rt.state.gemini_privacy_dialog_open);
-    assert_eq!(rt.state.pending_ai_prefill, Some(2));
+    assert_eq!(
+        rt.state.pending_gemini_privacy_action,
+        Some(PendingGeminiPrivacyAction::AiPrefill(2))
+    );
     let _ = rt.state.secrets.delete_gemini_api_key();
 }
 
 #[test]
-fn open_from_notification_to_ai_prefill_loads_job_from_store_and_triggers_workflow() {
+fn off_ui_pipeline_saves_draft_prefills_without_window_and_opens_composer_view() {
+    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
     let dir = tempdir().unwrap();
     let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
     let sj = radar_core::ServerJob {
@@ -820,6 +831,19 @@ fn open_from_notification_to_ai_prefill_loads_job_from_store_and_triggers_workfl
             radar_core::NotificationState::Dispatched,
         )
         .unwrap();
+    let sys_prompt = store
+        .create_system_prompt("Temp Sys", "System instructions", false)
+        .unwrap();
+    let persona = store
+        .create_persona(&radar_core::PersonaFields {
+            name: "Temp Persona".into(),
+            experience: "Rust engineer".into(),
+            portfolio: String::new(),
+            tone: "direct".into(),
+            language: PersonaLanguage::En,
+            is_default: false,
+        })
+        .unwrap();
     store
         .create_apply_rule(&ApplyRule {
             name: "Notify AI Rule".into(),
@@ -828,33 +852,475 @@ fn open_from_notification_to_ai_prefill_loads_job_from_store_and_triggers_workfl
             include_keywords: vec!["rust".into()],
             include_mode: KeywordMode::Any,
             apply_action: Some(ApplyAction::AiGenerateAndPrefill),
+            persona_id: Some(persona.id.clone()),
+            system_prompt_id: Some(sys_prompt.id),
             ..ApplyRule::default()
         })
         .unwrap();
 
-    let mut s = AppState::empty();
-    s.jobs = vec![saved_job.clone()];
-    s.apply_rules = store.list_apply_rules().unwrap();
-    s.ai_settings.drafting.mode = ExecutionMode::WebBridge;
+    // Delete persona & system prompt before draft save to prove FK-safe creation preserves persona_name.
+    let resolved = store.resolve_apply_settings_for_job(&saved_job).unwrap();
     let bridge = ScriptedBridge::new(Duration::ZERO, |_, _| BridgeDispatchResult::Completed {
         request_id: "req-notif".into(),
-        output: "Generated from notification action.".into(),
+        output: "Generated from off-UI notification pipeline.".into(),
         tab_url: None,
     });
     let prefill = ScriptedPrefillTransport::ok();
-    s.bridge_dispatch = Some(bridge.clone());
-    s.prefill_transport = Some(prefill.clone());
+    let rendered = radar_desktop::ai_pipeline::render_job_prompt_parts(
+        "System instructions",
+        "{title}\n\n{description}",
+        &saved_job.job,
+        &[],
+        Some(&persona),
+        4000,
+    );
+    let input = radar_desktop::ai_pipeline::AiPrefillPipelineInput {
+        meta: radar_desktop::ai_pipeline::AiPrefillDraftMeta {
+            seq: 1,
+            job_id: saved_job.id,
+            platform: saved_job.job.platform,
+            external_job_id: saved_job.job.external_id.clone(),
+            mode: ExecutionMode::WebBridge,
+            provider: Some("claude".into()),
+            model_name: None,
+            system_prompt_id: Some(sys_prompt.id),
+            prompt_template_id: None,
+            prompt_snapshot: rendered.bridge_text.clone(),
+            style_example_ids: vec![],
+            persona_id: Some(persona.id.clone()),
+            persona_name: Some(persona.name.clone()),
+            pricing: resolved.pricing_config(),
+        },
+        job: saved_job.job.clone(),
+        rendered,
+        drafting_cfg: radar_core::DraftingModelConfig::default(),
+        estimate_cfg: radar_core::EstimateModelConfig::default(),
+        gemini_privacy_confirmed: false,
+        gemini_api_key: None,
+        gemini_base_url: None,
+        gemini_timeout: Duration::from_secs(5),
+        bridge_enabled: true,
+        auto_click_generate: true,
+        close_cold_launched_tab: false,
+        proposal_auto_sync_enabled: false,
+        proposal_post_prefill_delay_secs: 0,
+        proposal_linter_min_chars: 10,
+        existing_saved_estimate: None,
+        historical_stats: None,
+        observed_prices: None,
+        form_limits_cache: radar_desktop::PrefillFormLimitsCache::new(),
+        store: Some(store.clone()),
+        engine: None,
+        ai_http_transport: None,
+        bridge_server: None,
+        bridge_dispatch: Some(bridge.clone()),
+        prefill_transport: Some(prefill.clone()),
+        auth_fetch_port: None,
+        proposal_sync_trigger: None,
+        now_override: None,
+    };
 
-    let needs_window = s.open_from_notification_to_ai_prefill("mostaql:16501");
-    assert!(!needs_window);
+    store.delete_persona(&persona.id).unwrap();
+    store.delete_system_prompt(sys_prompt.id).unwrap();
+
+    // Run entirely off-UI (no Rune Runtime / no window_open / no ui::poll).
+    let outcome = tokio_rt.block_on(radar_desktop::ai_pipeline::run_ai_prefill_pipeline(
+        input,
+        |_| {},
+    ));
+    assert!(matches!(
+        outcome,
+        radar_desktop::ai_pipeline::AiPrefillPipelineOutcome::PrefillCompleted {
+            outcome: AutofillDispatchOutcome::Prefilled { .. },
+            ..
+        }
+    ));
     assert_eq!(bridge.calls().len(), 1);
     assert_eq!(prefill.calls().len(), 1);
     assert!(
         prefill.calls()[0]
             .proposal_text
-            .contains("notification action")
+            .contains("off-UI notification pipeline")
     );
-    assert_eq!(s.all_drafts.len(), 1);
-    assert_eq!(s.all_drafts[0].job_id, Some(saved_job.id));
-    assert_eq!(s.all_drafts[0].status, DraftStatus::Prefilled);
+    let drafts = store.list_drafts().unwrap();
+    assert_eq!(drafts.len(), 1);
+    assert_eq!(drafts[0].job_id, Some(saved_job.id));
+    assert_eq!(drafts[0].status, DraftStatus::Prefilled);
+    assert_eq!(drafts[0].persona_id, None);
+    assert_eq!(drafts[0].system_prompt_id, None);
+    assert_eq!(drafts[0].persona_name.as_deref(), Some("Temp Persona"));
+
+    // Clicking a failure notification with view="composer" opens Composer directly on the job.
+    let mut s = AppState::empty();
+    s.jobs = vec![saved_job.clone()];
+    s.open_from_notification(Some("mostaql:16501"), Some("composer"));
+    assert_eq!(s.selected_job_id, Some(saved_job.id));
+    assert_eq!(s.composer.as_ref().map(|c| c.job_id), Some(saved_job.id));
+}
+
+struct AlreadyBidAuthFetch;
+
+impl radar_desktop::AuthFetchPort for AlreadyBidAuthFetch {
+    fn is_connected(&self) -> bool {
+        true
+    }
+
+    fn auth_fetch<'a>(
+        &'a self,
+        request_id: &'a str,
+        _platform: Platform,
+        url: &'a str,
+    ) -> radar_desktop::AuthFetchFuture<'a> {
+        let req_id = request_id.to_string();
+        let final_url = url.to_string();
+        Box::pin(async move {
+            radar_desktop::AuthFetchDispatchResult::Response {
+                request_id: req_id,
+                status: radar_core::AuthFetchStatus::Ok,
+                http_status: Some(200),
+                content_type: Some("text/html".into()),
+                final_url: Some(final_url),
+                body: Some(
+                    r#"<html><body><div id="my-bid">لقد قدمت عرضاً على هذا المشروع</div></body></html>"#
+                        .into(),
+                ),
+                login_detected: false,
+                challenge_detected: false,
+                retry_after_ms: None,
+                error: None,
+            }
+        })
+    }
+}
+
+#[test]
+fn precheck_already_bid_short_circuits_llm_and_marks_applied() {
+    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let sj = radar_core::ServerJob {
+        seq_id: 1,
+        job: radar_core::ScrapedJob {
+            platform: Platform::Mostaql,
+            external_id: "16599".into(),
+            title: "Already Bid Project".into(),
+            description: "Should skip AI".into(),
+            url: "https://mostaql.com/project/16599".into(),
+            budget_min: Some(100.0),
+            budget_max: Some(200.0),
+            currency: Some("USD".into()),
+            budget_raw: Some("$100 - $200".into()),
+            category: None,
+            skills: vec![],
+            offers_count: Some(1),
+            offers_count_is_lower_bound: false,
+            project_type: Some(ProjectType::Fixed),
+            renew_every: None,
+            renew_raw: None,
+            duration_raw: Some("5 أيام".into()),
+            duration_days: Some(5),
+            project_status: None,
+            client_metrics_json: None,
+            attachments_json: None,
+            last_activity_at: None,
+            agreed_price: None,
+            agreed_duration_days: None,
+            views_count: None,
+            work_started_at: None,
+            completed_at: None,
+            category_id: None,
+            posted_at: Some(chrono::Utc::now()),
+            posted_raw: None,
+            scraped_at: chrono::Utc::now(),
+        },
+        detail_status: radar_core::DetailFetchStatus::Ready,
+        detail_fetched_at: None,
+        detail_last_attempt_at: None,
+        detail_error: None,
+    };
+    let (saved_job, _) = store
+        .upsert_server_job(
+            &sj,
+            radar_core::JobSource::Server,
+            &[],
+            radar_core::NotificationState::Dispatched,
+        )
+        .unwrap();
+    let http = ScriptedHttp::new(Duration::ZERO, |_| {
+        (500, "LLM must not be called when already bid".into())
+    });
+    let rendered = radar_desktop::ai_pipeline::render_job_prompt_parts(
+        "",
+        "{title}",
+        &saved_job.job,
+        &[],
+        None,
+        2000,
+    );
+    let input = radar_desktop::ai_pipeline::AiPrefillPipelineInput {
+        meta: radar_desktop::ai_pipeline::AiPrefillDraftMeta {
+            seq: 1,
+            job_id: saved_job.id,
+            platform: Platform::Mostaql,
+            external_job_id: saved_job.job.external_id.clone(),
+            mode: ExecutionMode::DirectApi,
+            provider: Some("gemini".into()),
+            model_name: Some("gemini-test".into()),
+            system_prompt_id: None,
+            prompt_template_id: None,
+            prompt_snapshot: rendered.bridge_text.clone(),
+            style_example_ids: vec![],
+            persona_id: None,
+            persona_name: None,
+            pricing: radar_core::PrefillPricingConfig::default(),
+        },
+        job: saved_job.job.clone(),
+        rendered,
+        drafting_cfg: radar_core::DraftingModelConfig::default(),
+        estimate_cfg: radar_core::EstimateModelConfig::default(),
+        gemini_privacy_confirmed: true,
+        gemini_api_key: Some("k".into()),
+        gemini_base_url: None,
+        gemini_timeout: Duration::from_secs(5),
+        bridge_enabled: true,
+        auto_click_generate: true,
+        close_cold_launched_tab: false,
+        proposal_auto_sync_enabled: false,
+        proposal_post_prefill_delay_secs: 0,
+        proposal_linter_min_chars: 10,
+        existing_saved_estimate: None,
+        historical_stats: None,
+        observed_prices: None,
+        form_limits_cache: radar_desktop::PrefillFormLimitsCache::new(),
+        store: Some(store.clone()),
+        engine: None,
+        ai_http_transport: Some(http.clone()),
+        bridge_server: None,
+        bridge_dispatch: None,
+        prefill_transport: None,
+        auth_fetch_port: Some(Arc::new(AlreadyBidAuthFetch)),
+        proposal_sync_trigger: None,
+        now_override: None,
+    };
+
+    let outcome = tokio_rt.block_on(radar_desktop::ai_pipeline::run_ai_prefill_pipeline(
+        input,
+        |_| {},
+    ));
+    assert!(matches!(
+        outcome,
+        radar_desktop::ai_pipeline::AiPrefillPipelineOutcome::AlreadyBid {
+            precheck_short_circuit: true,
+            ..
+        }
+    ));
+    assert!(http.calls().is_empty());
+    assert!(store.list_drafts().unwrap().is_empty());
+    assert!(
+        store
+            .get_job_by_id(saved_job.id)
+            .unwrap()
+            .unwrap()
+            .is_applied
+    );
+}
+
+#[test]
+fn persistent_toast_survives_transient_toast_and_expired_has_recovery_actions() {
+    let mut s = AppState::empty();
+    s.seed_demo_data();
+    s.push_toast_item(ToastItem {
+        message: "Draft saved, but prefill failed: offline".into(),
+        undo_job_id: None,
+        undo_proposal_id: None,
+        persistent: true,
+        copy_and_open: Some((
+            "proposal body".into(),
+            "https://mostaql.com/project/1".into(),
+        )),
+        open_templates_tab: false,
+        coverage_warning_platform: None,
+        open_composer_for_job: Some((2, Some(7))),
+    });
+    let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::default());
+    rt.poll = Some(poll);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.toasts.entries().len(), 1);
+    assert!(rt.state.toasts.entries()[0].options.persistent);
+
+    // Pushing a transient toast must NOT wipe the persistent recovery toast.
+    rt.update(|st, _| st.push_toast("Background sync finished", None));
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.toasts.entries().iter().any(|e| e
+            .options
+            .message
+            .contains("Draft saved, but prefill failed")
+            && e.options.open_composer_for_job == Some((2, Some(7)))
+            && e.options.copy_and_open.is_some()),
+        "persistent recovery toast must survive transient toast"
+    );
+
+    // Regular (non-AI-prefill) Expired outcome now emits a persistent toast with Copy & Open.
+    let expired_prefill = Arc::new(ExpiredPrefillTransport);
+    rt.update(|st, _| {
+        st.prefill_transport = Some(expired_prefill.clone());
+        st.trigger_prefill_template(2);
+    });
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    let exp = rt
+        .state
+        .toasts
+        .entries()
+        .iter()
+        .find(|e| e.options.message == "Prefill request expired.")
+        .expect("expected persistent Expired toast");
+    assert!(exp.options.persistent);
+    assert!(exp.options.copy_and_open.is_some());
+}
+
+struct ExpiredPrefillTransport;
+
+impl PrefillTransportPort for ExpiredPrefillTransport {
+    fn is_connected(&self) -> bool {
+        true
+    }
+
+    fn dispatch_autofill(&self, req: &PrefillRequest) -> AutofillDispatchOutcome {
+        AutofillDispatchOutcome::Expired {
+            request_id: req.request_id.clone(),
+            reason: "Prefill request expired.".into(),
+        }
+    }
+}
+
+#[test]
+fn recurring_contract_skips_ai_offer_estimate_and_url_validates_before_privacy() {
+    let recurring_job = radar_core::ScrapedJob {
+        platform: Platform::Mostaql,
+        external_id: "rec-1".into(),
+        title: "Monthly retainer".into(),
+        description: "Ongoing work".into(),
+        url: "https://mostaql.com/project/rec-1".into(),
+        budget_min: Some(500.0),
+        budget_max: Some(700.0),
+        currency: Some("USD".into()),
+        budget_raw: Some("$500 - $700".into()),
+        category: None,
+        skills: vec![],
+        offers_count: Some(2),
+        offers_count_is_lower_bound: false,
+        project_type: Some(ProjectType::Recurring),
+        renew_every: None,
+        renew_raw: None,
+        duration_raw: None,
+        duration_days: None,
+        project_status: None,
+        client_metrics_json: None,
+        attachments_json: None,
+        last_activity_at: None,
+        agreed_price: None,
+        agreed_duration_days: None,
+        views_count: None,
+        work_started_at: None,
+        completed_at: None,
+        category_id: None,
+        posted_at: None,
+        posted_raw: None,
+        scraped_at: chrono::Utc::now(),
+    };
+    let est_input = radar_core::DeliveryEstimateInput {
+        pricing: radar_core::PrefillPricingConfig::default(),
+        form_limits: radar_core::PrefillFormLimits::default(),
+        historical_stats: None,
+        saved_ai_estimate: None,
+    };
+    let baseline = radar_core::compute_prefill_numbers_with_estimate(&recurring_job, &est_input);
+    assert_eq!(
+        baseline.delivery.skip_reason,
+        Some(radar_core::DurationSkipReason::RecurringContract)
+    );
+    assert!(!radar_desktop::ai_pipeline::needs_ai_offer_estimate(
+        false, &baseline
+    ));
+
+    // Invalid job URL fails fast before opening the Gemini privacy confirmation dialog.
+    let mut s = AppState::empty();
+    s.seed_demo_data();
+    s.ai_settings.drafting.mode = ExecutionMode::DirectApi;
+    s.ai_settings.gemini_privacy_confirmed = false;
+    s.jobs.iter_mut().find(|j| j.id == 2).unwrap().job.url = "https://evil.example/bad".into();
+    s.start_ai_generate_and_prefill(2, false);
+    assert!(!s.gemini_privacy_dialog_open);
+    assert!(s.pending_gemini_privacy_action.is_none());
+    assert!(
+        s.pending_toasts_snapshot()
+            .iter()
+            .any(|t| t.open_composer_for_job == Some((2, None)))
+    );
+
+    // Command Palette exposes AI Prefill.
+    s.cmd_palette_open = true;
+    let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::default());
+    rt.frame(1.0 / 60.0);
+    assert!(has_elem(&rt, "cmd-ai-prefill"));
+}
+
+#[test]
+fn composer_direct_api_gates_on_gemini_privacy_and_scoring_prefill_preserves_draft() {
+    let mut s = AppState::empty();
+    s.seed_demo_data();
+    s.ai_settings.drafting.mode = ExecutionMode::DirectApi;
+    s.ai_settings.gemini_privacy_confirmed = false;
+    s.open_composer_for_job(1);
+    s.composer.as_mut().unwrap().body = rune::TextEdit::new("Existing text");
+    s.run_composer_generate();
+    assert!(s.gemini_privacy_dialog_open);
+    assert_eq!(
+        s.pending_gemini_privacy_action,
+        Some(PendingGeminiPrivacyAction::ComposerGenerate)
+    );
+
+    // prefill_draft_in_browser must keep draft as Draft (not Failed) when bridge is disconnected.
+    let draft = radar_core::ProposalDraft {
+        id: 42,
+        job_id: Some(2),
+        platform: s.jobs.iter().find(|j| j.id == 2).unwrap().job.platform,
+        external_job_id: Some("2".into()),
+        system_prompt_id: None,
+        template_id: None,
+        prompt_template_id: None,
+        draft_text: "Preserved proposal body".into(),
+        model_name: None,
+        execution_mode: Some(ExecutionMode::DirectApi),
+        provider: Some("gemini".into()),
+        prompt_snapshot: None,
+        suggested_bid: Some(250.0),
+        suggested_days: Some(5),
+        currency: Some("USD".into()),
+        request_id: None,
+        error_reason: None,
+        expires_at: None,
+        user_edited: false,
+        style_example_ids: vec![],
+        linter_flags: vec![],
+        persona_id: None,
+        persona_name: None,
+        status: DraftStatus::Draft,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    };
+    s.all_drafts.push(draft);
+    s.prefill_transport = None;
+    s.prefill_draft_in_browser(42);
+    assert_eq!(
+        s.all_drafts.iter().find(|d| d.id == 42).unwrap().status,
+        DraftStatus::Draft
+    );
 }
