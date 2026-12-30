@@ -1,4 +1,4 @@
-use crate::ui::settings::{group_card, setting_row};
+use crate::ui::settings::{group_card, section_header, setting_row};
 use crate::ui::state::{AppState, StorageAsyncEvent};
 use radar_core::{
     DEFAULT_BRIDGE_PROMPT_MAX_CHARS, DEFAULT_COVERAGE_GAP_MIN_LISTINGS,
@@ -23,14 +23,14 @@ use radar_core::{
     MIN_PROPOSAL_LINTER_MIN_CHARS, MIN_PROPOSAL_SYNC_CAP, MIN_SEARCH_RESULT_LIMIT,
     MIN_TOAST_DURATION_SECS, MIN_TRACKED_ACTIVE_POLL_MINS, MIN_TRACKED_CAP,
     MIN_TRACKED_INACTIVITY_DAYS, MIN_TRACKED_MANUAL_CHECK_COOLDOWN_SECS, MIN_TRACKED_MAX_AGE_DAYS,
-    MIN_TRACKED_SLOW_POLL_MINS, MonitoringMode, ServerTuning, TuningSettings,
+    MIN_TRACKED_SLOW_POLL_MINS, MonitoringMode, Platform, ServerTuning, TuningSettings,
 };
 use rune::{El, TextEdit, col, row, spacer, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, TextInput};
 use rune_theme_opencode::icons as ic;
 use std::sync::Arc;
 
-/// Editable draft inputs and per-group error banners for collapsible Settings -> Advanced sections (#96).
+/// Editable draft inputs and per-group error banners for Settings tuning sections (#96).
 pub struct TuningInputs {
     // Server
     pub discovery_poll_min_secs: TextEdit,
@@ -38,7 +38,7 @@ pub struct TuningInputs {
     pub coverage_gap_outage_mins: TextEdit,
     pub coverage_gap_min_listings: TextEdit,
     pub server_error: Option<String>,
-    // Sources
+    // Tracked (moved from Sources -> Advanced)
     pub tracked_warning_cap: TextEdit,
     pub tracked_active_cap: TextEdit,
     pub tracked_active_poll_min_mins: TextEdit,
@@ -48,27 +48,31 @@ pub struct TuningInputs {
     pub tracked_inactivity_days: TextEdit,
     pub tracked_max_age_days: TextEdit,
     pub tracked_manual_check_cooldown_secs: TextEdit,
-    pub sources_error: Option<String>,
+    pub tracked_error: Option<String>,
     // Providers
     pub gemini_http_timeout_secs: TextEdit,
     pub providers_error: Option<String>,
     // Bridge
     pub bridge_prompt_max_chars: TextEdit,
     pub bridge_error: Option<String>,
-    // Applications
+    // Platforms (moved from Applications -> Advanced)
     pub mostaql_bids_max_pages: TextEdit,
     pub nafezly_offers_max_pages: TextEdit,
     pub kafiil_bids_max_pages: TextEdit,
     pub khamsat_max_candidate_requests: TextEdit,
-    pub applications_error: Option<String>,
+    pub platform_sync_error: Option<String>,
     // Drafting
     pub proposal_linter_min_chars: TextEdit,
     pub drafting_error: Option<String>,
-    // Appearance
+    // General (moved from Appearance -> Advanced)
     pub note_autosave_debounce_ms: TextEdit,
+    pub general_error: Option<String>,
+    // Appearance
     pub toast_duration_secs: TextEdit,
-    pub search_result_limit: TextEdit,
     pub appearance_error: Option<String>,
+    // Inbox (moved from Appearance -> Advanced)
+    pub search_result_limit: TextEdit,
+    pub inbox_error: Option<String>,
 }
 
 impl Default for TuningInputs {
@@ -118,7 +122,7 @@ impl TuningInputs {
             tracked_manual_check_cooldown_secs: TextEdit::new(
                 c.server.tracked_manual_check_cooldown_secs.to_string(),
             ),
-            sources_error: None,
+            tracked_error: None,
             gemini_http_timeout_secs: TextEdit::new(c.gemini_http_timeout_secs.to_string()),
             providers_error: None,
             bridge_prompt_max_chars: TextEdit::new(c.bridge_prompt_max_chars.to_string()),
@@ -129,13 +133,15 @@ impl TuningInputs {
             khamsat_max_candidate_requests: TextEdit::new(
                 c.khamsat_max_candidate_requests.to_string(),
             ),
-            applications_error: None,
+            platform_sync_error: None,
             proposal_linter_min_chars: TextEdit::new(c.proposal_linter_min_chars.to_string()),
             drafting_error: None,
             note_autosave_debounce_ms: TextEdit::new(c.note_autosave_debounce_ms.to_string()),
+            general_error: None,
             toast_duration_secs: TextEdit::new(fmt_toast(c.toast_duration_secs)),
-            search_result_limit: TextEdit::new(c.search_result_limit.to_string()),
             appearance_error: None,
+            search_result_limit: TextEdit::new(c.search_result_limit.to_string()),
+            inbox_error: None,
         }
     }
 
@@ -162,7 +168,7 @@ impl TuningInputs {
         self.tracked_max_age_days = TextEdit::new(c.tracked_max_age_days.to_string());
         self.tracked_manual_check_cooldown_secs =
             TextEdit::new(c.tracked_manual_check_cooldown_secs.to_string());
-        self.sources_error = None;
+        self.tracked_error = None;
     }
 
     pub fn sync_providers(&mut self, t: &TuningSettings) {
@@ -177,14 +183,14 @@ impl TuningInputs {
         self.bridge_error = None;
     }
 
-    pub fn sync_applications(&mut self, t: &TuningSettings) {
+    pub fn sync_platform_sync(&mut self, t: &TuningSettings) {
         let c = t.clamped();
         self.mostaql_bids_max_pages = TextEdit::new(c.mostaql_bids_max_pages.to_string());
         self.nafezly_offers_max_pages = TextEdit::new(c.nafezly_offers_max_pages.to_string());
         self.kafiil_bids_max_pages = TextEdit::new(c.kafiil_bids_max_pages.to_string());
         self.khamsat_max_candidate_requests =
             TextEdit::new(c.khamsat_max_candidate_requests.to_string());
-        self.applications_error = None;
+        self.platform_sync_error = None;
     }
 
     pub fn sync_drafting(&mut self, t: &TuningSettings) {
@@ -193,12 +199,20 @@ impl TuningInputs {
         self.drafting_error = None;
     }
 
+    pub fn sync_general(&mut self, t: &TuningSettings) {
+        self.note_autosave_debounce_ms =
+            TextEdit::new(t.clamped().note_autosave_debounce_ms.to_string());
+        self.general_error = None;
+    }
+
     pub fn sync_appearance(&mut self, t: &TuningSettings) {
-        let c = t.clamped();
-        self.note_autosave_debounce_ms = TextEdit::new(c.note_autosave_debounce_ms.to_string());
-        self.toast_duration_secs = TextEdit::new(fmt_toast(c.toast_duration_secs));
-        self.search_result_limit = TextEdit::new(c.search_result_limit.to_string());
+        self.toast_duration_secs = TextEdit::new(fmt_toast(t.clamped().toast_duration_secs));
         self.appearance_error = None;
+    }
+
+    pub fn sync_inbox(&mut self, t: &TuningSettings) {
+        self.search_result_limit = TextEdit::new(t.clamped().search_result_limit.to_string());
+        self.inbox_error = None;
     }
 
     pub fn any_server_input_focused(&self) -> bool {
@@ -303,7 +317,7 @@ impl AppState {
     pub fn save_server_advanced_tuning(&mut self) {
         let min_s = match parse_u64(
             &self.tuning_inputs.discovery_poll_min_secs,
-            "Discovery poll min",
+            "Check interval minimum",
         ) {
             Ok(v) => v,
             Err(e) => {
@@ -314,7 +328,7 @@ impl AppState {
         };
         let max_s = match parse_u64(
             &self.tuning_inputs.discovery_poll_max_secs,
-            "Discovery poll max",
+            "Check interval maximum",
         ) {
             Ok(v) => v,
             Err(e) => {
@@ -325,7 +339,7 @@ impl AppState {
         };
         let outage_m = match parse_u64(
             &self.tuning_inputs.coverage_gap_outage_mins,
-            "Coverage-gap threshold",
+            "Silent poll warning limit",
         ) {
             Ok(v) => v,
             Err(e) => {
@@ -336,7 +350,7 @@ impl AppState {
         };
         let min_listings = match parse_u32(
             &self.tuning_inputs.coverage_gap_min_listings,
-            "Coverage-gap min listings",
+            "Minimum jobs for missed check",
         ) {
             Ok(v) => v,
             Err(e) => {
@@ -355,97 +369,96 @@ impl AppState {
         let was_clamped = clamped != next;
         self.tuning.server = clamped;
         self.tuning_inputs.sync_server_discovery(&clamped);
-        persist_and_maybe_sync_server(self, "Server tuning", was_clamped);
+        persist_and_maybe_sync_server(self, "Server settings", was_clamped);
     }
 
     pub fn reset_server_advanced_tuning(&mut self) {
         self.tuning.server.reset_discovery();
         let s = self.tuning.server;
         self.tuning_inputs.sync_server_discovery(&s);
-        persist_and_maybe_sync_server(self, "Server tuning reset to defaults", false);
+        persist_and_maybe_sync_server(self, "Server settings reset to defaults", false);
     }
 
-    pub fn save_sources_advanced_tuning(&mut self) {
-        let warning_cap = match parse_u32(
-            &self.tuning_inputs.tracked_warning_cap,
-            "Tracked warning cap",
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                self.tuning_inputs.sources_error = Some(e.clone());
-                self.push_toast(e, None);
-                return;
-            }
-        };
-        let active_cap =
-            match parse_u32(&self.tuning_inputs.tracked_active_cap, "Active tracked cap") {
+    pub fn save_tracked_tuning(&mut self) {
+        let warning_cap =
+            match parse_u32(&self.tuning_inputs.tracked_warning_cap, "Warning threshold") {
                 Ok(v) => v,
                 Err(e) => {
-                    self.tuning_inputs.sources_error = Some(e.clone());
+                    self.tuning_inputs.tracked_error = Some(e.clone());
                     self.push_toast(e, None);
                     return;
                 }
             };
+        let active_cap = match parse_u32(&self.tuning_inputs.tracked_active_cap, "Hard cap") {
+            Ok(v) => v,
+            Err(e) => {
+                self.tuning_inputs.tracked_error = Some(e.clone());
+                self.push_toast(e, None);
+                return;
+            }
+        };
         let active_min = match parse_u32(
             &self.tuning_inputs.tracked_active_poll_min_mins,
-            "Active poll min",
+            "Open job minimum",
         ) {
             Ok(v) => v,
             Err(e) => {
-                self.tuning_inputs.sources_error = Some(e.clone());
+                self.tuning_inputs.tracked_error = Some(e.clone());
                 self.push_toast(e, None);
                 return;
             }
         };
         let active_max = match parse_u32(
             &self.tuning_inputs.tracked_active_poll_max_mins,
-            "Active poll max",
+            "Open job maximum",
         ) {
             Ok(v) => v,
             Err(e) => {
-                self.tuning_inputs.sources_error = Some(e.clone());
+                self.tuning_inputs.tracked_error = Some(e.clone());
                 self.push_toast(e, None);
                 return;
             }
         };
         let slow_min = match parse_u32(
             &self.tuning_inputs.tracked_slow_poll_min_mins,
-            "Slow poll min",
+            "Closed job minimum",
         ) {
             Ok(v) => v,
             Err(e) => {
-                self.tuning_inputs.sources_error = Some(e.clone());
+                self.tuning_inputs.tracked_error = Some(e.clone());
                 self.push_toast(e, None);
                 return;
             }
         };
         let slow_max = match parse_u32(
             &self.tuning_inputs.tracked_slow_poll_max_mins,
-            "Slow poll max",
+            "Closed job maximum",
         ) {
             Ok(v) => v,
             Err(e) => {
-                self.tuning_inputs.sources_error = Some(e.clone());
+                self.tuning_inputs.tracked_error = Some(e.clone());
                 self.push_toast(e, None);
                 return;
             }
         };
         let inactivity_days = match parse_u32(
             &self.tuning_inputs.tracked_inactivity_days,
-            "Inactivity cap",
+            "Stop idle jobs after",
         ) {
             Ok(v) => v,
             Err(e) => {
-                self.tuning_inputs.sources_error = Some(e.clone());
+                self.tuning_inputs.tracked_error = Some(e.clone());
                 self.push_toast(e, None);
                 return;
             }
         };
-        let max_age_days = match parse_u32(&self.tuning_inputs.tracked_max_age_days, "Max age cap")
-        {
+        let max_age_days = match parse_u32(
+            &self.tuning_inputs.tracked_max_age_days,
+            "Stop any job after",
+        ) {
             Ok(v) => v,
             Err(e) => {
-                self.tuning_inputs.sources_error = Some(e.clone());
+                self.tuning_inputs.tracked_error = Some(e.clone());
                 self.push_toast(e, None);
                 return;
             }
@@ -456,7 +469,7 @@ impl AppState {
         ) {
             Ok(v) => v,
             Err(e) => {
-                self.tuning_inputs.sources_error = Some(e.clone());
+                self.tuning_inputs.tracked_error = Some(e.clone());
                 self.push_toast(e, None);
                 return;
             }
@@ -476,20 +489,20 @@ impl AppState {
         let was_clamped = clamped != next;
         self.tuning.server = clamped;
         self.tuning_inputs.sync_server_tracking(&clamped);
-        persist_and_maybe_sync_server(self, "Tracking tuning", was_clamped);
+        persist_and_maybe_sync_server(self, "Tracked job settings", was_clamped);
     }
 
-    pub fn reset_sources_advanced_tuning(&mut self) {
+    pub fn reset_tracked_tuning(&mut self) {
         self.tuning.server.reset_tracking();
         let s = self.tuning.server;
         self.tuning_inputs.sync_server_tracking(&s);
-        persist_and_maybe_sync_server(self, "Tracking tuning reset to defaults", false);
+        persist_and_maybe_sync_server(self, "Tracked job settings reset to defaults", false);
     }
 
     pub fn save_providers_advanced_tuning(&mut self) {
         let timeout = match parse_u64(
             &self.tuning_inputs.gemini_http_timeout_secs,
-            "Gemini HTTP timeout",
+            "Request timeout",
         ) {
             Ok(v) => v,
             Err(e) => {
@@ -504,14 +517,14 @@ impl AppState {
         let was_clamped = clamped.gemini_http_timeout_secs != timeout;
         self.tuning = clamped;
         self.tuning_inputs.sync_providers(&clamped);
-        persist_local_tuning(self, "Provider tuning", was_clamped);
+        persist_local_tuning(self, "Provider settings", was_clamped);
     }
 
     pub fn reset_providers_advanced_tuning(&mut self) {
         self.tuning.reset_providers();
         let t = self.tuning;
         self.tuning_inputs.sync_providers(&t);
-        persist_local_tuning(self, "Provider tuning reset to defaults", false);
+        persist_local_tuning(self, "Provider settings reset to defaults", false);
     }
 
     pub fn reset_gemini_privacy_confirmation(&mut self) {
@@ -519,19 +532,16 @@ impl AppState {
         if let Some(eng) = &self.engine
             && let Err(err) = eng.store.update_ai_settings(&self.ai_settings)
         {
-            self.push_toast(
-                format!("Failed to reset Gemini privacy confirmation: {err}"),
-                None,
-            );
+            self.push_toast(format!("Failed to reset data notice: {err}"), None);
             return;
         }
-        self.push_toast("Gemini privacy confirmation reset", None);
+        self.push_toast("Data notice reset", None);
     }
 
     pub fn save_bridge_advanced_tuning(&mut self) {
         let max_chars = match parse_u32(
             &self.tuning_inputs.bridge_prompt_max_chars,
-            "Bridge prompt character cap",
+            "Prompt length limit",
         ) {
             Ok(v) => v,
             Err(e) => {
@@ -546,85 +556,121 @@ impl AppState {
         let was_clamped = clamped.bridge_prompt_max_chars != max_chars;
         self.tuning = clamped;
         self.tuning_inputs.sync_bridge(&clamped);
-        persist_local_tuning(self, "Bridge tuning", was_clamped);
+        persist_local_tuning(self, "Bridge settings", was_clamped);
     }
 
     pub fn reset_bridge_advanced_tuning(&mut self) {
         self.tuning.reset_bridge();
         let t = self.tuning;
         self.tuning_inputs.sync_bridge(&t);
-        persist_local_tuning(self, "Bridge tuning reset to defaults", false);
+        persist_local_tuning(self, "Bridge settings reset to defaults", false);
     }
 
-    pub fn save_applications_advanced_tuning(&mut self) {
-        let mostaql = match parse_u32(
-            &self.tuning_inputs.mostaql_bids_max_pages,
-            "Mostaql bids max pages",
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                self.tuning_inputs.applications_error = Some(e.clone());
-                self.push_toast(e, None);
-                return;
-            }
-        };
-        let nafezly = match parse_u32(
-            &self.tuning_inputs.nafezly_offers_max_pages,
-            "Nafezly offers max pages",
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                self.tuning_inputs.applications_error = Some(e.clone());
-                self.push_toast(e, None);
-                return;
-            }
-        };
-        let kafiil = match parse_u32(
-            &self.tuning_inputs.kafiil_bids_max_pages,
-            "Kafiil bids max pages",
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                self.tuning_inputs.applications_error = Some(e.clone());
-                self.push_toast(e, None);
-                return;
-            }
-        };
-        let khamsat = match parse_u32(
-            &self.tuning_inputs.khamsat_max_candidate_requests,
-            "Khamsat candidate request cap",
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                self.tuning_inputs.applications_error = Some(e.clone());
-                self.push_toast(e, None);
-                return;
-            }
-        };
-
+    pub fn save_platform_sync_cap(&mut self, plat: Platform) {
         let mut next = self.tuning;
-        next.mostaql_bids_max_pages = mostaql;
-        next.nafezly_offers_max_pages = nafezly;
-        next.kafiil_bids_max_pages = kafiil;
-        next.khamsat_max_candidate_requests = khamsat;
-        let clamped = next.clamped();
-        let was_clamped = clamped != next;
-        self.tuning = clamped;
-        self.tuning_inputs.sync_applications(&clamped);
-        persist_local_tuning(self, "Proposal sync caps", was_clamped);
+        let was_clamped = match plat {
+            Platform::Mostaql => {
+                let val = match parse_u32(
+                    &self.tuning_inputs.mostaql_bids_max_pages,
+                    "Proposal sync page limit",
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.tuning_inputs.platform_sync_error = Some(e.clone());
+                        self.push_toast(e, None);
+                        return;
+                    }
+                };
+                next.mostaql_bids_max_pages = val;
+                let clamped = next.clamped();
+                let c = clamped.mostaql_bids_max_pages != val;
+                self.tuning = clamped;
+                c
+            }
+            Platform::Nafezly => {
+                let val = match parse_u32(
+                    &self.tuning_inputs.nafezly_offers_max_pages,
+                    "Proposal sync page limit",
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.tuning_inputs.platform_sync_error = Some(e.clone());
+                        self.push_toast(e, None);
+                        return;
+                    }
+                };
+                next.nafezly_offers_max_pages = val;
+                let clamped = next.clamped();
+                let c = clamped.nafezly_offers_max_pages != val;
+                self.tuning = clamped;
+                c
+            }
+            Platform::Kafiil => {
+                let val = match parse_u32(
+                    &self.tuning_inputs.kafiil_bids_max_pages,
+                    "Proposal sync page limit",
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.tuning_inputs.platform_sync_error = Some(e.clone());
+                        self.push_toast(e, None);
+                        return;
+                    }
+                };
+                next.kafiil_bids_max_pages = val;
+                let clamped = next.clamped();
+                let c = clamped.kafiil_bids_max_pages != val;
+                self.tuning = clamped;
+                c
+            }
+            Platform::Khamsat => {
+                let val = match parse_u32(
+                    &self.tuning_inputs.khamsat_max_candidate_requests,
+                    "Request page limit",
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.tuning_inputs.platform_sync_error = Some(e.clone());
+                        self.push_toast(e, None);
+                        return;
+                    }
+                };
+                next.khamsat_max_candidate_requests = val;
+                let clamped = next.clamped();
+                let c = clamped.khamsat_max_candidate_requests != val;
+                self.tuning = clamped;
+                c
+            }
+        };
+        let t = self.tuning;
+        self.tuning_inputs.sync_platform_sync(&t);
+        persist_local_tuning(self, "Proposal sync page limit", was_clamped);
     }
 
-    pub fn reset_applications_advanced_tuning(&mut self) {
-        self.tuning.reset_proposal_sync();
+    pub fn reset_platform_sync_cap(&mut self, plat: Platform) {
+        match plat {
+            Platform::Mostaql => {
+                self.tuning.mostaql_bids_max_pages = DEFAULT_MOSTAQL_BIDS_MAX_PAGES;
+            }
+            Platform::Nafezly => {
+                self.tuning.nafezly_offers_max_pages = DEFAULT_NAFEZLY_OFFERS_MAX_PAGES;
+            }
+            Platform::Kafiil => {
+                self.tuning.kafiil_bids_max_pages = DEFAULT_KAFIIL_BIDS_MAX_PAGES;
+            }
+            Platform::Khamsat => {
+                self.tuning.khamsat_max_candidate_requests = DEFAULT_KHAMSAT_MAX_CANDIDATE_REQUESTS;
+            }
+        }
         let t = self.tuning;
-        self.tuning_inputs.sync_applications(&t);
-        persist_local_tuning(self, "Proposal sync caps reset to defaults", false);
+        self.tuning_inputs.sync_platform_sync(&t);
+        persist_local_tuning(self, "Proposal sync page limit reset", false);
     }
 
     pub fn save_drafting_advanced_tuning(&mut self) {
         let min_chars = match parse_u32(
             &self.tuning_inputs.proposal_linter_min_chars,
-            "Proposal linter min length",
+            "Short draft warning",
         ) {
             Ok(v) => v,
             Err(e) => {
@@ -639,28 +685,45 @@ impl AppState {
         let was_clamped = clamped.proposal_linter_min_chars != min_chars;
         self.tuning = clamped;
         self.tuning_inputs.sync_drafting(&clamped);
-        persist_local_tuning(self, "Drafting tuning", was_clamped);
+        persist_local_tuning(self, "Drafting settings", was_clamped);
     }
 
     pub fn reset_drafting_advanced_tuning(&mut self) {
         self.tuning.reset_drafting();
         let t = self.tuning;
         self.tuning_inputs.sync_drafting(&t);
-        persist_local_tuning(self, "Drafting tuning reset to defaults", false);
+        persist_local_tuning(self, "Drafting settings reset to defaults", false);
     }
 
-    pub fn save_appearance_advanced_tuning(&mut self) {
+    pub fn save_general_advanced_tuning(&mut self) {
         let debounce_ms = match parse_u64(
             &self.tuning_inputs.note_autosave_debounce_ms,
-            "Note auto-save debounce",
+            "Note auto-save delay",
         ) {
             Ok(v) => v,
             Err(e) => {
-                self.tuning_inputs.appearance_error = Some(e.clone());
+                self.tuning_inputs.general_error = Some(e.clone());
                 self.push_toast(e, None);
                 return;
             }
         };
+        let mut next = self.tuning;
+        next.note_autosave_debounce_ms = debounce_ms;
+        let clamped = next.clamped();
+        let was_clamped = clamped.note_autosave_debounce_ms != debounce_ms;
+        self.tuning = clamped;
+        self.tuning_inputs.sync_general(&clamped);
+        persist_local_tuning(self, "Note auto-save delay", was_clamped);
+    }
+
+    pub fn reset_general_advanced_tuning(&mut self) {
+        self.tuning.note_autosave_debounce_ms = DEFAULT_NOTE_AUTOSAVE_DEBOUNCE_MS;
+        let t = self.tuning;
+        self.tuning_inputs.sync_general(&t);
+        persist_local_tuning(self, "Note auto-save delay reset", false);
+    }
+
+    pub fn save_appearance_advanced_tuning(&mut self) {
         let toast_secs = match parse_f64(&self.tuning_inputs.toast_duration_secs, "Toast duration")
         {
             Ok(v) => v,
@@ -670,45 +733,58 @@ impl AppState {
                 return;
             }
         };
+        let mut next = self.tuning;
+        next.toast_duration_secs = toast_secs;
+        let clamped = next.clamped();
+        let was_clamped = (clamped.toast_duration_secs - toast_secs).abs() > 1e-9;
+        self.tuning = clamped;
+        self.tuning_inputs.sync_appearance(&clamped);
+        persist_local_tuning(self, "Toast duration", was_clamped);
+    }
+
+    pub fn reset_appearance_advanced_tuning(&mut self) {
+        self.tuning.toast_duration_secs = DEFAULT_TOAST_DURATION_SECS;
+        let t = self.tuning;
+        self.tuning_inputs.sync_appearance(&t);
+        persist_local_tuning(self, "Toast duration reset", false);
+    }
+
+    pub fn save_inbox_advanced_tuning(&mut self) {
         let search_limit = match parse_u32(
             &self.tuning_inputs.search_result_limit,
             "Search result limit",
         ) {
             Ok(v) => v,
             Err(e) => {
-                self.tuning_inputs.appearance_error = Some(e.clone());
+                self.tuning_inputs.inbox_error = Some(e.clone());
                 self.push_toast(e, None);
                 return;
             }
         };
-
         let mut next = self.tuning;
-        next.note_autosave_debounce_ms = debounce_ms;
-        next.toast_duration_secs = toast_secs;
         next.search_result_limit = search_limit;
         let clamped = next.clamped();
-        let was_clamped = clamped.note_autosave_debounce_ms != debounce_ms
-            || (clamped.toast_duration_secs - toast_secs).abs() > 1e-9
-            || clamped.search_result_limit != search_limit;
+        let was_clamped = clamped.search_result_limit != search_limit;
         self.tuning = clamped;
-        self.tuning_inputs.sync_appearance(&clamped);
-        persist_local_tuning(self, "Appearance tuning", was_clamped);
+        self.tuning_inputs.sync_inbox(&clamped);
+        persist_local_tuning(self, "Search result limit", was_clamped);
     }
 
-    pub fn reset_appearance_advanced_tuning(&mut self) {
-        self.tuning.reset_appearance();
+    pub fn reset_inbox_advanced_tuning(&mut self) {
+        self.tuning.search_result_limit = DEFAULT_SEARCH_RESULT_LIMIT;
         let t = self.tuning;
-        self.tuning_inputs.sync_appearance(&t);
-        persist_local_tuning(self, "Appearance tuning reset to defaults", false);
+        self.tuning_inputs.sync_inbox(&t);
+        persist_local_tuning(self, "Search result limit reset", false);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collapsible_advanced_section(
+pub(crate) fn collapsible_advanced_section(
     toggle_key: &'static str,
     body_key: &'static str,
     reset_key: &'static str,
     save_key: &'static str,
+    summary_hint: String,
     expanded: bool,
     customized: bool,
     error: Option<&str>,
@@ -733,7 +809,7 @@ fn collapsible_advanced_section(
     let mut header_row = row()
         .w_full()
         .min_w(0.0)
-        .gap(6.0)
+        .gap(8.0)
         .center_y()
         .child(toggle_btn);
     if customized {
@@ -762,9 +838,33 @@ fn collapsible_advanced_section(
                     .build(k)
                     .key(save_key),
             );
+    } else if !summary_hint.is_empty() {
+        header_row = header_row.child(spacer()).child(
+            text(summary_hint)
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .single_line(),
+        );
     }
 
-    let mut section = col().w_full().min_w(0.0).gap(8.0).pt(4.0).child(header_row);
+    let header_card = group_card(
+        k,
+        vec![
+            row()
+                .w_full()
+                .min_w(0.0)
+                .px(12.0)
+                .py(7.0)
+                .center_y()
+                .child(header_row),
+        ],
+    );
+    let mut section = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .pt(4.0)
+        .child(header_card);
     if expanded {
         if let Some(err) = error {
             section = section.child(
@@ -810,40 +910,43 @@ pub fn server_advanced_section(s: &AppState, k: &Kit) -> El {
     let rows = if s.advanced_server_expanded {
         vec![
             setting_row(
-                "Discovery poll interval (sec)",
-                Some("Jittered polling bounds per platform (min floor 20s, max 300/600s)"),
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(num_input(
-                        "adv-server-poll-min",
-                        "Discovery poll min seconds",
-                        &s.tuning_inputs.discovery_poll_min_secs,
-                        format!("{MIN_DISCOVERY_POLL_SECS}..{MAX_DISCOVERY_POLL_MIN_SECS}"),
-                        68.0,
-                        k,
-                        |st| &mut st.tuning_inputs.discovery_poll_min_secs,
-                        |st| st.save_server_advanced_tuning(),
-                    ))
-                    .child(text("–").font(k.ty.ui).color(k.c.text_faint))
-                    .child(num_input(
-                        "adv-server-poll-max",
-                        "Discovery poll max seconds",
-                        &s.tuning_inputs.discovery_poll_max_secs,
-                        format!("{MIN_DISCOVERY_POLL_SECS}..{MAX_DISCOVERY_POLL_MAX_SECS}"),
-                        68.0,
-                        k,
-                        |st| &mut st.tuning_inputs.discovery_poll_max_secs,
-                        |st| st.save_server_advanced_tuning(),
-                    )),
+                "Check interval minimum",
+                Some("Shortest wait in seconds between site checks (20 to 300 s)"),
+                num_input(
+                    "adv-server-poll-min",
+                    "Check interval minimum seconds",
+                    &s.tuning_inputs.discovery_poll_min_secs,
+                    format!("{MIN_DISCOVERY_POLL_SECS}..{MAX_DISCOVERY_POLL_MIN_SECS}"),
+                    76.0,
+                    k,
+                    |st| &mut st.tuning_inputs.discovery_poll_min_secs,
+                    |st| st.save_server_advanced_tuning(),
+                ),
                 k,
             ),
             setting_row(
-                "Coverage-gap outage threshold (min)",
-                Some("Minimum silent interval before warning of a poll outage (1–120 min)"),
+                "Check interval maximum",
+                Some("Longest wait in seconds between site checks (20 to 600 s)"),
+                num_input(
+                    "adv-server-poll-max",
+                    "Check interval maximum seconds",
+                    &s.tuning_inputs.discovery_poll_max_secs,
+                    format!("{MIN_DISCOVERY_POLL_SECS}..{MAX_DISCOVERY_POLL_MAX_SECS}"),
+                    76.0,
+                    k,
+                    |st| &mut st.tuning_inputs.discovery_poll_max_secs,
+                    |st| st.save_server_advanced_tuning(),
+                ),
+                k,
+            ),
+            setting_row(
+                "Silent poll warning limit",
+                Some(
+                    "Minutes without a successful check before warning of missing listings (1 to 120 m)",
+                ),
                 num_input(
                     "adv-server-gap-mins",
-                    "Coverage-gap outage threshold minutes",
+                    "Silent poll warning limit minutes",
                     &s.tuning_inputs.coverage_gap_outage_mins,
                     format!("{MIN_COVERAGE_GAP_OUTAGE_MINS}..{MAX_COVERAGE_GAP_OUTAGE_MINS}"),
                     76.0,
@@ -854,11 +957,11 @@ pub fn server_advanced_section(s: &AppState, k: &Kit) -> El {
                 k,
             ),
             setting_row(
-                "Coverage-gap min listings",
-                Some("Minimum non-pinned listings required for zero-overlap alerts (3–100)"),
+                "Minimum jobs for missed check",
+                Some("Minimum listings needed before flagging a missed check (3 to 100)"),
                 num_input(
                     "adv-server-gap-listings",
-                    "Coverage-gap minimum listings",
+                    "Minimum jobs for missed check",
                     &s.tuning_inputs.coverage_gap_min_listings,
                     format!("{MIN_COVERAGE_GAP_MIN_LISTINGS}..{MAX_COVERAGE_GAP_MIN_LISTINGS}"),
                     76.0,
@@ -878,6 +981,13 @@ pub fn server_advanced_section(s: &AppState, k: &Kit) -> El {
         "adv-server-body",
         "adv-server-reset",
         "adv-server-save",
+        format!(
+            "Check interval ({} to {} s) · Missing listings limits ({} m, {} jobs)",
+            t.discovery_poll_min_secs,
+            t.discovery_poll_max_secs,
+            t.coverage_gap_outage_mins,
+            t.coverage_gap_min_listings
+        ),
         s.advanced_server_expanded,
         customized,
         s.tuning_inputs.server_error.as_deref(),
@@ -889,7 +999,8 @@ pub fn server_advanced_section(s: &AppState, k: &Kit) -> El {
     )
 }
 
-pub fn sources_advanced_section(s: &AppState, k: &Kit) -> El {
+/// All 9 tracked-job settings moved from Sources into Settings -> Tracked (1 per row).
+pub fn tracked_tuning_pane(s: &AppState, k: &Kit) -> El {
     let t = &s.tuning.server;
     let customized = t.tracked_warning_cap != DEFAULT_TRACKED_WARNING_CAP
         || t.tracked_active_cap != DEFAULT_TRACKED_ACTIVE_CAP
@@ -901,164 +1012,231 @@ pub fn sources_advanced_section(s: &AppState, k: &Kit) -> El {
         || t.tracked_max_age_days != DEFAULT_TRACKED_MAX_AGE_DAYS
         || t.tracked_manual_check_cooldown_secs != DEFAULT_TRACKED_MANUAL_CHECK_COOLDOWN_SECS;
 
-    let rows = if s.advanced_sources_expanded {
-        vec![
-            setting_row(
-                "Tracked caps (warning / active)",
-                Some("Warn at soft cap, reject new watches at hard cap (1–100)"),
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(num_input(
-                        "adv-sources-warn-cap",
-                        "Tracked warning cap",
-                        &s.tuning_inputs.tracked_warning_cap,
-                        format!("{MIN_TRACKED_CAP}..{MAX_TRACKED_CAP}"),
-                        68.0,
-                        k,
-                        |st| &mut st.tuning_inputs.tracked_warning_cap,
-                        |st| st.save_sources_advanced_tuning(),
-                    ))
-                    .child(text("/").font(k.ty.ui).color(k.c.text_faint))
-                    .child(num_input(
-                        "adv-sources-active-cap",
-                        "Active tracked cap",
-                        &s.tuning_inputs.tracked_active_cap,
-                        format!("{MIN_TRACKED_CAP}..{MAX_TRACKED_CAP}"),
-                        68.0,
-                        k,
-                        |st| &mut st.tuning_inputs.tracked_active_cap,
-                        |st| st.save_sources_advanced_tuning(),
-                    )),
-                k,
-            ),
-            setting_row(
-                "Active poll interval (min)",
-                Some("Jittered polling bounds for active watches (1–120 / 240 min)"),
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(num_input(
-                        "adv-sources-active-poll-min",
-                        "Active poll min minutes",
-                        &s.tuning_inputs.tracked_active_poll_min_mins,
-                        format!(
-                            "{MIN_TRACKED_ACTIVE_POLL_MINS}..{MAX_TRACKED_ACTIVE_POLL_MIN_MINS}"
-                        ),
-                        68.0,
-                        k,
-                        |st| &mut st.tuning_inputs.tracked_active_poll_min_mins,
-                        |st| st.save_sources_advanced_tuning(),
-                    ))
-                    .child(text("–").font(k.ty.ui).color(k.c.text_faint))
-                    .child(num_input(
-                        "adv-sources-active-poll-max",
-                        "Active poll max minutes",
-                        &s.tuning_inputs.tracked_active_poll_max_mins,
-                        format!(
-                            "{MIN_TRACKED_ACTIVE_POLL_MINS}..{MAX_TRACKED_ACTIVE_POLL_MAX_MINS}"
-                        ),
-                        68.0,
-                        k,
-                        |st| &mut st.tuning_inputs.tracked_active_poll_max_mins,
-                        |st| st.save_sources_advanced_tuning(),
-                    )),
-                k,
-            ),
-            setting_row(
-                "Slow poll interval (min)",
-                Some("Jittered polling bounds for closed-applied watches (5–360 / 720 min)"),
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(num_input(
-                        "adv-sources-slow-poll-min",
-                        "Slow poll min minutes",
-                        &s.tuning_inputs.tracked_slow_poll_min_mins,
-                        format!("{MIN_TRACKED_SLOW_POLL_MINS}..{MAX_TRACKED_SLOW_POLL_MIN_MINS}"),
-                        68.0,
-                        k,
-                        |st| &mut st.tuning_inputs.tracked_slow_poll_min_mins,
-                        |st| st.save_sources_advanced_tuning(),
-                    ))
-                    .child(text("–").font(k.ty.ui).color(k.c.text_faint))
-                    .child(num_input(
-                        "adv-sources-slow-poll-max",
-                        "Slow poll max minutes",
-                        &s.tuning_inputs.tracked_slow_poll_max_mins,
-                        format!("{MIN_TRACKED_SLOW_POLL_MINS}..{MAX_TRACKED_SLOW_POLL_MAX_MINS}"),
-                        68.0,
-                        k,
-                        |st| &mut st.tuning_inputs.tracked_slow_poll_max_mins,
-                        |st| st.save_sources_advanced_tuning(),
-                    )),
-                k,
-            ),
-            setting_row(
-                "Tracked age limits (idle / max days)",
-                Some("Auto-stop inactive active watches or old watches (1–180 / 365 days)"),
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(num_input(
-                        "adv-sources-inactivity-days",
-                        "Tracked inactivity days",
-                        &s.tuning_inputs.tracked_inactivity_days,
-                        format!("{MIN_TRACKED_INACTIVITY_DAYS}..{MAX_TRACKED_INACTIVITY_DAYS}"),
-                        68.0,
-                        k,
-                        |st| &mut st.tuning_inputs.tracked_inactivity_days,
-                        |st| st.save_sources_advanced_tuning(),
-                    ))
-                    .child(text("/").font(k.ty.ui).color(k.c.text_faint))
-                    .child(num_input(
-                        "adv-sources-max-age-days",
-                        "Tracked max age days",
-                        &s.tuning_inputs.tracked_max_age_days,
-                        format!("{MIN_TRACKED_MAX_AGE_DAYS}..{MAX_TRACKED_MAX_AGE_DAYS}"),
-                        68.0,
-                        k,
-                        |st| &mut st.tuning_inputs.tracked_max_age_days,
-                        |st| st.save_sources_advanced_tuning(),
-                    )),
-                k,
-            ),
-            setting_row(
-                "Manual check cooldown (sec)",
-                Some("Minimum wait between manual Check now actions (10–600 sec)"),
-                num_input(
-                    "adv-sources-cooldown-secs",
-                    "Tracked manual check cooldown seconds",
-                    &s.tuning_inputs.tracked_manual_check_cooldown_secs,
-                    format!(
-                        "{MIN_TRACKED_MANUAL_CHECK_COOLDOWN_SECS}..{MAX_TRACKED_MANUAL_CHECK_COOLDOWN_SECS}"
-                    ),
-                    76.0,
-                    k,
-                    |st| &mut st.tuning_inputs.tracked_manual_check_cooldown_secs,
-                    |st| st.save_sources_advanced_tuning(),
-                ),
-                k,
-            ),
-        ]
-    } else {
-        Vec::new()
-    };
+    let mut header_actions = row().gap(6.0).center_y();
+    if customized {
+        header_actions = header_actions.child(
+            Badge::new("Customized")
+                .variant(BadgeVariant::Subtle)
+                .build(k),
+        );
+    }
+    header_actions = header_actions
+        .child(
+            Button::new("Reset to defaults")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|st: &mut AppState| st.reset_tracked_tuning())
+                .build(k)
+                .key("tracked-reset-btn"),
+        )
+        .child(
+            Button::new("Save")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|st: &mut AppState| st.save_tracked_tuning())
+                .build(k)
+                .key("tracked-save-btn"),
+        );
 
-    collapsible_advanced_section(
-        "adv-sources-toggle",
-        "adv-sources-body",
-        "adv-sources-reset",
-        "adv-sources-save",
-        s.advanced_sources_expanded,
-        customized,
-        s.tuning_inputs.sources_error.as_deref(),
-        k,
-        |st| st.advanced_sources_expanded = !st.advanced_sources_expanded,
-        |st| st.reset_sources_advanced_tuning(),
-        |st| st.save_sources_advanced_tuning(),
-        rows,
-    )
+    let mut stack = col().w_full().min_w(0.0).gap(18.0);
+    if let Some(err) = s.tuning_inputs.tracked_error.as_deref() {
+        stack = stack.child(
+            text(err.to_string())
+                .font(k.ty.small)
+                .color(crate::ui::theme::danger_color(k))
+                .wrap()
+                .key("tracked-tuning-error"),
+        );
+    }
+
+    stack
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(section_header(
+                    "Tracked job limits",
+                    Some(header_actions),
+                    k,
+                ))
+                .child(group_card(
+                    k,
+                    vec![
+                        setting_row(
+                            "Warning threshold",
+                            Some("Warn when tracked jobs reach this count"),
+                            num_input(
+                                "tracked-warn-cap",
+                                "Warning threshold",
+                                &s.tuning_inputs.tracked_warning_cap,
+                                format!("{MIN_TRACKED_CAP}..{MAX_TRACKED_CAP}"),
+                                76.0,
+                                k,
+                                |st| &mut st.tuning_inputs.tracked_warning_cap,
+                                |st| st.save_tracked_tuning(),
+                            ),
+                            k,
+                        ),
+                        setting_row(
+                            "Hard cap",
+                            Some("Stop adding tracked jobs past this limit (1 to 100)"),
+                            num_input(
+                                "tracked-active-cap",
+                                "Hard cap",
+                                &s.tuning_inputs.tracked_active_cap,
+                                format!("{MIN_TRACKED_CAP}..{MAX_TRACKED_CAP}"),
+                                76.0,
+                                k,
+                                |st| &mut st.tuning_inputs.tracked_active_cap,
+                                |st| st.save_tracked_tuning(),
+                            ),
+                            k,
+                        ),
+                    ],
+                )),
+        )
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(section_header("Check schedule", None, k))
+                .child(group_card(
+                    k,
+                    vec![
+                        setting_row(
+                            "Open job minimum",
+                            Some("Shortest wait between checks for open jobs (min)"),
+                            num_input(
+                                "tracked-active-poll-min",
+                                "Open job minimum minutes",
+                                &s.tuning_inputs.tracked_active_poll_min_mins,
+                                format!(
+                                    "{MIN_TRACKED_ACTIVE_POLL_MINS}..{MAX_TRACKED_ACTIVE_POLL_MIN_MINS}"
+                                ),
+                                76.0,
+                                k,
+                                |st| &mut st.tuning_inputs.tracked_active_poll_min_mins,
+                                |st| st.save_tracked_tuning(),
+                            ),
+                            k,
+                        ),
+                        setting_row(
+                            "Open job maximum",
+                            Some("Longest wait between checks for open jobs (min)"),
+                            num_input(
+                                "tracked-active-poll-max",
+                                "Open job maximum minutes",
+                                &s.tuning_inputs.tracked_active_poll_max_mins,
+                                format!(
+                                    "{MIN_TRACKED_ACTIVE_POLL_MINS}..{MAX_TRACKED_ACTIVE_POLL_MAX_MINS}"
+                                ),
+                                76.0,
+                                k,
+                                |st| &mut st.tuning_inputs.tracked_active_poll_max_mins,
+                                |st| st.save_tracked_tuning(),
+                            ),
+                            k,
+                        ),
+                        setting_row(
+                            "Closed job minimum",
+                            Some("Shortest wait for closed jobs you applied to (min)"),
+                            num_input(
+                                "tracked-slow-poll-min",
+                                "Closed job minimum minutes",
+                                &s.tuning_inputs.tracked_slow_poll_min_mins,
+                                format!(
+                                    "{MIN_TRACKED_SLOW_POLL_MINS}..{MAX_TRACKED_SLOW_POLL_MIN_MINS}"
+                                ),
+                                76.0,
+                                k,
+                                |st| &mut st.tuning_inputs.tracked_slow_poll_min_mins,
+                                |st| st.save_tracked_tuning(),
+                            ),
+                            k,
+                        ),
+                        setting_row(
+                            "Closed job maximum",
+                            Some("Longest wait for closed jobs you applied to (min)"),
+                            num_input(
+                                "tracked-slow-poll-max",
+                                "Closed job maximum minutes",
+                                &s.tuning_inputs.tracked_slow_poll_max_mins,
+                                format!(
+                                    "{MIN_TRACKED_SLOW_POLL_MINS}..{MAX_TRACKED_SLOW_POLL_MAX_MINS}"
+                                ),
+                                76.0,
+                                k,
+                                |st| &mut st.tuning_inputs.tracked_slow_poll_max_mins,
+                                |st| st.save_tracked_tuning(),
+                            ),
+                            k,
+                        ),
+                        setting_row(
+                            "Manual check cooldown",
+                            Some("Wait before checking the same job again (sec)"),
+                            num_input(
+                                "tracked-cooldown-secs",
+                                "Manual check cooldown seconds",
+                                &s.tuning_inputs.tracked_manual_check_cooldown_secs,
+                                format!(
+                                    "{MIN_TRACKED_MANUAL_CHECK_COOLDOWN_SECS}..{MAX_TRACKED_MANUAL_CHECK_COOLDOWN_SECS}"
+                                ),
+                                76.0,
+                                k,
+                                |st| &mut st.tuning_inputs.tracked_manual_check_cooldown_secs,
+                                |st| st.save_tracked_tuning(),
+                            ),
+                            k,
+                        ),
+                    ],
+                )),
+        )
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(section_header("Auto-stop", None, k))
+                .child(group_card(
+                    k,
+                    vec![
+                        setting_row(
+                            "Stop idle jobs after",
+                            Some("Stop tracking jobs with no updates after this many days"),
+                            num_input(
+                                "tracked-inactivity-days",
+                                "Stop idle jobs after days",
+                                &s.tuning_inputs.tracked_inactivity_days,
+                                format!(
+                                    "{MIN_TRACKED_INACTIVITY_DAYS}..{MAX_TRACKED_INACTIVITY_DAYS}"
+                                ),
+                                76.0,
+                                k,
+                                |st| &mut st.tuning_inputs.tracked_inactivity_days,
+                                |st| st.save_tracked_tuning(),
+                            ),
+                            k,
+                        ),
+                        setting_row(
+                            "Stop any job after",
+                            Some("Maximum days to keep tracking any job"),
+                            num_input(
+                                "tracked-max-age-days",
+                                "Stop any job after days",
+                                &s.tuning_inputs.tracked_max_age_days,
+                                format!("{MIN_TRACKED_MAX_AGE_DAYS}..{MAX_TRACKED_MAX_AGE_DAYS}"),
+                                76.0,
+                                k,
+                                |st| &mut st.tuning_inputs.tracked_max_age_days,
+                                |st| st.save_tracked_tuning(),
+                            ),
+                            k,
+                        ),
+                    ],
+                )),
+        )
 }
 
 pub fn providers_advanced_section(s: &AppState, k: &Kit) -> El {
@@ -1066,11 +1244,11 @@ pub fn providers_advanced_section(s: &AppState, k: &Kit) -> El {
     let rows = if s.advanced_providers_expanded {
         vec![
             setting_row(
-                "Gemini HTTP timeout (sec)",
-                Some("Request timeout for drafting, estimation, and connection tests (5–300 sec)"),
+                "Request timeout",
+                Some("Seconds to wait for Gemini requests before giving up (5 to 300 s)"),
                 num_input(
                     "adv-providers-gemini-timeout",
-                    "Gemini HTTP timeout seconds",
+                    "Gemini request timeout seconds",
                     &s.tuning_inputs.gemini_http_timeout_secs,
                     format!("{MIN_GEMINI_HTTP_TIMEOUT_SECS}..{MAX_GEMINI_HTTP_TIMEOUT_SECS}"),
                     76.0,
@@ -1081,9 +1259,9 @@ pub fn providers_advanced_section(s: &AppState, k: &Kit) -> El {
                 k,
             ),
             setting_row(
-                "Reset Gemini privacy confirmation",
-                Some("Clears consent so Radar asks again before sending job text to Gemini"),
-                Button::new("Reset confirmation")
+                "Reset data notice",
+                Some("Ask again before sending job text to Gemini"),
+                Button::new("Reset")
                     .variant(ButtonVariant::Danger)
                     .control_size(ControlSize::Small)
                     .disabled(!s.ai_settings.gemini_privacy_confirmed)
@@ -1102,6 +1280,10 @@ pub fn providers_advanced_section(s: &AppState, k: &Kit) -> El {
         "adv-providers-body",
         "adv-providers-reset",
         "adv-providers-save",
+        format!(
+            "Request timeout ({} s) · Reset data notice",
+            s.tuning.gemini_http_timeout_secs
+        ),
         s.advanced_providers_expanded,
         customized,
         s.tuning_inputs.providers_error.as_deref(),
@@ -1117,11 +1299,11 @@ pub fn bridge_advanced_section(s: &AppState, k: &Kit) -> El {
     let customized = s.tuning.bridge_prompt_max_chars != DEFAULT_BRIDGE_PROMPT_MAX_CHARS;
     let rows = if s.advanced_bridge_expanded {
         vec![setting_row(
-            "Bridge prompt character cap",
-            Some("Maximum characters sent over the loopback browser bridge (2,000–100,000)"),
+            "Prompt length limit",
+            Some("Maximum characters sent through the browser bridge (2,000 to 100,000)"),
             num_input(
                 "adv-bridge-prompt-cap",
-                "Bridge prompt character cap",
+                "Prompt length limit",
                 &s.tuning_inputs.bridge_prompt_max_chars,
                 format!("{MIN_BRIDGE_PROMPT_MAX_CHARS}..{MAX_BRIDGE_PROMPT_MAX_CHARS}"),
                 92.0,
@@ -1140,6 +1322,10 @@ pub fn bridge_advanced_section(s: &AppState, k: &Kit) -> El {
         "adv-bridge-body",
         "adv-bridge-reset",
         "adv-bridge-save",
+        format!(
+            "Prompt length limit ({} characters)",
+            s.tuning.bridge_prompt_max_chars
+        ),
         s.advanced_bridge_expanded,
         customized,
         s.tuning_inputs.bridge_error.as_deref(),
@@ -1151,92 +1337,116 @@ pub fn bridge_advanced_section(s: &AppState, k: &Kit) -> El {
     )
 }
 
-pub fn applications_advanced_section(s: &AppState, k: &Kit) -> El {
+pub fn platform_advanced_section(s: &AppState, plat: Platform, k: &Kit) -> El {
     let t = &s.tuning;
-    let customized = t.mostaql_bids_max_pages != DEFAULT_MOSTAQL_BIDS_MAX_PAGES
-        || t.nafezly_offers_max_pages != DEFAULT_NAFEZLY_OFFERS_MAX_PAGES
-        || t.kafiil_bids_max_pages != DEFAULT_KAFIIL_BIDS_MAX_PAGES
-        || t.khamsat_max_candidate_requests != DEFAULT_KHAMSAT_MAX_CANDIDATE_REQUESTS;
+    let (label, desc, input_key, edit, customized, summary) = match plat {
+        Platform::Mostaql => (
+            "Proposal sync page limit",
+            "Maximum Mostaql bid pages checked per sync (1 to 50)",
+            "adv-plat-mostaql-pages",
+            &s.tuning_inputs.mostaql_bids_max_pages,
+            t.mostaql_bids_max_pages != DEFAULT_MOSTAQL_BIDS_MAX_PAGES,
+            format!(
+                "Proposal sync page limit: {} pages",
+                t.mostaql_bids_max_pages
+            ),
+        ),
+        Platform::Nafezly => (
+            "Proposal sync page limit",
+            "Maximum Nafezly offer pages checked per sync (1 to 50)",
+            "adv-plat-nafezly-pages",
+            &s.tuning_inputs.nafezly_offers_max_pages,
+            t.nafezly_offers_max_pages != DEFAULT_NAFEZLY_OFFERS_MAX_PAGES,
+            format!(
+                "Proposal sync page limit: {} pages",
+                t.nafezly_offers_max_pages
+            ),
+        ),
+        Platform::Kafiil => (
+            "Proposal sync page limit",
+            "Maximum Kafiil bid pages checked per sync (1 to 50)",
+            "adv-plat-kafiil-pages",
+            &s.tuning_inputs.kafiil_bids_max_pages,
+            t.kafiil_bids_max_pages != DEFAULT_KAFIIL_BIDS_MAX_PAGES,
+            format!(
+                "Proposal sync page limit: {} pages",
+                t.kafiil_bids_max_pages
+            ),
+        ),
+        Platform::Khamsat => (
+            "Request page limit",
+            "Maximum Khamsat request pages inspected per sync (1 to 50)",
+            "adv-plat-khamsat-pages",
+            &s.tuning_inputs.khamsat_max_candidate_requests,
+            t.khamsat_max_candidate_requests != DEFAULT_KHAMSAT_MAX_CANDIDATE_REQUESTS,
+            format!(
+                "Proposal sync page limit: {} request pages",
+                t.khamsat_max_candidate_requests
+            ),
+        ),
+    };
 
-    let rows = if s.advanced_applications_expanded {
-        vec![
-            setting_row(
-                "Mostaql bids max pages",
-                Some("Pagination cap per Mostaql proposal sync (1–50)"),
-                num_input(
-                    "adv-apps-mostaql-pages",
-                    "Mostaql bids max pages",
-                    &s.tuning_inputs.mostaql_bids_max_pages,
-                    format!("{MIN_PROPOSAL_SYNC_CAP}..{MAX_PROPOSAL_SYNC_CAP}"),
-                    68.0,
-                    k,
-                    |st| &mut st.tuning_inputs.mostaql_bids_max_pages,
-                    |st| st.save_applications_advanced_tuning(),
-                ),
+    let rows = if s.advanced_platform_expanded {
+        let input = match plat {
+            Platform::Mostaql => num_input(
+                input_key,
+                label,
+                edit,
+                format!("{MIN_PROPOSAL_SYNC_CAP}..{MAX_PROPOSAL_SYNC_CAP}"),
+                76.0,
                 k,
+                |st| &mut st.tuning_inputs.mostaql_bids_max_pages,
+                move |st| st.save_platform_sync_cap(plat),
             ),
-            setting_row(
-                "Nafezly offers max pages",
-                Some("Pagination cap per Nafezly offer bucket (1–50)"),
-                num_input(
-                    "adv-apps-nafezly-pages",
-                    "Nafezly offers max pages",
-                    &s.tuning_inputs.nafezly_offers_max_pages,
-                    format!("{MIN_PROPOSAL_SYNC_CAP}..{MAX_PROPOSAL_SYNC_CAP}"),
-                    68.0,
-                    k,
-                    |st| &mut st.tuning_inputs.nafezly_offers_max_pages,
-                    |st| st.save_applications_advanced_tuning(),
-                ),
+            Platform::Nafezly => num_input(
+                input_key,
+                label,
+                edit,
+                format!("{MIN_PROPOSAL_SYNC_CAP}..{MAX_PROPOSAL_SYNC_CAP}"),
+                76.0,
                 k,
+                |st| &mut st.tuning_inputs.nafezly_offers_max_pages,
+                move |st| st.save_platform_sync_cap(plat),
             ),
-            setting_row(
-                "Kafiil bids max pages",
-                Some("Pagination cap per Kafiil proposal sync (1–50)"),
-                num_input(
-                    "adv-apps-kafiil-pages",
-                    "Kafiil bids max pages",
-                    &s.tuning_inputs.kafiil_bids_max_pages,
-                    format!("{MIN_PROPOSAL_SYNC_CAP}..{MAX_PROPOSAL_SYNC_CAP}"),
-                    68.0,
-                    k,
-                    |st| &mut st.tuning_inputs.kafiil_bids_max_pages,
-                    |st| st.save_applications_advanced_tuning(),
-                ),
+            Platform::Kafiil => num_input(
+                input_key,
+                label,
+                edit,
+                format!("{MIN_PROPOSAL_SYNC_CAP}..{MAX_PROPOSAL_SYNC_CAP}"),
+                76.0,
                 k,
+                |st| &mut st.tuning_inputs.kafiil_bids_max_pages,
+                move |st| st.save_platform_sync_cap(plat),
             ),
-            setting_row(
-                "Khamsat max candidate requests",
-                Some("Max Khamsat request pages inspected per sync (1–50)"),
-                num_input(
-                    "adv-apps-khamsat-candidates",
-                    "Khamsat max candidate requests",
-                    &s.tuning_inputs.khamsat_max_candidate_requests,
-                    format!("{MIN_PROPOSAL_SYNC_CAP}..{MAX_PROPOSAL_SYNC_CAP}"),
-                    68.0,
-                    k,
-                    |st| &mut st.tuning_inputs.khamsat_max_candidate_requests,
-                    |st| st.save_applications_advanced_tuning(),
-                ),
+            Platform::Khamsat => num_input(
+                input_key,
+                label,
+                edit,
+                format!("{MIN_PROPOSAL_SYNC_CAP}..{MAX_PROPOSAL_SYNC_CAP}"),
+                76.0,
                 k,
+                |st| &mut st.tuning_inputs.khamsat_max_candidate_requests,
+                move |st| st.save_platform_sync_cap(plat),
             ),
-        ]
+        };
+        vec![setting_row(label, Some(desc), input, k)]
     } else {
         Vec::new()
     };
 
     collapsible_advanced_section(
-        "adv-apps-toggle",
-        "adv-apps-body",
-        "adv-apps-reset",
-        "adv-apps-save",
-        s.advanced_applications_expanded,
+        "adv-platform-toggle",
+        "adv-platform-body",
+        "adv-platform-reset",
+        "adv-platform-save",
+        summary,
+        s.advanced_platform_expanded,
         customized,
-        s.tuning_inputs.applications_error.as_deref(),
+        s.tuning_inputs.platform_sync_error.as_deref(),
         k,
-        |st| st.advanced_applications_expanded = !st.advanced_applications_expanded,
-        |st| st.reset_applications_advanced_tuning(),
-        |st| st.save_applications_advanced_tuning(),
+        |st| st.advanced_platform_expanded = !st.advanced_platform_expanded,
+        move |st| st.reset_platform_sync_cap(plat),
+        move |st| st.save_platform_sync_cap(plat),
         rows,
     )
 }
@@ -1245,11 +1455,11 @@ pub fn drafting_advanced_section(s: &AppState, k: &Kit) -> El {
     let customized = s.tuning.proposal_linter_min_chars != DEFAULT_PROPOSAL_LINTER_MIN_CHARS;
     let rows = if s.advanced_drafting_expanded {
         vec![setting_row(
-            "Proposal linter min length (chars)",
-            Some("Minimum trimmed character count before flagging TooShort (10–500)"),
+            "Short draft warning",
+            Some("Minimum characters before warning a draft is too short (10 to 500)"),
             num_input(
                 "adv-drafting-linter-min",
-                "Proposal linter minimum characters",
+                "Short draft warning characters",
                 &s.tuning_inputs.proposal_linter_min_chars,
                 format!("{MIN_PROPOSAL_LINTER_MIN_CHARS}..{MAX_PROPOSAL_LINTER_MIN_CHARS}"),
                 76.0,
@@ -1268,6 +1478,10 @@ pub fn drafting_advanced_section(s: &AppState, k: &Kit) -> El {
         "adv-drafting-body",
         "adv-drafting-reset",
         "adv-drafting-save",
+        format!(
+            "Short draft warning ({} chars min)",
+            s.tuning.proposal_linter_min_chars
+        ),
         s.advanced_drafting_expanded,
         customized,
         s.tuning_inputs.drafting_error.as_deref(),
@@ -1279,60 +1493,66 @@ pub fn drafting_advanced_section(s: &AppState, k: &Kit) -> El {
     )
 }
 
-pub fn appearance_advanced_section(s: &AppState, k: &Kit) -> El {
-    let t = &s.tuning;
-    let customized = t.note_autosave_debounce_ms != DEFAULT_NOTE_AUTOSAVE_DEBOUNCE_MS
-        || (t.toast_duration_secs - DEFAULT_TOAST_DURATION_SECS).abs() > 0.001
-        || t.search_result_limit != DEFAULT_SEARCH_RESULT_LIMIT;
+pub fn general_advanced_section(s: &AppState, k: &Kit) -> El {
+    let customized = s.tuning.note_autosave_debounce_ms != DEFAULT_NOTE_AUTOSAVE_DEBOUNCE_MS;
+    let rows = if s.advanced_general_expanded {
+        vec![setting_row(
+            "Note auto-save delay",
+            Some("Wait in milliseconds before saving private notes (100 to 5,000 ms)"),
+            num_input(
+                "adv-general-note-debounce",
+                "Note auto-save delay milliseconds",
+                &s.tuning_inputs.note_autosave_debounce_ms,
+                format!("{MIN_NOTE_AUTOSAVE_DEBOUNCE_MS}..{MAX_NOTE_AUTOSAVE_DEBOUNCE_MS}"),
+                84.0,
+                k,
+                |st| &mut st.tuning_inputs.note_autosave_debounce_ms,
+                |st| st.save_general_advanced_tuning(),
+            ),
+            k,
+        )]
+    } else {
+        Vec::new()
+    };
 
+    collapsible_advanced_section(
+        "adv-general-toggle",
+        "adv-general-body",
+        "adv-general-reset",
+        "adv-general-save",
+        format!(
+            "Note auto-save delay ({} ms)",
+            s.tuning.note_autosave_debounce_ms
+        ),
+        s.advanced_general_expanded,
+        customized,
+        s.tuning_inputs.general_error.as_deref(),
+        k,
+        |st| st.advanced_general_expanded = !st.advanced_general_expanded,
+        |st| st.reset_general_advanced_tuning(),
+        |st| st.save_general_advanced_tuning(),
+        rows,
+    )
+}
+
+pub fn appearance_advanced_section(s: &AppState, k: &Kit) -> El {
+    let customized = (s.tuning.toast_duration_secs - DEFAULT_TOAST_DURATION_SECS).abs() > 0.001;
     let rows = if s.advanced_appearance_expanded {
-        vec![
-            setting_row(
-                "Note auto-save debounce (ms)",
-                Some("Idle delay before persisting private job/proposal notes (100–5,000 ms)"),
-                num_input(
-                    "adv-appearance-note-debounce",
-                    "Note auto-save debounce milliseconds",
-                    &s.tuning_inputs.note_autosave_debounce_ms,
-                    format!("{MIN_NOTE_AUTOSAVE_DEBOUNCE_MS}..{MAX_NOTE_AUTOSAVE_DEBOUNCE_MS}"),
-                    84.0,
-                    k,
-                    |st| &mut st.tuning_inputs.note_autosave_debounce_ms,
-                    |st| st.save_appearance_advanced_tuning(),
-                ),
+        vec![setting_row(
+            "Toast duration",
+            Some("Seconds before temporary messages fade out (1.0 to 30.0 s)"),
+            num_input(
+                "adv-appearance-toast-secs",
+                "Toast duration seconds",
+                &s.tuning_inputs.toast_duration_secs,
+                format!("{MIN_TOAST_DURATION_SECS:.1}..{MAX_TOAST_DURATION_SECS:.1}"),
+                76.0,
                 k,
+                |st| &mut st.tuning_inputs.toast_duration_secs,
+                |st| st.save_appearance_advanced_tuning(),
             ),
-            setting_row(
-                "Toast duration (sec)",
-                Some("Auto-dismiss time for transient notifications (1.0–30.0 sec)"),
-                num_input(
-                    "adv-appearance-toast-secs",
-                    "Toast duration seconds",
-                    &s.tuning_inputs.toast_duration_secs,
-                    format!("{MIN_TOAST_DURATION_SECS:.1}..{MAX_TOAST_DURATION_SECS:.1}"),
-                    76.0,
-                    k,
-                    |st| &mut st.tuning_inputs.toast_duration_secs,
-                    |st| st.save_appearance_advanced_tuning(),
-                ),
-                k,
-            ),
-            setting_row(
-                "Inbox search result limit",
-                Some("Maximum rows loaded per full-archive FTS5 search (50–2,000)"),
-                num_input(
-                    "adv-appearance-search-limit",
-                    "Inbox search result limit",
-                    &s.tuning_inputs.search_result_limit,
-                    format!("{MIN_SEARCH_RESULT_LIMIT}..{MAX_SEARCH_RESULT_LIMIT}"),
-                    84.0,
-                    k,
-                    |st| &mut st.tuning_inputs.search_result_limit,
-                    |st| st.save_appearance_advanced_tuning(),
-                ),
-                k,
-            ),
-        ]
+            k,
+        )]
     } else {
         Vec::new()
     };
@@ -1342,6 +1562,10 @@ pub fn appearance_advanced_section(s: &AppState, k: &Kit) -> El {
         "adv-appearance-body",
         "adv-appearance-reset",
         "adv-appearance-save",
+        format!(
+            "Toast duration ({} s)",
+            fmt_toast(s.tuning.toast_duration_secs)
+        ),
         s.advanced_appearance_expanded,
         customized,
         s.tuning_inputs.appearance_error.as_deref(),
@@ -1349,6 +1573,48 @@ pub fn appearance_advanced_section(s: &AppState, k: &Kit) -> El {
         |st| st.advanced_appearance_expanded = !st.advanced_appearance_expanded,
         |st| st.reset_appearance_advanced_tuning(),
         |st| st.save_appearance_advanced_tuning(),
+        rows,
+    )
+}
+
+pub fn inbox_advanced_section(s: &AppState, k: &Kit) -> El {
+    let customized = s.tuning.search_result_limit != DEFAULT_SEARCH_RESULT_LIMIT;
+    let rows = if s.advanced_inbox_expanded {
+        vec![setting_row(
+            "Search result limit",
+            Some("Maximum jobs returned by a search (50 to 2,000)"),
+            num_input(
+                "adv-inbox-search-limit",
+                "Search result limit",
+                &s.tuning_inputs.search_result_limit,
+                format!("{MIN_SEARCH_RESULT_LIMIT}..{MAX_SEARCH_RESULT_LIMIT}"),
+                84.0,
+                k,
+                |st| &mut st.tuning_inputs.search_result_limit,
+                |st| st.save_inbox_advanced_tuning(),
+            ),
+            k,
+        )]
+    } else {
+        Vec::new()
+    };
+
+    collapsible_advanced_section(
+        "adv-inbox-toggle",
+        "adv-inbox-body",
+        "adv-inbox-reset",
+        "adv-inbox-save",
+        format!(
+            "Search result limit ({} jobs)",
+            s.tuning.search_result_limit
+        ),
+        s.advanced_inbox_expanded,
+        customized,
+        s.tuning_inputs.inbox_error.as_deref(),
+        k,
+        |st| st.advanced_inbox_expanded = !st.advanced_inbox_expanded,
+        |st| st.reset_inbox_advanced_tuning(),
+        |st| st.save_inbox_advanced_tuning(),
         rows,
     )
 }

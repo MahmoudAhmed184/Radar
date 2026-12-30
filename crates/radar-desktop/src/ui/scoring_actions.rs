@@ -130,7 +130,6 @@ impl AppState {
             &self.pol_draft_threshold_input,
             &self.pol_high_threshold_input,
             &self.pol_mid_threshold_input,
-            &self.pol_low_threshold_input,
             &self.pol_weight_client_trust_input,
             &self.pol_weight_fit_input,
             &self.pol_weight_budget_input,
@@ -168,7 +167,6 @@ impl AppState {
         self.pol_draft_threshold_input = TextEdit::new(pol.draft_threshold.to_string());
         self.pol_high_threshold_input = TextEdit::new(pol.high_score_threshold.to_string());
         self.pol_mid_threshold_input = TextEdit::new(pol.mid_score_threshold.to_string());
-        self.pol_low_threshold_input = TextEdit::new(pol.low_score_max().to_string());
         self.pol_weight_client_trust_input = TextEdit::new(pol.weight_client_trust.to_string());
         self.pol_weight_fit_input = TextEdit::new(pol.weight_fit.to_string());
         self.pol_weight_budget_input = TextEdit::new(pol.weight_budget.to_string());
@@ -250,10 +248,6 @@ impl AppState {
             && eq_u32(
                 &self.pol_mid_threshold_input.text,
                 u32::from(pol.mid_score_threshold),
-            )
-            && eq_u32(
-                &self.pol_low_threshold_input.text,
-                u32::from(pol.low_score_max()),
             )
             && eq_u32(
                 &self.pol_weight_client_trust_input.text,
@@ -382,7 +376,7 @@ impl AppState {
         }
         let quota_stale_hours = parse_req_u32(
             &self.pol_quota_stale_hours_input.text,
-            "Quota staleness threshold",
+            "Mark quota outdated after",
         )?;
 
         let mut next_fp = self.freelancer_profile.clone();
@@ -513,33 +507,6 @@ impl AppState {
         }
     }
 
-    /// Synchronizes the paired Low band ceiling (`mid - 1`) when the Mid band minimum is edited.
-    pub fn on_mid_threshold_input_changed(&mut self, toast_on_error: bool) {
-        if let Ok(mid) = self.pol_mid_threshold_input.text.trim().parse::<u8>()
-            && mid <= 100
-        {
-            self.pol_low_threshold_input = TextEdit::new(mid.saturating_sub(1).to_string());
-        }
-        self.save_scoring_policy_instant(toast_on_error);
-    }
-
-    /// Synchronizes the paired Mid band minimum (`low + 1`) when the Low band ceiling is edited.
-    pub fn on_low_threshold_input_changed(&mut self, toast_on_error: bool) {
-        let parsed = self.pol_low_threshold_input.text.trim().parse::<u8>();
-        match parsed {
-            Ok(low) if low < 100 => {
-                self.pol_mid_threshold_input = TextEdit::new((low + 1).to_string());
-                self.save_scoring_policy_instant(toast_on_error);
-            }
-            _ => {
-                if toast_on_error {
-                    self.sync_scoring_inputs_from_models();
-                    self.push_toast("Low band maximum must be between 0 and 99.", None);
-                }
-            }
-        }
-    }
-
     /// Re-applies updated band thresholds and sub-score weights to cached decisions so the Inbox
     /// updates immediately without requiring any API call (`#92`).
     pub(crate) fn recompute_visible_scores_for_policy(&mut self, now: chrono::DateTime<Utc>) {
@@ -662,19 +629,34 @@ impl AppState {
         }
     }
 
-    pub fn toggle_scoring_global_pause(&mut self) {
-        let next_paused = !self.apply_policy.global_paused;
-        let reason = next_paused.then_some("Paused manually in Settings -> Scoring");
+    fn apply_workflow_pause_flags(
+        &mut self,
+        pause_job_scoring: bool,
+        pause_draft_regeneration: bool,
+        pause_prefill_handoff: bool,
+        pause_auto_apply_on_arrival: bool,
+        reason: Option<&str>,
+        toast: &'static str,
+    ) {
         let now = self
             .engine
             .as_ref()
             .map(|e| e.now_utc())
             .unwrap_or_else(Utc::now);
+        let any_paused = pause_job_scoring
+            || pause_draft_regeneration
+            || pause_prefill_handoff
+            || pause_auto_apply_on_arrival;
+        let effective_reason = any_paused.then_some(reason).flatten();
         if let Some(engine) = &self.engine {
-            match engine
-                .store
-                .set_apply_policy_paused(next_paused, reason, now)
-            {
+            match engine.store.set_apply_policy_pause_flags(
+                pause_job_scoring,
+                pause_draft_regeneration,
+                pause_prefill_handoff,
+                pause_auto_apply_on_arrival,
+                effective_reason,
+                now,
+            ) {
                 Ok(pol) => self.apply_policy = pol,
                 Err(err) => {
                     self.push_toast(format!("Failed to update pause state: {err}"), None);
@@ -682,19 +664,79 @@ impl AppState {
                 }
             }
         } else {
-            self.apply_policy.global_paused = next_paused;
-            self.apply_policy.pause_reason = reason.map(ToOwned::to_owned);
+            self.apply_policy.pause_job_scoring = pause_job_scoring;
+            self.apply_policy.pause_draft_regeneration = pause_draft_regeneration;
+            self.apply_policy.pause_prefill_handoff = pause_prefill_handoff;
+            self.apply_policy.pause_auto_apply_on_arrival = pause_auto_apply_on_arrival;
+            self.apply_policy.pause_reason = effective_reason.map(ToOwned::to_owned);
         }
         if let Some(h) = &self.auto_apply_handle {
             h.notify_policy_changed();
         }
-        self.push_toast(
-            if next_paused {
-                "Automatic scoring and prefill paused"
+        self.push_toast(toast, None);
+    }
+
+    pub fn toggle_pause_job_scoring(&mut self) {
+        let next = !self.apply_policy.pause_job_scoring;
+        self.apply_workflow_pause_flags(
+            next,
+            self.apply_policy.pause_draft_regeneration,
+            self.apply_policy.pause_prefill_handoff,
+            self.apply_policy.pause_auto_apply_on_arrival,
+            next.then_some("Paused in Settings -> Guardrails"),
+            if next {
+                "Job scoring paused"
             } else {
-                "Automatic scoring and prefill resumed"
+                "Job scoring resumed"
             },
-            None,
+        );
+    }
+
+    pub fn toggle_pause_draft_regeneration(&mut self) {
+        let next = !self.apply_policy.pause_draft_regeneration;
+        self.apply_workflow_pause_flags(
+            self.apply_policy.pause_job_scoring,
+            next,
+            self.apply_policy.pause_prefill_handoff,
+            self.apply_policy.pause_auto_apply_on_arrival,
+            next.then_some("Paused in Settings -> Guardrails"),
+            if next {
+                "Draft regeneration paused"
+            } else {
+                "Draft regeneration resumed"
+            },
+        );
+    }
+
+    pub fn toggle_pause_prefill_handoff(&mut self) {
+        let next = !self.apply_policy.pause_prefill_handoff;
+        self.apply_workflow_pause_flags(
+            self.apply_policy.pause_job_scoring,
+            self.apply_policy.pause_draft_regeneration,
+            next,
+            self.apply_policy.pause_auto_apply_on_arrival,
+            next.then_some("Paused in Settings -> Guardrails"),
+            if next {
+                "Prefill handoff paused"
+            } else {
+                "Prefill handoff resumed"
+            },
+        );
+    }
+
+    pub fn toggle_pause_auto_apply_on_arrival(&mut self) {
+        let next = !self.apply_policy.pause_auto_apply_on_arrival;
+        self.apply_workflow_pause_flags(
+            self.apply_policy.pause_job_scoring,
+            self.apply_policy.pause_draft_regeneration,
+            self.apply_policy.pause_prefill_handoff,
+            next,
+            next.then_some("Paused in Settings -> Guardrails"),
+            if next {
+                "Auto-apply on arrival paused"
+            } else {
+                "Auto-apply on arrival resumed"
+            },
         );
     }
 
@@ -834,6 +876,15 @@ impl AppState {
     }
 
     fn execute_regenerate_draft(&mut self, draft_id: i64, allow_overwrite_user_edited: bool) {
+        if self.apply_policy.pause_draft_regeneration {
+            let reason = self
+                .apply_policy
+                .pause_reason
+                .as_deref()
+                .unwrap_or("Draft regeneration is paused in Settings -> Guardrails.");
+            self.push_toast(format!("Draft regeneration paused: {reason}"), None);
+            return;
+        }
         let Some(draft) = self.all_drafts.iter().find(|d| d.id == draft_id).cloned() else {
             return;
         };
@@ -1101,12 +1152,12 @@ impl AppState {
     /// for prefill-only browser handoff via `#19`/`#32` (`compute_prefill_numbers`, `prefill_capability`,
     /// `PrefillTransportPort`).
     pub fn prefill_draft_in_browser(&mut self, draft_id: i64) {
-        if self.apply_policy.global_paused {
+        if self.apply_policy.pause_prefill_handoff {
             let reason = self
                 .apply_policy
                 .pause_reason
                 .as_deref()
-                .unwrap_or("Automatic scoring and prefill are paused in Settings -> Scoring.");
+                .unwrap_or("Prefill handoff is paused in Settings -> Guardrails.");
             self.push_toast(format!("Prefill paused: {reason}"), None);
             return;
         }

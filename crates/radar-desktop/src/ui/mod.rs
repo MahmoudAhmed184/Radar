@@ -355,7 +355,7 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         },
         CmdEntry {
             key: "cmd-ai-prefill",
-            label: "AI Prefill",
+            label: "Propose with AI",
             glyph: &ic::PROMPT,
             keys: &[],
             action: |st| {
@@ -363,7 +363,7 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 if let Some(id) = st.selected_job_id {
                     st.trigger_ai_prefill(id);
                 } else {
-                    st.push_toast("Select a job to AI Prefill.", None);
+                    st.push_toast("Select a job for Propose with AI.", None);
                 }
             },
         },
@@ -586,7 +586,7 @@ fn build_toasts(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         if let Some((ref body, ref url)) = entry.options.copy_and_open {
             let body_c = body.clone();
             let url_c = url.clone();
-            toast = toast.action(k, "Copy & Open", true, move |st: &mut AppState, _| {
+            toast = toast.action(k, "Copy and Open", true, move |st: &mut AppState, _| {
                 st.copy_and_open_fallback(&body_c, &url_c);
             });
         }
@@ -1200,6 +1200,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     // Mount modal dialogs, confirm alert, command palette, and toast stack at the window root.
     let (win_w, win_h) = cx.window_size();
     settings::build_dialog(s, k, win_w, win_h, cx.unix_ms(), &mut layer);
+    settings::build_license_dialog(s, k, &mut layer);
     settings::build_import_settings_dialog(s, k, &mut layer);
     settings::build_cleanup_history_dialog(s, k, &mut layer);
     settings::build_restore_backup_dialog(s, k, &mut layer);

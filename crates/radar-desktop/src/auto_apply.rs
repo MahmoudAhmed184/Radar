@@ -337,7 +337,11 @@ async fn run_platform_worker(
                 .store
                 .is_platform_auto_apply_on_arrival_enabled(platform)
                 .unwrap_or(false);
-            if !policy.auto_apply_on_arrival_enabled || policy.global_paused || !plat_on {
+            if !policy.auto_apply_on_arrival_enabled
+                || policy.pause_auto_apply_on_arrival
+                || policy.pause_prefill_handoff
+                || !plat_on
+            {
                 // Skip immediately rather than blocking behind a cooldown timer.
                 break;
             }

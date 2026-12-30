@@ -593,7 +593,7 @@ fn start_background_services(
                                     | radar_desktop::ai_pipeline::AiPrefillPipelineOutcome::DraftSaveFailed { reason } => {
                                         let _ = sink_ev.notify_prefill_failure_with_view(
                                             &open_key_ev,
-                                            "AI Prefill failed",
+                                            "Propose with AI failed",
                                             &reason,
                                             None,
                                             "composer",
@@ -615,7 +615,7 @@ fn start_background_services(
                                         );
                                         let _ = sink_ev.notify_prefill_failure_with_view(
                                             &open_key_ev,
-                                            "AI Prefill — draft saved, prefill failed",
+                                            "Propose with AI — draft saved, prefill failed",
                                             &reason,
                                             None,
                                             "composer",
@@ -740,7 +740,7 @@ fn start_background_services(
                                                 };
                                                 let _ = sink_ev.notify_prefill_failure_with_view(
                                                     &open_key_ev,
-                                                    "AI Prefill — draft saved, browser prefill failed",
+                                                    "Propose with AI — draft saved, browser prefill failed",
                                                     &format!("{reason}{suffix}"),
                                                     None,
                                                     "composer",
@@ -1669,12 +1669,69 @@ fn main() {
             }),
             ("settings-sources", |s: &mut AppState| {
                 s.seed_demo_data();
-                s.open_settings(SettingsTab::Sources);
+                s.open_platform_settings(None);
             }),
             ("settings-sources-light", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.theme_mode = ThemeMode::Light;
-                s.open_settings(SettingsTab::Sources);
+                s.open_platform_settings(None);
+            }),
+            ("settings-platforms-all", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.dismiss_all_toasts();
+                s.open_platform_settings(None);
+            }),
+            ("settings-platforms-mostaql", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.dismiss_all_toasts();
+                s.open_platform_settings(Some(radar_core::Platform::Mostaql));
+            }),
+            ("settings-platforms-khamsat", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.dismiss_all_toasts();
+                s.open_platform_settings(Some(radar_core::Platform::Khamsat));
+            }),
+            ("settings-tracked", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Tracked);
+            }),
+            ("settings-score-check", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.ai_settings.gemini_privacy_confirmed = true;
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::ScoreCheck);
+            }),
+            ("settings-profile", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Profile);
+            }),
+            ("settings-guardrails", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Guardrails);
+            }),
+            ("settings-auto-submit", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::AutoSubmit);
+            }),
+            ("settings-auto-apply", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::AutoApply);
+            }),
+            ("settings-activity", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.seed_demo_auto_submit_audit_log();
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Activity);
+            }),
+            ("settings-about", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::About);
             }),
             ("settings-sources-local-idle", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -1689,7 +1746,7 @@ fn main() {
                 s.local_end_input = rune::TextEdit::new(end);
                 s.save_local_window();
                 s.dismiss_all_toasts();
-                s.open_settings(SettingsTab::Sources);
+                s.open_platform_settings(None);
             }),
             ("settings-sources-local-idle-light", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -1705,7 +1762,7 @@ fn main() {
                 s.local_end_input = rune::TextEdit::new(end);
                 s.save_local_window();
                 s.dismiss_all_toasts();
-                s.open_settings(SettingsTab::Sources);
+                s.open_platform_settings(None);
             }),
             ("settings-sources-warning", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -1728,7 +1785,7 @@ fn main() {
                     });
                 }
                 s.dismiss_all_toasts();
-                s.open_settings(SettingsTab::Sources);
+                s.open_platform_settings(Some(radar_core::Platform::Khamsat));
             }),
             ("settings-sources-warning-light", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -1752,14 +1809,14 @@ fn main() {
                     });
                 }
                 s.dismiss_all_toasts();
-                s.open_settings(SettingsTab::Sources);
+                s.open_platform_settings(Some(radar_core::Platform::Khamsat));
             }),
             ("settings-sources-muted", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.toggle_platform_alerts_muted(radar_core::Platform::Khamsat);
                 s.toggle_platform_alerts_muted(radar_core::Platform::Kafiil);
                 s.dismiss_all_toasts();
-                s.open_settings(SettingsTab::Sources);
+                s.open_platform_settings(None);
             }),
             ("settings-sources-muted-light", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -1767,7 +1824,7 @@ fn main() {
                 s.toggle_platform_alerts_muted(radar_core::Platform::Khamsat);
                 s.toggle_platform_alerts_muted(radar_core::Platform::Kafiil);
                 s.dismiss_all_toasts();
-                s.open_settings(SettingsTab::Sources);
+                s.open_platform_settings(None);
             }),
             ("settings-sources-disabled", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -1777,7 +1834,7 @@ fn main() {
                 s.toggle_platform_enabled(radar_core::Platform::Mostaql);
                 s.toggle_platform_enabled(radar_core::Platform::Nafezly);
                 s.dismiss_all_toasts();
-                s.open_settings(SettingsTab::Sources);
+                s.open_platform_settings(None);
             }),
             ("settings-sources-disabled-light", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -1788,7 +1845,7 @@ fn main() {
                 s.toggle_platform_enabled(radar_core::Platform::Mostaql);
                 s.toggle_platform_enabled(radar_core::Platform::Nafezly);
                 s.dismiss_all_toasts();
-                s.open_settings(SettingsTab::Sources);
+                s.open_platform_settings(None);
             }),
             ("settings-sources-all-disabled", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -1796,7 +1853,7 @@ fn main() {
                     s.toggle_platform_enabled(plat);
                 }
                 s.dismiss_all_toasts();
-                s.open_settings(SettingsTab::Sources);
+                s.open_platform_settings(None);
             }),
             ("settings-sources-all-disabled-light", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -1805,7 +1862,7 @@ fn main() {
                     s.toggle_platform_enabled(plat);
                 }
                 s.dismiss_all_toasts();
-                s.open_settings(SettingsTab::Sources);
+                s.open_platform_settings(None);
             }),
             ("filter-form", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -1995,7 +2052,7 @@ fn main() {
                 s.ai_settings.scoring.mode = radar_core::EstimateExecutionMode::GeminiDecisions;
                 s.ai_settings.gemini_privacy_confirmed = true;
                 s.dismiss_all_toasts();
-                s.open_settings(SettingsTab::Scoring);
+                s.open_settings(SettingsTab::ScoreCheck);
             }),
             ("settings-scoring-api", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -2005,7 +2062,7 @@ fn main() {
                 s.scoring_temp_enabled = true;
                 s.scoring_temp_input = rune::TextEdit::new("0.2");
                 s.dismiss_all_toasts();
-                s.open_settings(SettingsTab::Scoring);
+                s.open_settings(SettingsTab::ScoreCheck);
             }),
             ("settings-scoring-bridge", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -2013,7 +2070,7 @@ fn main() {
                 s.ai_settings.scoring.mode = radar_core::EstimateExecutionMode::WebBridge;
                 s.ai_settings.scoring.bridge_target = radar_core::BridgeTarget::Chatgpt;
                 s.dismiss_all_toasts();
-                s.open_settings(SettingsTab::Scoring);
+                s.open_settings(SettingsTab::ScoreCheck);
             }),
             ("settings-apply-rules", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -2040,14 +2097,14 @@ fn main() {
                 s.seed_demo_apply_rules();
                 s.pending_auto_apply_enable_confirm = true;
                 s.dismiss_all_toasts();
-                s.open_settings(SettingsTab::ApplyRules);
+                s.open_settings(SettingsTab::AutoApply);
             }),
             ("apply-auto-submit-armed", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.all_drafts.clear();
                 s.apply_rules.clear();
                 s.default_apply_action = radar_core::ApplyAction::PrefillTemplate;
-                s.apply_policy.global_paused = false;
+                s.apply_policy.set_all_workflow_paused(false, None);
                 s.apply_policy.auto_submit_mode = radar_core::AutoSubmitMode::DefaultOn;
                 if let Some(p) = s
                     .platform_preferences
@@ -2064,7 +2121,7 @@ fn main() {
                 s.seed_demo_apply_rules();
                 s.pending_auto_submit_mode_confirm = Some(radar_core::AutoSubmitMode::RulesOnly);
                 s.dismiss_all_toasts();
-                s.open_settings(SettingsTab::ApplyRules);
+                s.open_settings(SettingsTab::AutoSubmit);
             }),
             ("settings-apply-rules-light", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -2090,6 +2147,70 @@ fn main() {
                 s.open_settings(SettingsTab::ApplyRules);
                 if let Some(id) = s.apply_rules.first().map(|r| r.id) {
                     s.open_edit_apply_rule_editor(id);
+                }
+            }),
+            ("wizard-step-1", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.seed_demo_apply_rules();
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::ApplyRules);
+                s.open_new_apply_rule_editor();
+                if let Some(e) = s.apply_rule_editor.as_mut() {
+                    e.name = rune::TextEdit::new("High-budget Rust jobs");
+                    e.wizard_step = 0;
+                }
+            }),
+            ("wizard-step-2", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.seed_demo_apply_rules();
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::ApplyRules);
+                s.open_new_apply_rule_editor();
+                if let Some(e) = s.apply_rule_editor.as_mut() {
+                    e.name = rune::TextEdit::new("High-budget Rust jobs");
+                    e.platforms = vec![radar_core::Platform::Mostaql];
+                    e.categories = vec![radar_core::JobCategory::ProgrammingDevelopment];
+                    e.min_budget = rune::TextEdit::new("200");
+                    e.min_score = rune::TextEdit::new("80");
+                    e.max_offers = rune::TextEdit::new("10");
+                    e.include_keywords = rune::TextEdit::new("rust, api");
+                    e.exclude_keywords = rune::TextEdit::new("wordpress");
+                    e.wizard_step = 1;
+                }
+            }),
+            ("wizard-step-3", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.seed_demo_apply_rules();
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::ApplyRules);
+                s.open_new_apply_rule_editor();
+                if let Some(e) = s.apply_rule_editor.as_mut() {
+                    e.name = rune::TextEdit::new("High-budget Rust jobs");
+                    e.apply_action = Some(radar_core::ApplyAction::AiGenerateAndPrefill);
+                    e.price_position_pct = rune::TextEdit::new("75");
+                    e.extra_days = rune::TextEdit::new("2");
+                    e.auto_apply_on_arrival = Some(true);
+                    e.wizard_step = 2;
+                }
+            }),
+            ("wizard-step-4", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.seed_demo_apply_rules();
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::ApplyRules);
+                s.open_new_apply_rule_editor();
+                if let Some(e) = s.apply_rule_editor.as_mut() {
+                    e.name = rune::TextEdit::new("High-budget Rust jobs");
+                    e.platforms = vec![radar_core::Platform::Mostaql];
+                    e.categories = vec![radar_core::JobCategory::ProgrammingDevelopment];
+                    e.min_budget = rune::TextEdit::new("200");
+                    e.min_score = rune::TextEdit::new("80");
+                    e.include_keywords = rune::TextEdit::new("rust, api");
+                    e.apply_action = Some(radar_core::ApplyAction::AiGenerateAndPrefill);
+                    e.price_position_pct = rune::TextEdit::new("75");
+                    e.extra_days = rune::TextEdit::new("2");
+                    e.auto_apply_on_arrival = Some(true);
+                    e.wizard_step = 3;
                 }
             }),
             ("apply-menu-ai-prefill", |s: &mut AppState| {
@@ -2423,8 +2544,7 @@ fn main() {
             }),
             ("settings-sources-adv", |s: &mut AppState| {
                 s.seed_demo_data();
-                s.advanced_sources_expanded = true;
-                s.open_settings(SettingsTab::Sources);
+                s.open_settings(SettingsTab::Tracked);
             }),
             ("settings-providers-adv", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -2439,8 +2559,8 @@ fn main() {
             }),
             ("settings-applications-adv", |s: &mut AppState| {
                 s.seed_demo_data();
-                s.advanced_applications_expanded = true;
-                s.open_settings(SettingsTab::Applications);
+                s.advanced_platform_expanded = true;
+                s.open_platform_settings(Some(radar_core::Platform::Mostaql));
             }),
             ("settings-drafting-adv", |s: &mut AppState| {
                 s.seed_demo_data();

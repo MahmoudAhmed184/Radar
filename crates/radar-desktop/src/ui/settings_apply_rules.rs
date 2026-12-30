@@ -1,12 +1,13 @@
 use crate::ui::settings::{group_card, section_header, setting_row};
-use crate::ui::state::AppState;
+use crate::ui::state::{AppState, SettingsTab};
 use crate::ui::theme::{
-    ARROW_DOWN, danger_color, empty_state_card, filter_section_label, filter_segmented, pill_kit,
+    ARROW_DOWN, danger_color, empty_state_card, filter_segmented, pill_kit, stepper_bar,
+    warning_color,
 };
 use radar_core::{
-    ApplyAction, ApplyRule, ApplySettingSource, AutoSubmitMode, DesktopJob, EXTRA_DAYS_MAX,
-    JobCategory, KeywordMode, PRICE_POSITION_PCT_MAX, PersonaLanguage, Platform, ProjectType,
-    validate_apply_rule,
+    ApplyAction, ApplyRule, ApplyRuleMatchContext, ApplySettingSource, AutoSubmitMode, DesktopJob,
+    EXTRA_DAYS_MAX, JobCategory, KeywordMode, PRICE_POSITION_PCT_MAX, PersonaLanguage, Platform,
+    ProjectType, apply_rule_conditions_match, validate_apply_rule,
 };
 use rune::{
     Cursor, Direction, El, GridTrack, ScrollSpec, TextEdit, Tx, col, el, row, spacer, text,
@@ -48,6 +49,7 @@ pub struct ApplyRuleEditorState {
     pub extra_days: TextEdit,
     pub auto_submit: Option<bool>,
     pub auto_apply_on_arrival: Option<bool>,
+    pub wizard_step: usize,
     pub error: Option<String>,
 }
 
@@ -108,6 +110,7 @@ impl ApplyRuleEditorState {
             extra_days: TextEdit::new(rule.extra_days.map(|v| v.to_string()).unwrap_or_default()),
             auto_submit: rule.auto_submit,
             auto_apply_on_arrival: rule.auto_apply_on_arrival,
+            wizard_step: 0,
             error: None,
         }
     }
@@ -206,7 +209,7 @@ fn summarize_conditions(rule: &ApplyRule, s: &AppState) -> String {
                 .iter()
                 .map(|p| p.display_name())
                 .collect::<Vec<_>>()
-                .join("/"),
+                .join(", "),
         );
     }
     if !rule.categories.is_empty() {
@@ -410,14 +413,14 @@ fn preview_sample_jobs(s: &AppState) -> Vec<DesktopJob> {
     list
 }
 
-/// Settings -> Apply Rules pane (`#63`, `#165`):
-/// - Global default Apply action (`Prefill` | `Open Composer` | `AI Prefill`)
-/// - Ordered Apply Rules list with create, edit, enable/disable, Move up/down, delete
-/// - Live Quick Preview resolving all 8 effective settings on a sample job
+/// Settings -> Apply Rules pane:
+/// - Global default Apply action (`Prefill` | `Composer` | `Propose with AI`)
+/// - Ordered Apply Rules list (`+ New rule` opens 4-step wizard)
+/// - Live Quick Preview resolving all effective settings on a sample job
 pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let seg_k = pill_kit(k, 28.0, 14.0);
     let default_action_seg = SegmentedControl::new(
-        &["Prefill", "Open Composer", "AI Prefill"],
+        &["Prefill", "Composer", "Propose with AI"],
         Some(s.default_apply_action.index()),
     )
     .key("settings-default-apply-action-seg")
@@ -435,9 +438,7 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         k,
         vec![setting_row(
             "Default Apply action",
-            Some(
-                "What clicking Apply (or notification Prefill) does when no saved draft exists and no Apply Rule overrides the action.",
-            ),
+            Some("Used when no draft exists and no rule matches"),
             default_action_seg,
             k,
         )],
@@ -449,7 +450,7 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             "apply-rules-empty-state",
             &ic::CHECKLIST,
             "No Apply Rules yet",
-            "Create ordered rules to customize Apply action, templates, personas, prompts, or pricing by job conditions — completely separate from Inbox Filters.",
+            "Create ordered rules to pick the Apply action, template, persona, prompt, or bid settings for matching jobs.",
             k,
         )]
     } else {
@@ -460,38 +461,28 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 let rid = rule.id;
                 let cond_summary = summarize_conditions(rule, s);
                 let ov_summary = summarize_overrides(rule, s);
+                let subtitle = if ov_summary == "No overrides (inherits defaults)" {
+                    cond_summary
+                } else {
+                    format!("{cond_summary} · {ov_summary}")
+                };
                 let is_first = idx == 0;
                 let is_last = idx + 1 == rules_len;
 
-                let rank_badge = Badge::new(format!("#{}", idx + 1))
-                    .variant(if rule.enabled {
-                        BadgeVariant::Neutral
-                    } else {
-                        BadgeVariant::Subtle
-                    })
-                    .build(k)
-                    .key(format!("apply-rule-rank-{rid}"));
-
-                let mut title_line = row()
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(8.0)
-                    .center_y()
-                    .child(rank_badge)
-                    .child(
-                        text(rule.name.clone())
-                            .font(k.ty.ui_medium)
-                            .color(if rule.enabled {
-                                k.c.text_base
-                            } else {
-                                k.c.text_faint
-                            })
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .single_line()
-                            .truncate()
-                            .dir(Direction::Auto),
-                    );
+                let mut title_line = row().w_full().min_w(0.0).gap(8.0).center_y().child(
+                    text(format!("#{} {}", idx + 1, rule.name))
+                        .font(k.ty.ui_medium)
+                        .color(if rule.enabled {
+                            k.c.text_base
+                        } else {
+                            k.c.text_faint
+                        })
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .single_line()
+                        .truncate()
+                        .dir(Direction::Auto),
+                );
                 if !rule.enabled {
                     title_line = title_line.child(
                         Badge::new("Disabled")
@@ -500,27 +491,14 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                     );
                 }
 
-                let info_col = col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(3.0)
-                    .child(title_line)
-                    .child(
-                        text(cond_summary)
-                            .font(k.ty.small)
-                            .color(k.c.text_muted)
-                            .w_full()
-                            .wrap()
-                            .dir(Direction::Auto),
-                    )
-                    .child(
-                        text(ov_summary)
-                            .font(k.ty.small)
-                            .color(k.c.text_faint)
-                            .w_full()
-                            .wrap()
-                            .dir(Direction::Auto),
-                    );
+                let info_col = col().grow(1.0).min_w(0.0).gap(2.0).child(title_line).child(
+                    text(subtitle)
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .w_full()
+                        .wrap()
+                        .dir(Direction::Auto),
+                );
 
                 let controls = row()
                     .gap(4.0)
@@ -604,10 +582,10 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             .collect();
         let cur_id = job.id.to_string();
         let job_select = Select::options("apply-rule-preview-job-select", opts)
-            .label("Preview job")
+            .label("Sample job")
             .appearance(SelectAppearance::Field)
-            .control_size(ControlSize::Small)
-            .width(310.0)
+            .control_size(ControlSize::Regular)
+            .width(280.0)
             .current(Some(cur_id.as_str()))
             .open_state(&s.apply_rule_preview_job_select, |st: &mut AppState| {
                 &mut st.apply_rule_preview_job_select
@@ -625,38 +603,6 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         } else {
             BadgeVariant::Success
         };
-        let lang_label = match resolved.detected_language {
-            PersonaLanguage::Ar => "AR",
-            PersonaLanguage::En => "EN",
-        };
-        let score_part = s
-            .apply_decisions
-            .get(&job.id)
-            .and_then(|d| d.score)
-            .map(|sc| format!(" · Score {sc}"))
-            .unwrap_or_default();
-
-        let header_row = row()
-            .w_full()
-            .min_w(0.0)
-            .px(16.0)
-            .py(12.0)
-            .gap(10.0)
-            .center_y()
-            .flex_wrap()
-            .child(job_select)
-            .child(
-                Badge::new(format!("{lang_label}{score_part}"))
-                    .variant(BadgeVariant::Subtle)
-                    .build(k),
-            )
-            .child(spacer())
-            .child(
-                Badge::new(summary_text)
-                    .variant(summary_variant)
-                    .build(k)
-                    .key("apply-rule-preview-summary"),
-            );
 
         let tpl_val = resolved
             .default_template
@@ -702,10 +648,31 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             .map(|r| &r.source)
             .unwrap_or(&ApplySettingSource::GlobalDefault);
 
+        let mut winning_parts = vec![resolved.apply_action.value.display_name().to_string()];
+        if let Some(ref p) = resolved.persona {
+            winning_parts.push(p.value.name.clone());
+        }
+        winning_parts.push(format!("{}%", resolved.price_position_pct.value));
+        winning_parts.push(format!("+{} days", resolved.extra_days.value));
+
         group_card(
             k,
             vec![
-                header_row,
+                setting_row(
+                    "Sample job",
+                    Some("Pick a job to see which rule wins each field"),
+                    job_select,
+                    k,
+                ),
+                setting_row(
+                    "Winning rule",
+                    Some(&winning_parts.join(" · ")),
+                    Badge::new(summary_text)
+                        .variant(summary_variant)
+                        .build(k)
+                        .key("apply-rule-preview-summary"),
+                    k,
+                ),
                 preview_row(
                     "ar-prev-action",
                     "Apply action",
@@ -768,12 +735,57 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 "apply-rule-preview-empty",
                 &ic::OUTLINE_EYE,
                 "No sample jobs loaded",
-                "Once jobs arrive in your Inbox, pick any job here to inspect which Apply Rules match and win each setting.",
+                "Once jobs arrive in your Inbox, pick any job here to see which Apply Rules match.",
                 k,
             )],
         )
     };
 
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(18.0)
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(section_header("Default behavior", None, k))
+                .child(default_card),
+        )
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(section_header(
+                    "Ordered rules (top runs first)",
+                    Some(
+                        Button::new("New rule")
+                            .icon(&ic::PLUS)
+                            .variant(ButtonVariant::Contrast)
+                            .control_size(ControlSize::Small)
+                            .on_press(|st: &mut AppState| st.open_new_apply_rule_editor())
+                            .build(k)
+                            .key("new-apply-rule-btn"),
+                    ),
+                    k,
+                ))
+                .child(group_card(k, rule_rows)),
+        )
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(section_header("Quick preview", None, k))
+                .child(preview_card),
+        )
+}
+
+/// Settings -> Auto-submit: global mode, minimum score, and link to Platforms for per-site switches.
+pub fn auto_submit_pane(s: &AppState, k: &Kit) -> El {
+    let seg_k = pill_kit(k, 28.0, 14.0);
     let auto_submit_mode_seg = SegmentedControl::new(
         &["Off", "Rules only", "Default on"],
         Some(s.apply_policy.auto_submit_mode.index()),
@@ -789,7 +801,7 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     })
     .build(seg_k);
 
-    let mut auto_submit_rows: Vec<El> = vec![
+    let mut rows: Vec<El> = vec![
         row()
             .key("auto-submit-risk-warning")
             .w_full()
@@ -797,26 +809,26 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             .py(11.0)
             .gap(8.0)
             .center_y()
-            .fill(k.alpha(crate::ui::theme::warning_color(k), if k.dark { 0.14 } else { 0.10 }))
+            .fill(k.alpha(warning_color(k), if k.dark { 0.14 } else { 0.10 }))
             .child(
-                text("At your own risk: auto-submit clicks Submit irreversibly on marketplaces when guardrails pass. Account suspension or ToS flags are possible. Off by default — use Rules only to scope it narrowly.")
+                text("At your own risk: clicking Submit on a marketplace cannot be undone. Keep this Off unless you want Radar to submit only on checked forms.")
                     .font(k.ty.small)
                     .color(k.c.text_base)
                     .w_full()
                     .wrap(),
             ),
         setting_row(
-            "Global auto-submit mode",
-            Some(
-                "Off acts as an instant kill switch overriding every rule. Rules only requires a rule with Auto-submit: On.",
-            ),
+            "Global mode",
+            Some("Off overrides every rule right away"),
             auto_submit_mode_seg,
             k,
         ),
         setting_row(
-            "Minimum score for automation",
+            "Minimum score",
             Some(
-                "Optional 0–100 threshold required before arrival auto-apply starts or auto-submit clicks Submit (blank = no minimum). Computes static score inline if missing.",
+                s.auto_submit_min_score_error
+                    .as_deref()
+                    .unwrap_or("Optional 0 to 100 cutoff before submitting"),
             ),
             row()
                 .gap(8.0)
@@ -826,23 +838,31 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                         .label("Auto-submit minimum score")
                         .placeholder("Any")
                         .width(Some(88.0))
+                        .invalid(s.auto_submit_min_score_error.is_some())
                         .on_edit(|st: &mut AppState| &mut st.auto_submit_min_score_input)
                         .on_change(|st: &mut AppState, _| st.save_auto_submit_min_score(false))
                         .on_submit(|st: &mut AppState, _| st.save_auto_submit_min_score(true))
                         .build(k)
                         .key("auto-submit-min-score-input"),
                 )
-                .child(
-                    text("/ 100")
-                        .font(k.ty.small.mono())
-                        .color(k.c.text_faint),
-                ),
+                .child(text("/ 100").font(k.ty.small.mono()).color(k.c.text_faint)),
+            k,
+        ),
+        setting_row(
+            "Per-site switches",
+            Some("Turn individual sites on or off in Platforms"),
+            Button::new("Open Platforms")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|st: &mut AppState| st.open_platform_settings(None))
+                .build(k)
+                .key("auto-submit-open-platforms-btn"),
             k,
         ),
     ];
 
     if let Some(ref err) = s.auto_submit_min_score_error {
-        auto_submit_rows.push(
+        rows.push(
             el().px(16.0).py(6.0).child(
                 text(err.clone())
                     .font(k.ty.small)
@@ -852,44 +872,40 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         );
     }
 
-    for plat in Platform::ALL {
-        let supported = plat.supports_auto_submit();
-        let enabled = supported && s.is_platform_auto_submit_enabled(plat);
-        let desc = if supported {
-            "Allow guarded auto-submit on verified proposal forms for this platform."
-        } else {
-            "Unavailable until Khamsat live form and submit selectors are verified (#48)."
-        };
-        auto_submit_rows.push(setting_row(
-            plat.display_name(),
-            Some(desc),
-            Switch::new(enabled)
-                .key(format!("auto-submit-plat-{}", plat.as_str()))
-                .label(format!("Enable auto-submit for {}", plat.display_name()))
-                .hide_label()
-                .disabled(!supported)
-                .on_toggle(move |st: &mut AppState| st.toggle_platform_auto_submit_enabled(plat))
-                .build(k),
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(section_header(
+            "Submit on Apply click",
+            Some(
+                Badge::new(s.apply_policy.auto_submit_mode.short_label())
+                    .variant(match s.apply_policy.auto_submit_mode {
+                        AutoSubmitMode::Off => BadgeVariant::Subtle,
+                        AutoSubmitMode::RulesOnly | AutoSubmitMode::DefaultOn => {
+                            BadgeVariant::Warning
+                        }
+                    })
+                    .build(k)
+                    .key("auto-submit-mode-badge"),
+            ),
             k,
-        ));
-    }
+        ))
+        .child(group_card(k, rows).key("settings-auto-submit-card"))
+}
 
-    let auto_submit_card = group_card(k, auto_submit_rows).key("settings-auto-submit-card");
-
+/// Settings -> Auto-apply: arrival trigger, quiet-hours switch, and links to Platforms and Guardrails.
+pub fn auto_apply_pane(s: &AppState, k: &Kit) -> El {
     let quiet_desc = if s.quiet_hours.enabled {
         format!(
-            "Skip arriving jobs during quiet hours ({}–{} Cairo time).",
+            "Skip new arrivals during Cairo quiet hours ({} to {})",
             s.quiet_hours.start_eet, s.quiet_hours.end_eet
         )
     } else {
-        "Skip arriving jobs during configured quiet hours (currently disabled in General)."
-            .to_string()
+        "Skip new arrivals during Cairo quiet hours (turn on in Notifications)".to_string()
     };
-    let cooldown_desc = format!(
-        "Runs one job at a time per platform with {}s cooldown spacing (edit in Settings → Scoring).",
-        s.apply_policy.cooldown_base_secs
-    );
-    let mut auto_apply_rows: Vec<El> = vec![
+
+    let rows: Vec<El> = vec![
         row()
             .key("auto-apply-risk-warning")
             .w_full()
@@ -897,23 +913,20 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             .py(11.0)
             .gap(8.0)
             .center_y()
-            .fill(k.alpha(
-                crate::ui::theme::warning_color(k),
-                if k.dark { 0.14 } else { 0.10 },
-            ))
+            .fill(k.alpha(warning_color(k), if k.dark { 0.14 } else { 0.10 }))
             .child(
-                text("At your own risk: auto-apply on arrival runs automatically whenever matching jobs arrive while Radar is running and the companion bridge is connected. It submits only when all guarded auto-submit checks pass; otherwise it prefills for review. Off by default.")
+                text("At your own risk: matching new jobs run automatically while Radar and the browser bridge are running.")
                     .font(k.ty.small)
                     .color(k.c.text_base)
                     .w_full()
                     .wrap(),
             ),
         setting_row(
-            "Auto-apply on arrival",
-            Some(&cooldown_desc),
+            "Turn on auto-apply",
+            Some("Runs matching new jobs one at a time per site"),
             Switch::new(s.apply_policy.auto_apply_on_arrival_enabled)
                 .key("auto-apply-global-toggle")
-                .label("Enable auto-apply on arrival")
+                .label("Turn on auto-apply")
                 .hide_label()
                 .on_toggle(|st: &mut AppState| {
                     st.request_auto_apply_on_arrival(!st.apply_policy.auto_apply_on_arrival_enabled)
@@ -926,202 +939,61 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             Some(&quiet_desc),
             Switch::new(s.apply_policy.auto_apply_respect_quiet_hours)
                 .key("auto-apply-respect-quiet-hours")
-                .label("Respect quiet hours for auto-apply on arrival")
+                .label("Respect quiet hours")
                 .hide_label()
                 .on_toggle(|st: &mut AppState| st.toggle_auto_apply_respect_quiet_hours())
                 .build(k),
             k,
         ),
-    ];
-
-    for plat in Platform::ALL {
-        let supported = plat.supports_auto_submit();
-        let enabled = supported && s.is_platform_auto_apply_on_arrival_enabled(plat);
-        let desc = if supported {
-            "Allow matching new jobs on this platform to run automatically on arrival."
-        } else {
-            "Unavailable until Khamsat live form and submit selectors are verified (#48)."
-        };
-        auto_apply_rows.push(setting_row(
-            plat.display_name(),
-            Some(desc),
-            Switch::new(enabled)
-                .key(format!("auto-apply-plat-{}", plat.as_str()))
-                .label(format!(
-                    "Enable auto-apply on arrival for {}",
-                    plat.display_name()
-                ))
-                .hide_label()
-                .disabled(!supported)
-                .on_toggle(move |st: &mut AppState| {
-                    st.toggle_platform_auto_apply_on_arrival_enabled(plat)
+        setting_row(
+            "Per-site switches",
+            Some("Turn individual sites on or off in Platforms"),
+            Button::new("Open Platforms")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|st: &mut AppState| st.open_platform_settings(None))
+                .build(k)
+                .key("auto-apply-open-platforms-btn"),
+            k,
+        ),
+        setting_row(
+            "Pause and pacing limits",
+            Some("Temporary pause, daily cap, and cooldown live in Guardrails"),
+            Button::new("Open Guardrails")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|st: &mut AppState| {
+                    st.request_switch_settings_tab(SettingsTab::Guardrails)
                 })
-                .build(k),
+                .build(k)
+                .key("auto-apply-open-guardrails-btn"),
             k,
-        ));
-    }
-
-    let auto_apply_card = group_card(k, auto_apply_rows).key("settings-auto-apply-card");
-
-    let auto_submit_audit_card = if s.auto_submit_audit_log.is_empty() {
-        group_card(
-            k,
-            vec![empty_state_card(
-                "auto-submit-audit-empty",
-                &ic::FILE_DOCUMENT,
-                "No automation activity yet",
-                "Every arrival decision (skipped, prefilled, submitted, failed) and click-triggered auto-submit attempt is logged here.",
-                k,
-            )],
-        )
-        .key("auto-submit-audit-log-empty")
-    } else {
-        let rows: Vec<El> = s
-            .auto_submit_audit_log
-            .iter()
-            .take(15)
-            .map(|entry| {
-                let is_arrival = entry.stage_reached == radar_core::AUTO_APPLY_ARRIVAL_AUDIT_STAGE;
-                let source_badge = Badge::new(if is_arrival { "Arrival" } else { "Click" })
-                    .variant(if is_arrival {
-                        BadgeVariant::Neutral
-                    } else {
-                        BadgeVariant::Subtle
-                    })
-                    .build(k);
-                let title = format!("{} · {}", entry.job_key, entry.action_taken);
-                let mut parts = Vec::new();
-                if let Some(sc) = entry.score {
-                    parts.push(format!("score {sc}"));
-                }
-                if let Some(ref code) = entry.error_code {
-                    parts.push(format!("reason: {code}"));
-                }
-                if let Some(first_reason) = entry.gate_failure_reasons.first() {
-                    parts.push(first_reason.clone());
-                } else if let Some(rat) = entry.rationale.as_ref() {
-                    parts.push(rat.clone());
-                }
-                let desc = parts.join(" · ");
-                let ts_label = entry.occurred_at.format("%m-%d %H:%M").to_string();
-                setting_row(
-                    title,
-                    Some(&desc),
-                    row().gap(8.0).center_y().child(source_badge).child(
-                        text(ts_label)
-                            .font(k.ty.small.mono())
-                            .color(k.c.text_faint)
-                            .single_line(),
-                    ),
-                    k,
-                )
-            })
-            .collect();
-        group_card(k, rows).key("auto-submit-audit-log-list")
-    };
+        ),
+    ];
 
     col()
         .w_full()
         .min_w(0.0)
-        .gap(16.0)
-        .child(
-            col()
-                .w_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .child(section_header("Default behavior", None, k))
-                .child(default_card),
-        )
-        .child(
-            col()
-                .w_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .child(section_header(
-                    "Apply Rules (top-to-bottom priority)",
-                    Some(
-                        Button::new("New rule")
-                            .icon(&ic::PLUS)
-                            .variant(ButtonVariant::Neutral)
-                            .control_size(ControlSize::Small)
-                            .on_press(|st: &mut AppState| st.open_new_apply_rule_editor())
-                            .build(k)
-                            .key("new-apply-rule-btn"),
-                    ),
-                    k,
-                ))
-                .child(
-                    text("Rules stack field-by-field in priority order and never affect Inbox Filters or alerts. Blank overrides inherit from lower rules or global defaults.")
-                        .font(k.ty.small)
-                        .color(k.c.text_faint)
-                        .w_full()
-                        .wrap(),
-                )
-                .child(group_card(k, rule_rows)),
-        )
-        .child(
-            col()
-                .w_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .child(section_header("Quick preview", None, k))
-                .child(preview_card),
-        )
-        .child(
-            col()
-                .w_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .child(section_header(
-                    "Auto-submit (at your own risk)",
-                    Some(
-                        Badge::new(s.apply_policy.auto_submit_mode.short_label())
-                            .variant(match s.apply_policy.auto_submit_mode {
-                                AutoSubmitMode::Off => BadgeVariant::Subtle,
-                                AutoSubmitMode::RulesOnly | AutoSubmitMode::DefaultOn => {
-                                    BadgeVariant::Warning
-                                }
-                            })
-                            .build(k)
-                            .key("auto-submit-mode-badge"),
-                    ),
-                    k,
-                ))
-                .child(auto_submit_card),
-        )
-        .child(
-            col()
-                .w_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .child(section_header(
-                    "Auto-apply on arrival (at your own risk)",
-                    Some(
-                        Badge::new(if s.apply_policy.auto_apply_on_arrival_enabled {
-                            "On"
-                        } else {
-                            "Off"
-                        })
-                        .variant(if s.apply_policy.auto_apply_on_arrival_enabled {
-                            BadgeVariant::Warning
-                        } else {
-                            BadgeVariant::Subtle
-                        })
-                        .build(k)
-                        .key("auto-apply-mode-badge"),
-                    ),
-                    k,
-                ))
-                .child(auto_apply_card),
-        )
-        .child(
-            col()
-                .w_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .child(section_header("Recent automation activity", None, k))
-                .child(auto_submit_audit_card),
-        )
+        .gap(8.0)
+        .child(section_header(
+            "Run on new job arrival",
+            Some(
+                Badge::new(if s.apply_policy.auto_apply_on_arrival_enabled {
+                    "On"
+                } else {
+                    "Off"
+                })
+                .variant(if s.apply_policy.auto_apply_on_arrival_enabled {
+                    BadgeVariant::Warning
+                } else {
+                    BadgeVariant::Subtle
+                })
+                .build(k)
+                .key("auto-apply-mode-badge"),
+            ),
+            k,
+        ))
+        .child(group_card(k, rows).key("settings-auto-apply-card"))
 }
 
 fn toggle_chip<S: 'static>(
@@ -1177,7 +1049,23 @@ fn toggle_chip<S: 'static>(
     )
 }
 
-/// Renders the focused Create / Edit **Apply Rule** modal dialog (`#63`).
+fn tri_select_val(v: Option<bool>) -> &'static str {
+    match v {
+        None => "inherit",
+        Some(true) => "on",
+        Some(false) => "off",
+    }
+}
+
+fn parse_tri_select_val(id: &str) -> Option<bool> {
+    match id {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Renders the 4-step **New / Edit Apply Rule** wizard modal dialog (`Basics`, `Match`, `Overrides`, `Review`).
 pub fn build_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let Some(ref ed) = s.apply_rule_editor else {
         return;
@@ -1188,716 +1076,780 @@ pub fn build_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     } else {
         "Edit Apply Rule"
     };
-
-    // Identity row
-    let identity_row = row()
-        .w_full()
-        .min_w(0.0)
-        .gap(12.0)
-        .center_y()
-        .child(
-            el().grow(1.0).min_w(0.0).child(
-                Field::new()
-                    .label("Rule name")
-                    .control(
-                        TextInput::new(&ed.name)
-                            .label("Rule name")
-                            .placeholder("e.g., High-budget Rust projects")
-                            .dir(Direction::Auto)
-                            .width(None)
-                            .on_edit(|st: &mut AppState| {
-                                &mut st
-                                    .apply_rule_editor
-                                    .as_mut()
-                                    .expect("apply rule editor open")
-                                    .name
-                            })
-                            .build(k)
-                            .key("ar-name"),
-                    )
-                    .build(k),
-            ),
-        )
-        .child(
-            col()
-                .gap(4.0)
-                .child(
-                    text("Enabled")
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_muted),
-                )
-                .child(
-                    Switch::new(ed.enabled)
-                        .key("ar-enabled")
-                        .label("Rule enabled")
-                        .hide_label()
-                        .on_toggle(|st: &mut AppState| {
-                            if let Some(e) = st.apply_rule_editor.as_mut() {
-                                e.enabled = !e.enabled;
-                            }
-                        })
-                        .build(k),
-                ),
-        );
-
-    // Match Conditions: Platforms
-    let platform_grid = Platform::ALL.into_iter().fold(
-        el().w_full()
-            .min_w(0.0)
-            .grid_columns(&[
-                GridTrack::new(0.0, 1.0),
-                GridTrack::new(0.0, 1.0),
-                GridTrack::new(0.0, 1.0),
-                GridTrack::new(0.0, 1.0),
-            ])
-            .gap(6.0),
-        |grid, plat| {
-            let active = ed.platforms.contains(&plat);
-            grid.child(toggle_chip(
-                format!("ar-plat-{}", plat.as_str()),
-                plat.display_name(),
-                active,
-                k,
-                move |st: &mut AppState| {
-                    if let Some(e) = st.apply_rule_editor.as_mut() {
-                        if let Some(pos) = e.platforms.iter().position(|p| *p == plat) {
-                            e.platforms.remove(pos);
-                        } else {
-                            e.platforms.push(plat);
-                        }
-                    }
-                },
-            ))
-        },
-    );
-
-    // Match Conditions: Categories
-    let category_grid = JobCategory::ALL.into_iter().fold(
-        el().w_full()
-            .min_w(0.0)
-            .grid_columns(&[
-                GridTrack::new(0.0, 1.0),
-                GridTrack::new(0.0, 1.0),
-                GridTrack::new(0.0, 1.0),
-            ])
-            .gap(6.0),
-        |grid, cat| {
-            let active = ed.categories.contains(&cat);
-            grid.child(toggle_chip(
-                format!("ar-cat-{}", cat.as_str()),
-                cat.display_name(),
-                active,
-                k,
-                move |st: &mut AppState| {
-                    if let Some(e) = st.apply_rule_editor.as_mut() {
-                        if let Some(pos) = e.categories.iter().position(|c| *c == cat) {
-                            e.categories.remove(pos);
-                        } else {
-                            e.categories.push(cat);
-                        }
-                    }
-                },
-            ))
-        },
-    );
-
-    // Project type & Language row
-    let pt_idx = match ed.project_type_filter {
-        None => 0,
-        Some(ProjectType::Fixed) => 1,
-        Some(ProjectType::Recurring) => 2,
+    let step = ed.wizard_step.min(3);
+    let rank_num = if is_new {
+        s.apply_rules.len() + 1
+    } else {
+        s.apply_rules
+            .iter()
+            .position(|r| Some(r.id) == ed.id)
+            .map(|i| i + 1)
+            .unwrap_or(1)
     };
-    let pt_seg = filter_segmented(
-        "ar-project-type",
-        &["Any", "Fixed", "Recurring"],
-        &["ar-pt-any", "ar-pt-fixed", "ar-pt-recurring"],
-        pt_idx,
-        k,
-        |st: &mut AppState, i| {
-            if let Some(e) = st.apply_rule_editor.as_mut() {
-                e.project_type_filter = match i {
-                    1 => Some(ProjectType::Fixed),
-                    2 => Some(ProjectType::Recurring),
-                    _ => None,
-                };
-            }
-        },
-    );
 
-    let lang_idx = match ed.language {
-        None => 0,
-        Some(PersonaLanguage::Ar) => 1,
-        Some(PersonaLanguage::En) => 2,
-    };
-    let lang_seg = filter_segmented(
-        "ar-language",
-        &["Any", "Arabic", "English"],
-        &["ar-lang-any", "ar-lang-ar", "ar-lang-en"],
-        lang_idx,
-        k,
-        |st: &mut AppState, i| {
-            if let Some(e) = st.apply_rule_editor.as_mut() {
-                e.language = match i {
-                    1 => Some(PersonaLanguage::Ar),
-                    2 => Some(PersonaLanguage::En),
-                    _ => None,
-                };
-            }
-        },
-    );
-
-    let kw_mode_seg = filter_segmented(
-        "ar-kw-mode",
-        &["Any", "All"],
-        &["ar-kw-any", "ar-kw-all"],
-        match ed.include_mode {
-            KeywordMode::Any => 0,
-            KeywordMode::All => 1,
-        },
-        k,
-        |st: &mut AppState, i| {
-            if let Some(e) = st.apply_rule_editor.as_mut() {
-                e.include_mode = if i == 1 {
-                    KeywordMode::All
-                } else {
-                    KeywordMode::Any
-                };
-            }
-        },
-    );
-
-    // Optional Filter Profile selector
-    let mut fp_opts = vec![SelectOption::new("any", "Any Inbox job")];
-    for p in &s.profiles {
-        fp_opts.push(SelectOption::new(p.id.to_string(), p.name.clone()));
-    }
-    let fp_cur = ed
-        .filter_profile_id
-        .map(|id| id.to_string())
-        .unwrap_or_else(|| "any".to_string());
-    let fp_select = Select::options("ar-filter-profile-select", fp_opts)
-        .label("Matched Filter Profile")
-        .appearance(SelectAppearance::Field)
-        .control_size(ControlSize::Regular)
-        .width(240.0)
-        .current(Some(fp_cur.as_str()))
-        .open_state(&s.ar_filter_profile_select, |st: &mut AppState| {
-            &mut st.ar_filter_profile_select
-        })
-        .on_choose(|st: &mut AppState, id, _: &mut Tx| {
-            if let Some(e) = st.apply_rule_editor.as_mut() {
-                e.filter_profile_id = if id == "any" { None } else { id.parse().ok() };
-            }
-        })
-        .build(k, layer);
-
-    // Numeric condition inputs
-    let numeric_cond_grid = el()
-        .w_full()
-        .min_w(0.0)
-        .grid_columns(&[
-            GridTrack::new(0.0, 1.0),
-            GridTrack::new(0.0, 1.0),
-            GridTrack::new(0.0, 1.0),
-            GridTrack::new(0.0, 1.0),
-        ])
-        .gap(8.0)
-        .child(
-            Field::new()
-                .label("Min budget ($)")
-                .control(
-                    TextInput::new(&ed.min_budget)
-                        .label("Min budget")
-                        .placeholder("Any")
-                        .width(None)
-                        .on_edit(|st: &mut AppState| {
-                            &mut st.apply_rule_editor.as_mut().expect("editor").min_budget
-                        })
-                        .build(k)
-                        .key("ar-min-budget"),
-                )
-                .build(k),
-        )
-        .child(
-            Field::new()
-                .label("Max budget ($)")
-                .control(
-                    TextInput::new(&ed.max_budget)
-                        .label("Max budget")
-                        .placeholder("Any")
-                        .width(None)
-                        .on_edit(|st: &mut AppState| {
-                            &mut st.apply_rule_editor.as_mut().expect("editor").max_budget
-                        })
-                        .build(k)
-                        .key("ar-max-budget"),
-                )
-                .build(k),
-        )
-        .child(
-            Field::new()
-                .label("Max offers")
-                .control(
-                    TextInput::new(&ed.max_offers)
-                        .label("Max offers")
-                        .placeholder("Any")
-                        .width(None)
-                        .on_edit(|st: &mut AppState| {
-                            &mut st.apply_rule_editor.as_mut().expect("editor").max_offers
-                        })
-                        .build(k)
-                        .key("ar-max-offers"),
-                )
-                .build(k),
-        )
-        .child(
-            Field::new()
-                .label("Min score (0–100)")
-                .control(
-                    TextInput::new(&ed.min_score)
-                        .label("Min score")
-                        .placeholder("Any")
-                        .width(None)
-                        .on_edit(|st: &mut AppState| {
-                            &mut st.apply_rule_editor.as_mut().expect("editor").min_score
-                        })
-                        .build(k)
-                        .key("ar-min-score"),
-                )
-                .build(k),
-        );
-
-    // Overrides
-    let action_idx = match ed.apply_action {
-        None => 0,
-        Some(ApplyAction::PrefillTemplate) => 1,
-        Some(ApplyAction::OpenPropose) => 2,
-        Some(ApplyAction::AiGenerateAndPrefill) => 3,
-    };
-    let action_seg = filter_segmented(
-        "ar-apply-action",
-        &["Inherit", "Prefill", "Open Composer", "AI Prefill"],
+    let stepper = stepper_bar(
         &[
-            "ar-act-inherit",
-            "ar-act-prefill",
-            "ar-act-composer",
-            "ar-act-ai-prefill",
+            ("ar-step-basics", "Basics"),
+            ("ar-step-match", "Match"),
+            ("ar-step-overrides", "Overrides"),
+            ("ar-step-review", "Review"),
         ],
-        action_idx,
+        step,
         k,
-        |st: &mut AppState, i| {
+        |st: &mut AppState, idx: usize| {
             if let Some(e) = st.apply_rule_editor.as_mut() {
-                e.apply_action = match i {
-                    1 => Some(ApplyAction::PrefillTemplate),
-                    2 => Some(ApplyAction::OpenPropose),
-                    3 => Some(ApplyAction::AiGenerateAndPrefill),
-                    _ => None,
-                };
+                e.wizard_step = idx.min(3);
+                e.error = None;
             }
         },
     );
 
-    let auto_sub_idx = match ed.auto_submit {
-        None => 0,
-        Some(true) => 1,
-        Some(false) => 2,
-    };
-    let auto_sub_seg = filter_segmented(
-        "ar-auto-submit",
-        &["Inherit", "On", "Off"],
-        &["ar-auto-sub-inherit", "ar-auto-sub-on", "ar-auto-sub-off"],
-        auto_sub_idx,
-        k,
-        |st: &mut AppState, i| {
-            if let Some(e) = st.apply_rule_editor.as_mut() {
-                e.auto_submit = match i {
-                    1 => Some(true),
-                    2 => Some(false),
-                    _ => None,
-                };
-            }
-        },
-    );
-
-    let auto_apply_idx = match ed.auto_apply_on_arrival {
-        None => 0,
-        Some(true) => 1,
-        Some(false) => 2,
-    };
-    let auto_apply_seg = filter_segmented(
-        "ar-auto-apply-arrival",
-        &["Inherit", "On", "Off"],
-        &[
-            "ar-auto-apply-inherit",
-            "ar-auto-apply-on",
-            "ar-auto-apply-off",
-        ],
-        auto_apply_idx,
-        k,
-        |st: &mut AppState, i| {
-            if let Some(e) = st.apply_rule_editor.as_mut() {
-                e.auto_apply_on_arrival = match i {
-                    1 => Some(true),
-                    2 => Some(false),
-                    _ => None,
-                };
-            }
-        },
-    );
-
-    let style_idx = match ed.include_style_examples {
-        None => 0,
-        Some(true) => 1,
-        Some(false) => 2,
-    };
-    let style_seg = filter_segmented(
-        "ar-style-examples",
-        &["Inherit", "Include", "Off"],
-        &["ar-style-inherit", "ar-style-on", "ar-style-off"],
-        style_idx,
-        k,
-        |st: &mut AppState, i| {
-            if let Some(e) = st.apply_rule_editor.as_mut() {
-                e.include_style_examples = match i {
-                    1 => Some(true),
-                    2 => Some(false),
-                    _ => None,
-                };
-            }
-        },
-    );
-
-    let mut dt_opts = vec![SelectOption::new("inherit", "Inherit default")];
-    for t in &s.default_templates {
-        dt_opts.push(SelectOption::new(t.id.to_string(), t.name.clone()));
-    }
-    let dt_cur = ed
-        .default_template_id
-        .map(|id| id.to_string())
-        .unwrap_or_else(|| "inherit".to_string());
-    let dt_select = Select::options("ar-default-tpl-select", dt_opts)
-        .label("Default template override")
-        .appearance(SelectAppearance::Field)
-        .control_size(ControlSize::Regular)
-        .width(260.0)
-        .current(Some(dt_cur.as_str()))
-        .open_state(&s.ar_default_tpl_select, |st: &mut AppState| {
-            &mut st.ar_default_tpl_select
-        })
-        .on_choose(|st: &mut AppState, id, _: &mut Tx| {
-            if let Some(e) = st.apply_rule_editor.as_mut() {
-                e.default_template_id = if id == "inherit" {
-                    None
-                } else {
-                    id.parse().ok()
-                };
-            }
-        })
-        .build(k, layer);
-
-    let mut persona_opts = vec![SelectOption::new("inherit", "Inherit default")];
-    for p in &s.personas {
-        persona_opts.push(SelectOption::new(
-            p.id.clone(),
-            format!("{} ({})", p.name, p.language.as_str().to_ascii_uppercase()),
-        ));
-    }
-    let persona_cur = ed
-        .persona_id
-        .clone()
-        .unwrap_or_else(|| "inherit".to_string());
-    let persona_select = Select::options("ar-persona-select", persona_opts)
-        .label("Persona override")
-        .appearance(SelectAppearance::Field)
-        .control_size(ControlSize::Regular)
-        .width(260.0)
-        .current(Some(persona_cur.as_str()))
-        .open_state(&s.ar_persona_select, |st: &mut AppState| {
-            &mut st.ar_persona_select
-        })
-        .on_choose(|st: &mut AppState, id, _: &mut Tx| {
-            if let Some(e) = st.apply_rule_editor.as_mut() {
-                e.persona_id = if id == "inherit" {
-                    None
-                } else {
-                    Some(id.to_string())
-                };
-            }
-        })
-        .build(k, layer);
-
-    let mut sys_opts = vec![SelectOption::new("inherit", "Inherit default")];
-    for sp in &s.system_prompts {
-        sys_opts.push(SelectOption::new(sp.id.to_string(), sp.name.clone()));
-    }
-    let sys_cur = ed
-        .system_prompt_id
-        .map(|id| id.to_string())
-        .unwrap_or_else(|| "inherit".to_string());
-    let sys_select = Select::options("ar-sys-prompt-select", sys_opts)
-        .label("System prompt override")
-        .appearance(SelectAppearance::Field)
-        .control_size(ControlSize::Regular)
-        .width(260.0)
-        .current(Some(sys_cur.as_str()))
-        .open_state(&s.ar_sys_prompt_select, |st: &mut AppState| {
-            &mut st.ar_sys_prompt_select
-        })
-        .on_choose(|st: &mut AppState, id, _: &mut Tx| {
-            if let Some(e) = st.apply_rule_editor.as_mut() {
-                e.system_prompt_id = if id == "inherit" {
-                    None
-                } else {
-                    id.parse().ok()
-                };
-            }
-        })
-        .build(k, layer);
-
-    let mut ptpl_opts = vec![SelectOption::new("inherit", "Inherit default")];
-    for pt in &s.prompt_templates {
-        ptpl_opts.push(SelectOption::new(pt.id.to_string(), pt.name.clone()));
-    }
-    let ptpl_cur = ed
-        .prompt_template_id
-        .map(|id| id.to_string())
-        .unwrap_or_else(|| "inherit".to_string());
-    let ptpl_select = Select::options("ar-prompt-tpl-select", ptpl_opts)
-        .label("Prompt template override")
-        .appearance(SelectAppearance::Field)
-        .control_size(ControlSize::Regular)
-        .width(260.0)
-        .current(Some(ptpl_cur.as_str()))
-        .open_state(&s.ar_prompt_tpl_select, |st: &mut AppState| {
-            &mut st.ar_prompt_tpl_select
-        })
-        .on_choose(|st: &mut AppState, id, _: &mut Tx| {
-            if let Some(e) = st.apply_rule_editor.as_mut() {
-                e.prompt_template_id = if id == "inherit" {
-                    None
-                } else {
-                    id.parse().ok()
-                };
-            }
-        })
-        .build(k, layer);
-
-    let pricing_overrides_grid = el()
-        .w_full()
-        .min_w(0.0)
-        .grid_columns(&[GridTrack::new(0.0, 1.0), GridTrack::new(0.0, 1.0)])
-        .gap(10.0)
-        .child(
-            Field::new()
-                .label("Price position override (0–100%)")
+    let step_body = match step {
+        0 => {
+            let name_field = Field::new()
+                .label("Rule name")
                 .control(
-                    TextInput::new(&ed.price_position_pct)
-                        .label("Price position override")
-                        .placeholder("Inherit")
-                        .width(None)
-                        .on_edit(|st: &mut AppState| {
-                            &mut st
-                                .apply_rule_editor
-                                .as_mut()
-                                .expect("editor")
-                                .price_position_pct
-                        })
-                        .build(k)
-                        .key("ar-price-pct"),
-                )
-                .build(k),
-        )
-        .child(
-            Field::new()
-                .label("Extra delivery days override (0–90)")
-                .control(
-                    TextInput::new(&ed.extra_days)
-                        .label("Extra days override")
-                        .placeholder("Inherit")
-                        .width(None)
-                        .on_edit(|st: &mut AppState| {
-                            &mut st.apply_rule_editor.as_mut().expect("editor").extra_days
-                        })
-                        .build(k)
-                        .key("ar-extra-days"),
-                )
-                .build(k),
-        );
-
-    let mut form = col()
-        .w_full()
-        .min_w(0.0)
-        .gap(12.0)
-        .child(identity_row)
-        .child(Divider::horizontal().build(k))
-        .child(filter_section_label(
-            "MATCH CONDITIONS (EMPTY = MATCH ANY)",
-            false,
-            k,
-        ))
-        .child(
-            col()
-                .w_full()
-                .gap(5.0)
-                .child(
-                    text("Marketplaces")
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_muted),
-                )
-                .child(platform_grid),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(5.0)
-                .child(
-                    text("Categories")
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_muted),
-                )
-                .child(category_grid),
-        )
-        .child(
-            el().w_full()
-                .min_w(0.0)
-                .grid_columns(&[GridTrack::new(0.0, 1.0), GridTrack::new(0.0, 1.0)])
-                .gap(10.0)
-                .child(Field::new().label("Project type").control(pt_seg).build(k))
-                .child(
-                    Field::new()
-                        .label("Job language")
-                        .control(lang_seg)
-                        .build(k),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(10.0)
-                .child(
-                    el().grow(1.0).min_w(0.0).child(
-                        Field::new()
-                            .label("Include keywords")
-                            .control(
-                                TextInput::new(&ed.include_keywords)
-                                    .label("Include keywords")
-                                    .placeholder("rust, typescript, api")
-                                    .dir(Direction::Auto)
-                                    .width(None)
-                                    .on_edit(|st: &mut AppState| {
-                                        &mut st
-                                            .apply_rule_editor
-                                            .as_mut()
-                                            .expect("editor")
-                                            .include_keywords
-                                    })
-                                    .build(k)
-                                    .key("ar-include-kw"),
-                            )
-                            .build(k),
-                    ),
-                )
-                .child(
-                    el().w(116.0)
-                        .child(Field::new().label("Match").control(kw_mode_seg).build(k)),
-                ),
-        )
-        .child(
-            Field::new()
-                .label("Exclude keywords")
-                .control(
-                    TextInput::new(&ed.exclude_keywords)
-                        .label("Exclude keywords")
-                        .placeholder("wordpress, unpaid")
+                    TextInput::new(&ed.name)
+                        .label("Rule name")
+                        .placeholder("e.g., High-budget Rust jobs")
                         .dir(Direction::Auto)
                         .width(None)
                         .on_edit(|st: &mut AppState| {
                             &mut st
                                 .apply_rule_editor
                                 .as_mut()
-                                .expect("editor")
-                                .exclude_keywords
+                                .expect("apply rule editor open")
+                                .name
                         })
                         .build(k)
-                        .key("ar-exclude-kw"),
+                        .key("ar-name"),
                 )
-                .build(k),
-        )
-        .child(numeric_cond_grid)
-        .child(
-            Field::new()
-                .label("Matched Inbox Filter Profile (optional)")
-                .control(fp_select)
-                .build(k),
-        )
-        .child(Divider::horizontal().build(k))
-        .child(filter_section_label(
-            "SETTING OVERRIDES (BLANK = INHERIT)",
-            false,
-            k,
-        ))
-        .child(
-            Field::new()
-                .label("Apply action")
-                .control(action_seg)
-                .build(k),
-        )
-        .child(
-            Field::new()
-                .label("Auto-submit override (requires global & per-platform toggle)")
-                .control(auto_sub_seg)
-                .build(k),
-        )
-        .child(
-            Field::new()
-                .label("Auto-apply on arrival (at your own risk; requires global & per-platform toggle)")
-                .control(auto_apply_seg)
-                .build(k),
-        )
-        .child(
-            Field::new()
-                .label("Style examples")
-                .control(style_seg)
-                .build(k),
-        )
-        .child(
-            el().w_full()
+                .build(k);
+
+            let basics_card = group_card(
+                k,
+                vec![
+                    setting_row(
+                        "Enable right away",
+                        Some("Turn this rule on as soon as you save it"),
+                        Switch::new(ed.enabled)
+                            .key("ar-enabled")
+                            .label("Enable right away")
+                            .hide_label()
+                            .on_toggle(|st: &mut AppState| {
+                                if let Some(e) = st.apply_rule_editor.as_mut() {
+                                    e.enabled = !e.enabled;
+                                }
+                            })
+                            .build(k),
+                        k,
+                    ),
+                    setting_row(
+                        "Priority",
+                        Some(if is_new {
+                            "Added at the bottom. You can move it up after saving."
+                        } else {
+                            "Lower numbers run first in the ordered list."
+                        }),
+                        Badge::new(format!("#{rank_num}"))
+                            .variant(BadgeVariant::Subtle)
+                            .mono()
+                            .build(k)
+                            .key("ar-priority-badge"),
+                        k,
+                    ),
+                ],
+            );
+
+            col()
+                .key("ar-wizard-step-basics")
+                .w_full()
                 .min_w(0.0)
-                .grid_columns(&[GridTrack::new(0.0, 1.0), GridTrack::new(0.0, 1.0)])
-                .gap(10.0)
-                .child(
-                    Field::new()
-                        .label("Default template (Prefill)")
-                        .control(dt_select)
-                        .build(k),
-                )
-                .child(
-                    Field::new()
-                        .label("Writing persona (AI / Composer)")
-                        .control(persona_select)
-                        .build(k),
-                ),
-        )
-        .child(
-            el().w_full()
+                .gap(14.0)
+                .child(name_field)
+                .child(basics_card)
+        }
+        1 => {
+            let platform_grid = Platform::ALL.into_iter().fold(
+                el().w_full()
+                    .min_w(0.0)
+                    .grid_columns(&[
+                        GridTrack::new(0.0, 1.0),
+                        GridTrack::new(0.0, 1.0),
+                        GridTrack::new(0.0, 1.0),
+                        GridTrack::new(0.0, 1.0),
+                    ])
+                    .gap(6.0),
+                |grid, plat| {
+                    let active = ed.platforms.contains(&plat);
+                    grid.child(toggle_chip(
+                        format!("ar-plat-{}", plat.as_str()),
+                        plat.display_name(),
+                        active,
+                        k,
+                        move |st: &mut AppState| {
+                            if let Some(e) = st.apply_rule_editor.as_mut() {
+                                if let Some(pos) = e.platforms.iter().position(|p| *p == plat) {
+                                    e.platforms.remove(pos);
+                                } else {
+                                    e.platforms.push(plat);
+                                }
+                            }
+                        },
+                    ))
+                },
+            );
+
+            let category_grid = JobCategory::ALL.into_iter().fold(
+                el().w_full()
+                    .min_w(0.0)
+                    .grid_columns(&[
+                        GridTrack::new(0.0, 1.0),
+                        GridTrack::new(0.0, 1.0),
+                        GridTrack::new(0.0, 1.0),
+                    ])
+                    .gap(6.0),
+                |grid, cat| {
+                    let active = ed.categories.contains(&cat);
+                    grid.child(toggle_chip(
+                        format!("ar-cat-{}", cat.as_str()),
+                        cat.display_name(),
+                        active,
+                        k,
+                        move |st: &mut AppState| {
+                            if let Some(e) = st.apply_rule_editor.as_mut() {
+                                if let Some(pos) = e.categories.iter().position(|c| *c == cat) {
+                                    e.categories.remove(pos);
+                                } else {
+                                    e.categories.push(cat);
+                                }
+                            }
+                        },
+                    ))
+                },
+            );
+
+            let pt_idx = match ed.project_type_filter {
+                None => 0,
+                Some(ProjectType::Fixed) => 1,
+                Some(ProjectType::Recurring) => 2,
+            };
+            let pt_seg = filter_segmented(
+                "ar-project-type",
+                &["Any", "Fixed", "Recurring"],
+                &["ar-pt-any", "ar-pt-fixed", "ar-pt-recurring"],
+                pt_idx,
+                k,
+                |st: &mut AppState, i| {
+                    if let Some(e) = st.apply_rule_editor.as_mut() {
+                        e.project_type_filter = match i {
+                            1 => Some(ProjectType::Fixed),
+                            2 => Some(ProjectType::Recurring),
+                            _ => None,
+                        };
+                    }
+                },
+            );
+
+            let lang_idx = match ed.language {
+                None => 0,
+                Some(PersonaLanguage::Ar) => 1,
+                Some(PersonaLanguage::En) => 2,
+            };
+            let lang_seg = filter_segmented(
+                "ar-language",
+                &["Any", "Arabic", "English"],
+                &["ar-lang-any", "ar-lang-ar", "ar-lang-en"],
+                lang_idx,
+                k,
+                |st: &mut AppState, i| {
+                    if let Some(e) = st.apply_rule_editor.as_mut() {
+                        e.language = match i {
+                            1 => Some(PersonaLanguage::Ar),
+                            2 => Some(PersonaLanguage::En),
+                            _ => None,
+                        };
+                    }
+                },
+            );
+
+            let kw_mode_seg = filter_segmented(
+                "ar-kw-mode",
+                &["Any", "All"],
+                &["ar-kw-any", "ar-kw-all"],
+                match ed.include_mode {
+                    KeywordMode::Any => 0,
+                    KeywordMode::All => 1,
+                },
+                k,
+                |st: &mut AppState, i| {
+                    if let Some(e) = st.apply_rule_editor.as_mut() {
+                        e.include_mode = if i == 1 {
+                            KeywordMode::All
+                        } else {
+                            KeywordMode::Any
+                        };
+                    }
+                },
+            );
+
+            let mut fp_opts = vec![SelectOption::new("any", "Any Inbox job")];
+            for p in &s.profiles {
+                fp_opts.push(SelectOption::new(p.id.to_string(), p.name.clone()));
+            }
+            let fp_cur = ed
+                .filter_profile_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "any".to_string());
+            let fp_select = Select::options("ar-filter-profile-select", fp_opts)
+                .label("Matched filter profile")
+                .appearance(SelectAppearance::Field)
+                .control_size(ControlSize::Regular)
+                .width(200.0)
+                .current(Some(fp_cur.as_str()))
+                .open_state(&s.ar_filter_profile_select, |st: &mut AppState| {
+                    &mut st.ar_filter_profile_select
+                })
+                .on_choose(|st: &mut AppState, id, _: &mut Tx| {
+                    if let Some(e) = st.apply_rule_editor.as_mut() {
+                        e.filter_profile_id = if id == "any" { None } else { id.parse().ok() };
+                    }
+                })
+                .build(k, layer);
+
+            let match_card = group_card(
+                k,
+                vec![
+                    setting_row(
+                        "Minimum budget (USD)",
+                        Some("Blank matches any minimum"),
+                        TextInput::new(&ed.min_budget)
+                            .label("Minimum budget")
+                            .placeholder("Any")
+                            .width(Some(100.0))
+                            .on_edit(|st: &mut AppState| {
+                                &mut st.apply_rule_editor.as_mut().expect("editor").min_budget
+                            })
+                            .build(k)
+                            .key("ar-min-budget"),
+                        k,
+                    ),
+                    setting_row(
+                        "Maximum budget (USD)",
+                        Some("Blank matches any maximum"),
+                        TextInput::new(&ed.max_budget)
+                            .label("Maximum budget")
+                            .placeholder("Any")
+                            .width(Some(100.0))
+                            .on_edit(|st: &mut AppState| {
+                                &mut st.apply_rule_editor.as_mut().expect("editor").max_budget
+                            })
+                            .build(k)
+                            .key("ar-max-budget"),
+                        k,
+                    ),
+                    setting_row(
+                        "Minimum score",
+                        Some("Only match jobs at or above this score"),
+                        TextInput::new(&ed.min_score)
+                            .label("Minimum score")
+                            .placeholder("Any")
+                            .width(Some(100.0))
+                            .on_edit(|st: &mut AppState| {
+                                &mut st.apply_rule_editor.as_mut().expect("editor").min_score
+                            })
+                            .build(k)
+                            .key("ar-min-score"),
+                        k,
+                    ),
+                    setting_row(
+                        "Maximum offers",
+                        Some("Skip jobs that already have more offers than this"),
+                        TextInput::new(&ed.max_offers)
+                            .label("Maximum offers")
+                            .placeholder("Any")
+                            .width(Some(100.0))
+                            .on_edit(|st: &mut AppState| {
+                                &mut st.apply_rule_editor.as_mut().expect("editor").max_offers
+                            })
+                            .build(k)
+                            .key("ar-max-offers"),
+                        k,
+                    ),
+                    setting_row(
+                        "Include keywords",
+                        Some("Comma-separated words that must appear"),
+                        TextInput::new(&ed.include_keywords)
+                            .label("Include keywords")
+                            .placeholder("rust, api")
+                            .dir(Direction::Auto)
+                            .width(Some(200.0))
+                            .on_edit(|st: &mut AppState| {
+                                &mut st
+                                    .apply_rule_editor
+                                    .as_mut()
+                                    .expect("editor")
+                                    .include_keywords
+                            })
+                            .build(k)
+                            .key("ar-include-kw"),
+                        k,
+                    ),
+                    setting_row(
+                        "Include keyword match",
+                        Some("Match any word or require every word"),
+                        el().w(140.0).child(kw_mode_seg),
+                        k,
+                    ),
+                    setting_row(
+                        "Exclude keywords",
+                        Some("Comma-separated words to skip"),
+                        TextInput::new(&ed.exclude_keywords)
+                            .label("Exclude keywords")
+                            .placeholder("wordpress")
+                            .dir(Direction::Auto)
+                            .width(Some(200.0))
+                            .on_edit(|st: &mut AppState| {
+                                &mut st
+                                    .apply_rule_editor
+                                    .as_mut()
+                                    .expect("editor")
+                                    .exclude_keywords
+                            })
+                            .build(k)
+                            .key("ar-exclude-kw"),
+                        k,
+                    ),
+                    setting_row(
+                        "Project type",
+                        Some("Match fixed-price or recurring jobs"),
+                        el().w(220.0).child(pt_seg),
+                        k,
+                    ),
+                    setting_row(
+                        "Job language",
+                        Some("Match Arabic or English job posts"),
+                        el().w(220.0).child(lang_seg),
+                        k,
+                    ),
+                    setting_row(
+                        "Matched filter profile",
+                        Some("Optional Inbox filter profile this job must match"),
+                        fp_select,
+                        k,
+                    ),
+                ],
+            );
+
+            col()
+                .key("ar-wizard-step-match")
+                .w_full()
                 .min_w(0.0)
-                .grid_columns(&[GridTrack::new(0.0, 1.0), GridTrack::new(0.0, 1.0)])
-                .gap(10.0)
+                .gap(12.0)
                 .child(
                     Field::new()
-                        .label("System prompt (AI / Composer)")
-                        .control(sys_select)
+                        .label("Platforms (blank matches all)")
+                        .control(platform_grid)
                         .build(k),
                 )
                 .child(
                     Field::new()
-                        .label("Prompt template (AI / Composer)")
-                        .control(ptpl_select)
+                        .label("Categories (blank matches all)")
+                        .control(category_grid)
                         .build(k),
-                ),
-        )
-        .child(pricing_overrides_grid);
+                )
+                .child(match_card)
+        }
+        2 => {
+            let seg_k = pill_kit(k, 26.0, 12.0);
+            let action_idx = match ed.apply_action {
+                None => 0,
+                Some(ApplyAction::PrefillTemplate) => 1,
+                Some(ApplyAction::OpenPropose) => 2,
+                Some(ApplyAction::AiGenerateAndPrefill) => 3,
+            };
+            let action_seg = SegmentedControl::new(
+                &["Inherit", "Prefill", "Composer", "Propose with AI"],
+                Some(action_idx),
+            )
+            .key("ar-apply-action")
+            .label("Apply action")
+            .segment_key(0, "ar-act-inherit")
+            .segment_key(1, "ar-act-prefill")
+            .segment_key(2, "ar-act-composer")
+            .segment_key(3, "ar-act-ai-prefill")
+            .fit()
+            .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
+                if let Some(e) = st.apply_rule_editor.as_mut() {
+                    e.apply_action = match i {
+                        1 => Some(ApplyAction::PrefillTemplate),
+                        2 => Some(ApplyAction::OpenPropose),
+                        3 => Some(ApplyAction::AiGenerateAndPrefill),
+                        _ => None,
+                    };
+                }
+            })
+            .build(seg_k);
+
+            let style_idx = match ed.include_style_examples {
+                None => 0,
+                Some(true) => 1,
+                Some(false) => 2,
+            };
+            let style_seg = filter_segmented(
+                "ar-style-examples",
+                &["Inherit", "Include", "Off"],
+                &["ar-style-inherit", "ar-style-on", "ar-style-off"],
+                style_idx,
+                k,
+                |st: &mut AppState, i| {
+                    if let Some(e) = st.apply_rule_editor.as_mut() {
+                        e.include_style_examples = match i {
+                            1 => Some(true),
+                            2 => Some(false),
+                            _ => None,
+                        };
+                    }
+                },
+            );
+
+            let mut dt_opts = vec![SelectOption::new("inherit", "Inherit")];
+            for t in &s.default_templates {
+                dt_opts.push(SelectOption::new(t.id.to_string(), t.name.clone()));
+            }
+            let dt_cur = ed
+                .default_template_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "inherit".to_string());
+            let dt_select = Select::options("ar-default-tpl-select", dt_opts)
+                .label("Default template")
+                .appearance(SelectAppearance::Field)
+                .control_size(ControlSize::Regular)
+                .width(196.0)
+                .current(Some(dt_cur.as_str()))
+                .open_state(&s.ar_default_tpl_select, |st: &mut AppState| {
+                    &mut st.ar_default_tpl_select
+                })
+                .on_choose(|st: &mut AppState, id, _: &mut Tx| {
+                    if let Some(e) = st.apply_rule_editor.as_mut() {
+                        e.default_template_id = if id == "inherit" {
+                            None
+                        } else {
+                            id.parse().ok()
+                        };
+                    }
+                })
+                .build(k, layer);
+
+            let mut persona_opts = vec![SelectOption::new("inherit", "Inherit")];
+            for p in &s.personas {
+                persona_opts.push(SelectOption::new(
+                    p.id.clone(),
+                    format!("{} ({})", p.name, p.language.as_str().to_ascii_uppercase()),
+                ));
+            }
+            let persona_cur = ed
+                .persona_id
+                .clone()
+                .unwrap_or_else(|| "inherit".to_string());
+            let persona_select = Select::options("ar-persona-select", persona_opts)
+                .label("Persona")
+                .appearance(SelectAppearance::Field)
+                .control_size(ControlSize::Regular)
+                .width(196.0)
+                .current(Some(persona_cur.as_str()))
+                .open_state(&s.ar_persona_select, |st: &mut AppState| {
+                    &mut st.ar_persona_select
+                })
+                .on_choose(|st: &mut AppState, id, _: &mut Tx| {
+                    if let Some(e) = st.apply_rule_editor.as_mut() {
+                        e.persona_id = if id == "inherit" {
+                            None
+                        } else {
+                            Some(id.to_string())
+                        };
+                    }
+                })
+                .build(k, layer);
+
+            let mut sys_opts = vec![SelectOption::new("inherit", "Inherit")];
+            for sp in &s.system_prompts {
+                sys_opts.push(SelectOption::new(sp.id.to_string(), sp.name.clone()));
+            }
+            let sys_cur = ed
+                .system_prompt_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "inherit".to_string());
+            let sys_select = Select::options("ar-sys-prompt-select", sys_opts)
+                .label("System prompt")
+                .appearance(SelectAppearance::Field)
+                .control_size(ControlSize::Regular)
+                .width(196.0)
+                .current(Some(sys_cur.as_str()))
+                .open_state(&s.ar_sys_prompt_select, |st: &mut AppState| {
+                    &mut st.ar_sys_prompt_select
+                })
+                .on_choose(|st: &mut AppState, id, _: &mut Tx| {
+                    if let Some(e) = st.apply_rule_editor.as_mut() {
+                        e.system_prompt_id = if id == "inherit" {
+                            None
+                        } else {
+                            id.parse().ok()
+                        };
+                    }
+                })
+                .build(k, layer);
+
+            let mut ptpl_opts = vec![SelectOption::new("inherit", "Inherit")];
+            for pt in &s.prompt_templates {
+                ptpl_opts.push(SelectOption::new(pt.id.to_string(), pt.name.clone()));
+            }
+            let ptpl_cur = ed
+                .prompt_template_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "inherit".to_string());
+            let ptpl_select = Select::options("ar-prompt-tpl-select", ptpl_opts)
+                .label("Prompt template")
+                .appearance(SelectAppearance::Field)
+                .control_size(ControlSize::Regular)
+                .width(196.0)
+                .current(Some(ptpl_cur.as_str()))
+                .open_state(&s.ar_prompt_tpl_select, |st: &mut AppState| {
+                    &mut st.ar_prompt_tpl_select
+                })
+                .on_choose(|st: &mut AppState, id, _: &mut Tx| {
+                    if let Some(e) = st.apply_rule_editor.as_mut() {
+                        e.prompt_template_id = if id == "inherit" {
+                            None
+                        } else {
+                            id.parse().ok()
+                        };
+                    }
+                })
+                .build(k, layer);
+
+            let tri_opts = || {
+                [
+                    SelectOption::new("inherit", "Inherit"),
+                    SelectOption::new("off", "Off"),
+                    SelectOption::new("on", "On"),
+                ]
+            };
+            let auto_sub_select = Select::options("ar-auto-submit", tri_opts())
+                .label("Auto-submit")
+                .appearance(SelectAppearance::Field)
+                .control_size(ControlSize::Regular)
+                .width(136.0)
+                .current(Some(tri_select_val(ed.auto_submit)))
+                .open_state(&s.ar_auto_submit_select, |st: &mut AppState| {
+                    &mut st.ar_auto_submit_select
+                })
+                .on_choose(|st: &mut AppState, id, _: &mut Tx| {
+                    if let Some(e) = st.apply_rule_editor.as_mut() {
+                        e.auto_submit = parse_tri_select_val(id);
+                    }
+                })
+                .build(k, layer);
+
+            let auto_apply_select = Select::options("ar-auto-apply-arrival", tri_opts())
+                .label("Auto-apply on arrival")
+                .appearance(SelectAppearance::Field)
+                .control_size(ControlSize::Regular)
+                .width(136.0)
+                .current(Some(tri_select_val(ed.auto_apply_on_arrival)))
+                .open_state(&s.ar_auto_apply_select, |st: &mut AppState| {
+                    &mut st.ar_auto_apply_select
+                })
+                .on_choose(|st: &mut AppState, id, _: &mut Tx| {
+                    if let Some(e) = st.apply_rule_editor.as_mut() {
+                        e.auto_apply_on_arrival = parse_tri_select_val(id);
+                    }
+                })
+                .build(k, layer);
+
+            let overrides_card = group_card(
+                k,
+                vec![
+                    setting_row(
+                        "Apply action",
+                        Some("Override the global Apply action"),
+                        action_seg,
+                        k,
+                    ),
+                    setting_row(
+                        "Default template",
+                        Some("Leave on Inherit to use your default plain-text template"),
+                        dt_select,
+                        k,
+                    ),
+                    setting_row(
+                        "Persona",
+                        Some("Leave on Inherit to use your global persona"),
+                        persona_select,
+                        k,
+                    ),
+                    setting_row(
+                        "System prompt",
+                        Some("Leave on Inherit to use your default prompt"),
+                        sys_select,
+                        k,
+                    ),
+                    setting_row(
+                        "Prompt template",
+                        Some("Leave on Inherit to use your default prompt template"),
+                        ptpl_select,
+                        k,
+                    ),
+                    setting_row(
+                        "Style examples",
+                        Some("Include or skip past proposals as style examples"),
+                        el().w(210.0).child(style_seg),
+                        k,
+                    ),
+                    setting_row(
+                        "Bid position",
+                        Some("Blank inherits your Estimates price position (0 to 100%)"),
+                        TextInput::new(&ed.price_position_pct)
+                            .label("Bid position")
+                            .placeholder("Inherit")
+                            .width(Some(96.0))
+                            .on_edit(|st: &mut AppState| {
+                                &mut st
+                                    .apply_rule_editor
+                                    .as_mut()
+                                    .expect("editor")
+                                    .price_position_pct
+                            })
+                            .build(k)
+                            .key("ar-price-pct"),
+                        k,
+                    ),
+                    setting_row(
+                        "Extra delivery days",
+                        Some("Blank inherits your Estimates buffer (0 to 90)"),
+                        TextInput::new(&ed.extra_days)
+                            .label("Extra delivery days")
+                            .placeholder("Inherit")
+                            .width(Some(96.0))
+                            .on_edit(|st: &mut AppState| {
+                                &mut st.apply_rule_editor.as_mut().expect("editor").extra_days
+                            })
+                            .build(k)
+                            .key("ar-extra-days"),
+                        k,
+                    ),
+                    setting_row(
+                        "Auto-submit",
+                        Some("Choose Inherit, Off, or On"),
+                        auto_sub_select,
+                        k,
+                    ),
+                    setting_row(
+                        "Auto-apply on arrival",
+                        Some("Choose Inherit, Off, or On"),
+                        auto_apply_select,
+                        k,
+                    ),
+                ],
+            );
+
+            col()
+                .key("ar-wizard-step-overrides")
+                .w_full()
+                .min_w(0.0)
+                .child(overrides_card)
+        }
+        _ => {
+            let preview_result = ed.to_apply_rule();
+            let (name_display, matches_text, overrides_text, sample_badge, status_badge) =
+                match preview_result {
+                    Ok(rule) => {
+                        let match_count = s
+                            .jobs
+                            .iter()
+                            .filter(|j| {
+                                let sc = s.apply_decisions.get(&j.id).and_then(|d| d.score);
+                                let ctx = ApplyRuleMatchContext::from_job(
+                                    &j.job,
+                                    sc,
+                                    &j.matched_profile_ids,
+                                );
+                                apply_rule_conditions_match(&rule, &ctx)
+                            })
+                            .count();
+                        let badge_lbl = if match_count == 1 {
+                            "1 sample job".to_string()
+                        } else {
+                            format!("{match_count} sample jobs")
+                        };
+                        (
+                            rule.name.clone(),
+                            summarize_conditions(&rule, s),
+                            summarize_overrides(&rule, s),
+                            Badge::new(badge_lbl)
+                                .variant(if match_count > 0 {
+                                    BadgeVariant::Success
+                                } else {
+                                    BadgeVariant::Subtle
+                                })
+                                .build(k)
+                                .key("ar-review-match-count"),
+                            Badge::new("Ready")
+                                .variant(BadgeVariant::Neutral)
+                                .build(k)
+                                .key("ar-review-ready-badge"),
+                        )
+                    }
+                    Err(ref err) => (
+                        ed.name.text.trim().to_string(),
+                        "Fix validation error before saving".to_string(),
+                        err.clone(),
+                        Badge::new("Invalid")
+                            .variant(BadgeVariant::Warning)
+                            .build(k)
+                            .key("ar-review-match-count"),
+                        Badge::new("Needs fix")
+                            .variant(BadgeVariant::Warning)
+                            .build(k)
+                            .key("ar-review-ready-badge"),
+                    ),
+                };
+
+            let name_desc = if ed.enabled {
+                format!("Starts enabled at priority #{rank_num}")
+            } else {
+                format!("Starts disabled at priority #{rank_num}")
+            };
+
+            let review_card = group_card(
+                k,
+                vec![
+                    setting_row(
+                        "Name",
+                        Some(&name_desc),
+                        text(if name_display.is_empty() {
+                            "Untitled rule".to_string()
+                        } else {
+                            name_display
+                        })
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
+                        k,
+                    ),
+                    setting_row("Matches", Some(&matches_text), sample_badge, k),
+                    setting_row("Overrides", Some(&overrides_text), status_badge, k),
+                ],
+            );
+
+            col()
+                .key("ar-wizard-step-review")
+                .w_full()
+                .min_w(0.0)
+                .child(review_card)
+        }
+    };
+
+    let mut form = col().w_full().min_w(0.0).gap(12.0).child(step_body);
 
     if let Some(ref err) = ed.error {
         form = form.child(
@@ -1916,41 +1868,77 @@ pub fn build_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(el().w_full().min_w(0.0).px(20.0).py(16.0).child(form))
-        .scroll_bar(k);
+        .child(
+            col()
+                .w_full()
+                .px(20.0)
+                .py(12.0)
+                .fill(k.c.layer_02)
+                .child(stepper),
+        )
+        .child(Divider::horizontal().build(k))
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(el().w_full().min_w(0.0).px(20.0).py(16.0).child(form))
+                .scroll_bar(k),
+        );
+
+    let step_note = format!("Step {} of 4", step + 1);
+    let primary_btn = if step < 3 {
+        Button::new("Next")
+            .variant(ButtonVariant::Contrast)
+            .on_press(|st: &mut AppState| {
+                if let Some(e) = st.apply_rule_editor.as_mut() {
+                    if e.wizard_step == 0 && e.name.text.trim().is_empty() {
+                        e.error = Some("Enter a rule name before continuing.".to_string());
+                        return;
+                    }
+                    e.error = None;
+                    e.wizard_step = (e.wizard_step + 1).min(3);
+                }
+            })
+            .build(k)
+            .key("ar-next-btn")
+    } else {
+        Button::new("Save rule")
+            .variant(ButtonVariant::Contrast)
+            .on_press(|st: &mut AppState| st.save_apply_rule_editor())
+            .build(k)
+            .key("ar-save-btn")
+    };
 
     let footer = row()
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(
-            text("Editing rules never changes existing drafts or Inbox Filters.")
-                .font(k.ty.small)
-                .color(k.c.text_faint),
-        )
+        .child(text(step_note).font(k.ty.small).color(k.c.text_faint))
         .child(spacer())
         .child(
-            Button::new("Cancel")
+            Button::new("Back")
                 .variant(ButtonVariant::Neutral)
-                .on_press(|st: &mut AppState| st.close_apply_rule_editor())
+                .disabled(step == 0)
+                .on_press(|st: &mut AppState| {
+                    if let Some(e) = st.apply_rule_editor.as_mut() {
+                        e.wizard_step = e.wizard_step.saturating_sub(1);
+                        e.error = None;
+                    }
+                })
                 .build(k)
-                .key("ar-cancel-btn"),
+                .key("ar-back-btn"),
         )
-        .child(
-            Button::new(if is_new { "Create rule" } else { "Save rule" })
-                .variant(ButtonVariant::Contrast)
-                .on_press(|st: &mut AppState| st.save_apply_rule_editor())
-                .build(k)
-                .key("ar-save-btn"),
-        );
+        .child(primary_btn);
 
     Dialog::new("apply-rule-editor", title)
         .open(true)
         .width(680.0)
-        .height(620.0)
+        .height(590.0)
         .body_padded(false)
         .on_close(|st: &mut AppState| st.close_apply_rule_editor())
         .child(scroll_body)
@@ -2035,7 +2023,7 @@ pub fn build_auto_apply_confirm_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El
                 .wrap(),
         )
         .child(
-            text("When matching new jobs arrive and Radar Companion is connected, Radar will automatically generate/prefill proposals in the background — and submit them irreversibly if guarded auto-submit is also enabled and every check passes. Marketplace ToS restrictions or account flags are possible. Enable per-platform and per-rule toggles narrowly (Khamsat stays locked until #48). Switching this off stops all queued runs immediately.")
+            text("When matching new jobs arrive and Radar Companion is connected, Radar will automatically generate and prefill proposals in the background — and submit them irreversibly if guarded auto-submit is also enabled and every check passes. Marketplace ToS restrictions or account flags are possible. Enable per-platform and per-rule toggles narrowly (Khamsat stays locked until #48). Switching this off stops all queued runs immediately.")
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .w_full()
@@ -2367,6 +2355,19 @@ impl AppState {
             Ok(r) => r,
             Err(err) => {
                 if let Some(e) = self.apply_rule_editor.as_mut() {
+                    let lower = err.to_ascii_lowercase();
+                    e.wizard_step = if lower.contains("name") {
+                        0
+                    } else if lower.contains("budget")
+                        || lower.contains("offers")
+                        || lower.contains("score")
+                    {
+                        1
+                    } else if lower.contains("price") || lower.contains("days") {
+                        2
+                    } else {
+                        3
+                    };
                     e.error = Some(err);
                 }
                 return;
@@ -2554,7 +2555,7 @@ impl AppState {
         self.apply_rules = vec![
             ApplyRule {
                 id: 1,
-                name: "High-budget Rust & Extensions".into(),
+                name: "High-budget Rust and Extensions".into(),
                 enabled: true,
                 sort_order: 0,
                 platforms: vec![Platform::Mostaql, Platform::Nafezly],

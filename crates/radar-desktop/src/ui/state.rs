@@ -412,52 +412,81 @@ impl PromptTemplateEditorState {
     }
 }
 
-/// Left-rail sections inside the modal Settings dialog (17 feature-focused tabs, zero `&` in labels).
+/// Single place to rename the `Score check` Settings tab (alternatives: `Grading`,
+/// `Evaluation`, `Second pass`, `Job rating`).
+pub const SCORE_CHECK_TAB_LABEL: &str = "Score check";
+
+/// Which log list is shown inside Settings -> Activity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActivityLogTab {
+    #[default]
+    ScoringDecisions,
+    AutomationLog,
+}
+
+/// Left-rail sections inside the modal Settings dialog (25 feature-focused tabs, zero `&` in labels).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
-    // Ungrouped (top)
+    // Top (ungrouped)
     General,
     Appearance,
     Inbox,
+    Tracked,
     Analytics,
     Notifications,
+    // Marketplaces
+    Platforms,
     // Models
     Providers,
     Bridge,
     Drafting,
     Estimates,
+    ScoreCheck,
     // Workflow
+    Profile,
     Scoring,
+    Guardrails,
     ApplyRules,
+    AutoSubmit,
+    AutoApply,
     Prefill,
     Applications,
-    // Monitoring
-    Sources,
+    // Connections
     Server,
     Network,
-    // Ungrouped (bottom)
+    // Footer (ungrouped)
+    Activity,
     Maintenance,
+    About,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 17] = [
+    pub const ALL: [SettingsTab; 25] = [
         SettingsTab::General,
         SettingsTab::Appearance,
         SettingsTab::Inbox,
+        SettingsTab::Tracked,
         SettingsTab::Analytics,
         SettingsTab::Notifications,
+        SettingsTab::Platforms,
         SettingsTab::Providers,
         SettingsTab::Bridge,
         SettingsTab::Drafting,
         SettingsTab::Estimates,
+        SettingsTab::ScoreCheck,
+        SettingsTab::Profile,
         SettingsTab::Scoring,
+        SettingsTab::Guardrails,
         SettingsTab::ApplyRules,
+        SettingsTab::AutoSubmit,
+        SettingsTab::AutoApply,
         SettingsTab::Prefill,
         SettingsTab::Applications,
-        SettingsTab::Sources,
         SettingsTab::Server,
         SettingsTab::Network,
+        SettingsTab::Activity,
         SettingsTab::Maintenance,
+        SettingsTab::About,
     ];
 
     pub fn label(self) -> &'static str {
@@ -465,20 +494,28 @@ impl SettingsTab {
             SettingsTab::General => "General",
             SettingsTab::Appearance => "Appearance",
             SettingsTab::Inbox => "Inbox",
+            SettingsTab::Tracked => "Tracked",
             SettingsTab::Analytics => "Analytics",
             SettingsTab::Notifications => "Notifications",
+            SettingsTab::Platforms => "Platforms",
             SettingsTab::Providers => "Providers",
             SettingsTab::Bridge => "Bridge",
             SettingsTab::Drafting => "Drafting",
             SettingsTab::Estimates => "Estimates",
+            SettingsTab::ScoreCheck => SCORE_CHECK_TAB_LABEL,
+            SettingsTab::Profile => "Profile",
             SettingsTab::Scoring => "Scoring",
+            SettingsTab::Guardrails => "Guardrails",
             SettingsTab::ApplyRules => "Apply Rules",
+            SettingsTab::AutoSubmit => "Auto-submit",
+            SettingsTab::AutoApply => "Auto-apply",
             SettingsTab::Prefill => "Prefill",
             SettingsTab::Applications => "Applications",
-            SettingsTab::Sources => "Sources",
             SettingsTab::Server => "Server",
             SettingsTab::Network => "Network",
+            SettingsTab::Activity => "Activity",
             SettingsTab::Maintenance => "Maintenance",
+            SettingsTab::About => "About",
         }
     }
 
@@ -493,55 +530,75 @@ impl SettingsTab {
         }
         let haystack = match self {
             SettingsTab::General => {
-                "general launch login autostart startup minimized tray preferred browser custom executable path"
+                "general launch login autostart startup minimized tray preferred browser custom executable path note autosave delay save"
             }
             SettingsTab::Appearance => {
-                "appearance theme auto light dark system preference zoom ui zoom scale dpi presets custom advanced note autosave debounce toast duration search result limit"
+                "appearance theme auto light dark system preference zoom ui zoom scale presets custom toast duration"
             }
             SettingsTab::Inbox => {
-                "inbox auto-read mark read selection deferred arrival banner buffer live incoming"
+                "inbox mark read auto-read open selection hold new jobs banner search result limit"
+            }
+            SettingsTab::Tracked => {
+                "tracked jobs limits warning threshold hard cap check schedule open closed poll interval manual check cooldown auto-stop idle max days"
             }
             SettingsTab::Analytics => {
-                "analytics timezone utc+2 utc cairo africa/cairo dst saved time range readout reset 7d 30d 90d"
+                "analytics timezone utc+2 utc cairo africa/cairo dst saved time range reset 7d 30d 90d"
             }
             SettingsTab::Notifications => {
-                "notifications platform alerts mute mostaql khamsat nafezly kafiil desktop quiet hours silent window cairo test delivery tracked health warning coverage gap os popup sound tray badge unread dot batch threshold summary click action browser url low quality tier"
+                "notifications desktop alerts quiet hours silent window cairo test delivery tracked job alerts scraper health warning missing listings coverage gap popup os sound tray badge unread dot group popups batch threshold summary clicking job popup browser url low band"
+            }
+            SettingsTab::Platforms => {
+                "platforms marketplaces mostaql khamsat nafezly kafiil enabled disabled health status copy health report listing source rss html fallback local ip desktop alerts auto-submit auto-apply bid quota available bids active projects manual override khamsat categories allowlist proposal sync page limit"
             }
             SettingsTab::Providers => {
-                "providers connections gemini api key system keyring custom base url test connection privacy confirmation reset advanced http timeout"
+                "providers gemini api key password storage keyring custom base url test connection data notice privacy confirmation reset http timeout request timeout"
             }
             SettingsTab::Bridge => {
-                "bridge connections browser bridge websocket port 8788 pairing copy rotate token reset origin companion extension chrome web store firefox add-ons release zip auto-click generate close cold-launched tab advanced prompt character cap"
+                "bridge browser extension websocket port 8788 pairing copy rotate token reset origin companion extension chrome web store firefox add-ons release zip send prompt automatically close temporary tab prompt length limit prompt character cap"
             }
             SettingsTab::Drafting => {
-                "drafting prompts proposal mode browser bridge gemini api target claude chatgpt model id thinking level temperature max output tokens include style examples past proposal examples count max style example characters prompt templates system prompts writing personas language tone experience portfolio restore defaults detect auto-detect connected accounts profile advanced linter minimum length"
+                "drafting prompts proposal runner browser bridge gemini api chat site claude chatgpt model id thinking level temperature max output tokens include past proposals style examples example text limit prompt templates system prompts writing personas language tone experience portfolio restore defaults auto-detect short draft warning linter minimum length"
             }
             SettingsTab::Estimates => {
-                "estimates offer estimation mode gemini decisions api gemini-decision-2 fallback chat model id thinking level temperature max output tokens browser bridge target claude chatgpt price position extra delivery days example bid preview"
+                "estimates offer estimation runner gemini decisions api gemini-decision-2 fallback model id thinking level temperature max output tokens browser bridge chat site claude chatgpt price position extra delivery days example bid preview"
+            }
+            SettingsTab::ScoreCheck => {
+                "score check extra model grading evaluation second pass job rating runner gemini decisions api gemini-decision-2 fallback browser bridge chat site claude chatgpt thinking level temperature max output tokens data notice"
+            }
+            SettingsTab::Profile => {
+                "profile job preferences available work minimum maximum budget delivery days target skills preferred languages excluded keywords auto-detect connected accounts khamsat categories"
             }
             SettingsTab::Scoring => {
-                "scoring pause automatic apply draft thresholds high mid low score bands weights client trust fit budget client screening hiring rate account age new clients missing stats budget workload limits open in-progress conversations offers safety limits daily action limit cairo cooldown minimum bids remaining maximum active projects job preferences skills languages excluded keywords khamsat platform quotas quota_stale_hours staleness decision history audit refinement mode gemini decisions api gemini-decision-2 fallback bridge target claude chatgpt thinking level temperature max output tokens detect auto-detect connected accounts profile"
+                "scoring rules decision cutoffs apply minimum draft minimum high mid low score bands weights client trust fit budget client screening hiring rate account age new clients missing stats budget workload limits open in-progress chats conversations offers"
+            }
+            SettingsTab::Guardrails => {
+                "guardrails pause job scoring draft regeneration prefill handoff auto-apply arrival global pause account limits enforce minimum bids keep max active projects daily action limit cairo cooldown mark quota outdated hours"
             }
             SettingsTab::ApplyRules => {
-                "apply rules default action prefill open composer ai generate ai prefill match conditions overrides priority order reorder template persona system prompt prompt template style examples price position extra days preview"
+                "apply rules default action prefill composer propose with ai match conditions overrides priority order reorder wizard template persona system prompt prompt template style examples price position extra days preview"
             }
+            SettingsTab::AutoSubmit => {
+                "auto-submit submit on apply click global mode off rules only default on minimum score risk"
+            }
+            SettingsTab::AutoApply => "auto-apply run on new job arrival quiet hours risk",
             SettingsTab::Prefill => {
-                "prefill templates static plain-text default template category detect auto-detect connected accounts profile"
+                "prefill templates plain-text default template category auto-detect"
             }
             SettingsTab::Applications => {
-                "applications connections proposal auto-sync toggle interval min post-prefill sync delay sec advanced mostaql bids max pages nafezly offers kafiil khamsat candidate requests"
-            }
-            SettingsTab::Sources => {
-                "sources marketplaces platforms mostaql khamsat nafezly kafiil enabled disabled health status copy health report advanced tracked warning cap active cap poll interval slow poll inactivity days max age manual check cooldown"
+                "applications proposal sync auto-sync check interval wait after prefill post-prefill delay"
             }
             SettingsTab::Server => {
-                "server monitoring mode remote radar local tailscale endpoint 12h cairo scrape window pause resume local residential ip scrapers updates update version channel release channel stable beta auto-check check for updates release notes restart download update server url advanced discovery poll interval coverage gap outage threshold min listings"
+                "server monitoring mode remote local tailscale address endpoint cairo schedule start end pause resume check interval silent poll warning missing jobs coverage gap"
             }
             SettingsTab::Network => {
-                "network headless browser fallback moli binary path timeout readiness process outbound proxy http https pac socks5 socks direct system custom bypass"
+                "network backup browser moli fallback binary path startup run timeout outbound proxy http https pac socks5 socks direct system custom bypass"
             }
+            SettingsTab::Activity => "activity logs scoring decisions automation log history audit",
             SettingsTab::Maintenance => {
-                "maintenance sqlite wal status auto vacuum system keyring credential keychain secret store settings transfer json export import desktop backup server backup automatic backup schedule daily weekly retention snapshot directory folder restore recovery quarantine corrupt cleanup window presets custom days automatic history prune tracked-event retention days job history cleanup"
+                "maintenance storage local database os password storage keyring credential keychain automatic backups schedule daily weekly backups keep retention backup folder choose restore quarantine run backup now export settings import settings cleanup cutoff auto cleanup tracked event history"
+            }
+            SettingsTab::About => {
+                "about app version updates check for updates release channel stable beta auto-check automatic update checks release notes restart download custom update server url privacy local-first license proprietary all rights reserved"
             }
         };
         haystack.contains(&q)
@@ -804,6 +861,9 @@ pub struct AppState {
     // Modals
     pub settings_open: bool,
     pub settings_tab: SettingsTab,
+    pub settings_platform_scope: Option<Platform>,
+    pub activity_log_tab: ActivityLogTab,
+    pub license_dialog_open: bool,
     pub settings_search_input: TextEdit,
     pub filter_form_open: bool,
     pub filter_form_step: usize,
@@ -1032,10 +1092,12 @@ pub struct AppState {
     pub tuning: TuningSettings,
     pub tuning_inputs: crate::ui::settings_advanced::TuningInputs,
     pub advanced_server_expanded: bool,
-    pub advanced_sources_expanded: bool,
+    pub advanced_general_expanded: bool,
+    pub advanced_inbox_expanded: bool,
+    pub advanced_platform_expanded: bool,
+    pub advanced_about_expanded: bool,
     pub advanced_providers_expanded: bool,
     pub advanced_bridge_expanded: bool,
-    pub advanced_applications_expanded: bool,
     pub advanced_drafting_expanded: bool,
     pub advanced_appearance_expanded: bool,
 
@@ -1087,6 +1149,8 @@ pub struct AppState {
     pub ar_persona_select: SelectState,
     pub ar_sys_prompt_select: SelectState,
     pub ar_prompt_tpl_select: SelectState,
+    pub ar_auto_submit_select: SelectState,
+    pub ar_auto_apply_select: SelectState,
     pub auto_submit_min_score_input: TextEdit,
     pub auto_submit_min_score_error: Option<String>,
     pub pending_auto_submit_mode_confirm: Option<radar_core::AutoSubmitMode>,
@@ -1113,7 +1177,6 @@ pub struct AppState {
     pub pol_draft_threshold_input: TextEdit,
     pub pol_high_threshold_input: TextEdit,
     pub pol_mid_threshold_input: TextEdit,
-    pub pol_low_threshold_input: TextEdit,
     pub pol_weight_client_trust_input: TextEdit,
     pub pol_weight_fit_input: TextEdit,
     pub pol_weight_budget_input: TextEdit,
@@ -1274,6 +1337,9 @@ impl AppState {
             synced_color_scheme: None,
             settings_open: false,
             settings_tab: SettingsTab::General,
+            settings_platform_scope: None,
+            activity_log_tab: ActivityLogTab::default(),
+            license_dialog_open: false,
             settings_search_input: TextEdit::new(""),
             filter_form_open: false,
             filter_form_step: 0,
@@ -1501,10 +1567,12 @@ impl AppState {
             tuning: TuningSettings::default(),
             tuning_inputs: crate::ui::settings_advanced::TuningInputs::default(),
             advanced_server_expanded: false,
-            advanced_sources_expanded: false,
+            advanced_general_expanded: false,
+            advanced_inbox_expanded: false,
+            advanced_platform_expanded: false,
+            advanced_about_expanded: false,
             advanced_providers_expanded: false,
             advanced_bridge_expanded: false,
-            advanced_applications_expanded: false,
             advanced_drafting_expanded: false,
             advanced_appearance_expanded: false,
             updater: None,
@@ -1548,6 +1616,8 @@ impl AppState {
             ar_persona_select: SelectState::default(),
             ar_sys_prompt_select: SelectState::default(),
             ar_prompt_tpl_select: SelectState::default(),
+            ar_auto_submit_select: SelectState::default(),
+            ar_auto_apply_select: SelectState::default(),
             auto_submit_min_score_input: TextEdit::new(""),
             auto_submit_min_score_error: None,
             pending_auto_submit_mode_confirm: None,
@@ -1587,7 +1657,6 @@ impl AppState {
             pol_draft_threshold_input: TextEdit::new(default_pol.draft_threshold.to_string()),
             pol_high_threshold_input: TextEdit::new(default_pol.high_score_threshold.to_string()),
             pol_mid_threshold_input: TextEdit::new(default_pol.mid_score_threshold.to_string()),
-            pol_low_threshold_input: TextEdit::new(default_pol.low_score_max().to_string()),
             pol_weight_client_trust_input: TextEdit::new(
                 default_pol.weight_client_trust.to_string(),
             ),
@@ -2074,7 +2143,7 @@ impl AppState {
                 },
                 radar_core::FreelancerPersona {
                     id: "22222222-2222-4222-8222-222222222222".into(),
-                    name: "Rust & Extensions".into(),
+                    name: "Rust and Extensions".into(),
                     experience: "Built production Rust CLI/API tools, SQLite FTS5 apps, and MV3 browser extensions.".into(),
                     portfolio: "https://github.com/MahmoudAhmed184/Radar".into(),
                     tone: "Concise, technical, and milestone-focused.".into(),
@@ -2345,7 +2414,7 @@ impl AppState {
         self.default_templates = vec![
             DefaultTemplate {
                 id: 1,
-                name: "Rust & Web Development".to_string(),
+                name: "Rust and Web Development".to_string(),
                 category: Some("برمجة، تطوير المواقع والتطبيقات".to_string()),
                 normalized_category: Some("programming_development".to_string()),
                 body: "مرحباً، قرأت تفاصيل المشروع بعناية ولدي خبرة عملية في بناء تطبيقات Rust وTypeScript وإضافات المتصفح مع دعم كامل للغة العربية وRTL.\n\nأستطيع البدء فوراً وتسليم نسخة أولية قابلة للاختبار مع توثيق واضح.".to_string(),
@@ -2751,6 +2820,7 @@ impl AppState {
     /// Returns `true` when any modal dialog or palette overlay is currently open.
     pub fn has_open_modal(&self) -> bool {
         self.settings_open
+            || self.license_dialog_open
             || self.filter_form_open
             || self.cmd_palette_open
             || self.composer.is_some()
@@ -2895,6 +2965,10 @@ impl AppState {
             return true;
         }
         if self.filter_menu_id.take().is_some() {
+            return true;
+        }
+        if self.license_dialog_open {
+            self.license_dialog_open = false;
             return true;
         }
         if self.settings_open {
@@ -6088,9 +6162,10 @@ impl AppState {
     }
 
     pub fn open_from_notification(&mut self, job_key: Option<&str>, view: Option<&str>) {
-        if matches!(view, Some("settings") | Some("sources")) {
+        if matches!(view, Some("settings") | Some("sources") | Some("platforms")) {
             self.settings_open = true;
-            self.settings_tab = SettingsTab::Sources;
+            self.settings_tab = SettingsTab::Platforms;
+            self.settings_platform_scope = None;
             return;
         }
         self.sidebar_view = SidebarView::Inbox;
@@ -6360,6 +6435,12 @@ impl AppState {
         self.close_filter_form_force();
         self.settings_tab = tab;
         self.settings_open = true;
+    }
+
+    pub fn open_platform_settings(&mut self, scope: Option<Platform>) {
+        self.settings_platform_scope = scope;
+        self.advanced_platform_expanded = false;
+        self.open_settings(SettingsTab::Platforms);
     }
 
     pub fn toggle_autostart(&mut self) {

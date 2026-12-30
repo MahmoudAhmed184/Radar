@@ -210,7 +210,7 @@ pub fn pane(s: &AppState, k: &Kit) -> El {
         .min_w(0.0)
         .gap(8.0)
         .child(section_header(
-            "Templates",
+            "Plain-text templates",
             Some(
                 row()
                     .gap(6.0)
@@ -223,7 +223,7 @@ pub fn pane(s: &AppState, k: &Kit) -> El {
                     .child(
                         Button::new("New template")
                             .icon(&ic::PLUS)
-                            .variant(ButtonVariant::Neutral)
+                            .variant(ButtonVariant::Contrast)
                             .control_size(ControlSize::Small)
                             .on_press(|st: &mut AppState| st.open_new_default_template_editor())
                             .build(k)
@@ -249,9 +249,7 @@ pub(crate) fn bid_defaults_section(s: &AppState, k: &Kit) -> El {
         vec![
             setting_row(
                 "Price position",
-                Some(
-                    "Where the prefilled USD bid lands between the job's minimum and maximum budget (0–100%).",
-                ),
+                Some("Where bids land between min and max budget (0 to 100%)."),
                 row()
                     .gap(8.0)
                     .center_y()
@@ -280,9 +278,7 @@ pub(crate) fn bid_defaults_section(s: &AppState, k: &Kit) -> El {
             ),
             setting_row(
                 "Extra delivery days",
-                Some(
-                    "Buffer days added to the parsed project duration on non-recurring jobs (0–90).",
-                ),
+                Some("Buffer days added to fixed-scope timelines (0 to 90)."),
                 row()
                     .gap(8.0)
                     .center_y()
@@ -1392,7 +1388,7 @@ pub fn build_persona_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                             .control(
                                 TextInput::new(&ed.name)
                                     .label("Persona name")
-                                    .placeholder("e.g. Rust & Extensions")
+                                    .placeholder("e.g. Rust and Extensions")
                                     .width(None)
                                     .on_edit(|st: &mut AppState| {
                                         &mut st

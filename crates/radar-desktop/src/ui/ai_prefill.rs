@@ -234,7 +234,7 @@ impl AppState {
                 self.ai_prefill_in_flight.remove(&job_id);
                 push_ai_prefill_failure_toast(
                     self,
-                    "AI Generate & Prefill failed: async runtime unavailable.".to_string(),
+                    "Propose with AI failed: async runtime unavailable.".to_string(),
                     job_id,
                     None,
                     None,

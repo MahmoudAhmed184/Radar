@@ -1157,7 +1157,7 @@ pub async fn run_ai_prefill_pipeline(
                 tracing::warn!(
                     job_id,
                     error = %err,
-                    "AI offer estimation failed during AI Generate & Prefill; keeping deterministic numbers"
+                    "Offer estimation failed during Propose with AI; keeping formula numbers"
                 );
             }
         }
@@ -1166,7 +1166,7 @@ pub async fn run_ai_prefill_pipeline(
     let proposal_text = match text_result {
         Ok(txt) if !txt.trim().is_empty() => txt,
         Ok(_) => {
-            let reason = "AI Generate & Prefill failed: generated proposal was empty.".to_string();
+            let reason = "Propose with AI failed: generated proposal was empty.".to_string();
             let auto_submit_audit = abort_audit(
                 "Generated proposal was empty",
                 "empty_body",
@@ -1185,7 +1185,7 @@ pub async fn run_ai_prefill_pipeline(
             return outcome;
         }
         Err(err) => {
-            let reason = format!("AI Generate & Prefill failed: {err}");
+            let reason = format!("Propose with AI failed: {err}");
             let auto_submit_audit = abort_audit(&reason, "generation_failed", Vec::new());
             let outcome = AiPrefillPipelineOutcome::GenerationFailed {
                 reason,

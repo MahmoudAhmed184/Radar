@@ -84,6 +84,41 @@ pub static ARROW_DOWN: Icon = Icon {
     body: r#"<g transform="rotate(180 8 8)"><path d="M8 12.5V3.5M11.5 7L8 3.5L4.5 7" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/></g>"#,
 };
 
+/// Crisp 16×16 gauge icon for Settings -> Score check (no star or sparkle iconography).
+pub static GAUGE: Icon = Icon {
+    name: "gauge",
+    view: 16.0,
+    body: r#"<path d="M2.5 11.5a5.5 5.5 0 0 1 11 0" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" fill="none"/><path d="M8 11.5l2.8-3.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><circle cx="8" cy="11.5" r="1.1" fill="currentColor"/>"#,
+};
+
+/// Crisp 16×16 user icon for Settings -> Profile.
+pub static USER: Icon = Icon {
+    name: "user",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="5.5" r="2.3" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M3.2 13a4.8 4.8 0 0 1 9.6 0" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" fill="none"/>"#,
+};
+
+/// Crisp 16×16 concentric target icon for Settings -> Scoring.
+pub static TARGET: Icon = Icon {
+    name: "target",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="5.2" stroke="currentColor" stroke-width="1.3" fill="none"/><circle cx="8" cy="8" r="2" stroke="currentColor" stroke-width="1.3" fill="none"/>"#,
+};
+
+/// Crisp 16×16 bolt icon for Settings -> Auto-submit.
+pub static BOLT: Icon = Icon {
+    name: "bolt",
+    view: 16.0,
+    body: r#"<path d="M8.8 2L4 9h3.8L7.2 14 12 7H8.2L8.8 2z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Crisp 16×16 clock icon for Settings -> Activity.
+pub static CLOCK: Icon = Icon {
+    name: "clock",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M8 4.8V8l2.2 1.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
 /// Shared tab pill button with an optional trailing monospace count/quota badge,
 /// used consistently across **Applications**, **Inbox**, **Tracked**, and **Analytics**.
 pub fn tab_pill<S: 'static>(

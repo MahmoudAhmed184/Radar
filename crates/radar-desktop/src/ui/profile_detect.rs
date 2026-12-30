@@ -520,7 +520,7 @@ impl AppState {
             .collect();
         if platforms.is_empty() {
             self.push_toast(
-                "Enable at least one marketplace in Settings → Sources.",
+                "Enable at least one marketplace in Settings -> Platforms.",
                 None,
             );
             return;

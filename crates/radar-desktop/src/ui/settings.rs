@@ -3,16 +3,18 @@ use crate::engine::ServerConnectionState;
 use crate::ui::inbox::format_relative_time;
 use crate::ui::state::{AppState, SettingsTab};
 use crate::ui::theme::{
-    danger_color, health_dot_color, pill_kit, platform_status_indicator, platform_tile, status_dot,
-    success_color, theme_mode_to_color_scheme, warning_color,
+    BOLT, CLOCK, GAUGE, TARGET, TRACK, USER, danger_color, health_dot_color, pill_kit,
+    platform_status_indicator, status_dot, success_color, theme_mode_to_color_scheme,
+    warning_color,
 };
 use crate::updater::{CURRENT_APP_VERSION, UpdateUiStatus, format_update_bytes};
+use chrono::{DateTime, Utc};
 use radar_core::{
     AnalyticsTimeRange, AnalyticsTimezone, BackupCadence, BrowserFallbackStatus,
     HISTORY_CLEANUP_PRESETS, HealthStatus, HistoryAutoPruneSchedule, ListingSourceMode,
     MOLI_INSTALL_CMD_WINDOWS, MonitoringMode, NotificationClickAction, Platform, PlatformHealth,
     ProxyMode, SettingsImportMode, ThemeMode, UI_ZOOM_PRESETS, UpdateChannel,
-    is_within_cairo_window,
+    is_within_cairo_window, rolling_30d_bid_usage,
 };
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
@@ -21,6 +23,8 @@ use rune_kit::{
     SelectAppearance, SelectOption, Switch, TextInput,
 };
 use rune_theme_opencode::icons as ic;
+
+const RADAR_LICENSE_TEXT: &str = include_str!("../../../../LICENSE");
 
 pub(crate) fn group_card(k: &Kit, rows: Vec<El>) -> El {
     let mut card = col()
@@ -269,36 +273,42 @@ fn tab_icon(tab: SettingsTab) -> &'static rune::Icon {
         SettingsTab::General => &ic::SETTINGS_GEAR,
         SettingsTab::Appearance => &ic::APPEARANCE,
         SettingsTab::Inbox => &ic::BULLET_LIST,
+        SettingsTab::Tracked => &TRACK,
         SettingsTab::Analytics => &ic::WINDOW_ANALYTICS,
         SettingsTab::Notifications => &ic::NOTIFICATIONS,
+        SettingsTab::Platforms => &ic::GLOBE,
         SettingsTab::Providers => &ic::PROVIDERS,
         SettingsTab::Bridge => &ic::LINK,
         SettingsTab::Drafting => &ic::EDIT,
         SettingsTab::Estimates => &ic::SLIDERS,
-        SettingsTab::Scoring => &ic::STATUS,
+        SettingsTab::ScoreCheck => &GAUGE,
+        SettingsTab::Profile => &USER,
+        SettingsTab::Scoring => &TARGET,
+        SettingsTab::Guardrails => &ic::SHIELD,
         SettingsTab::ApplyRules => &ic::CHECKLIST,
+        SettingsTab::AutoSubmit => &BOLT,
+        SettingsTab::AutoApply => &ic::REFRESH,
         SettingsTab::Prefill => &ic::FILE_DOCUMENT,
         SettingsTab::Applications => &ic::OUTLINE_LIST_CHANGELOG,
-        SettingsTab::Sources => &ic::GLOBE,
         SettingsTab::Server => &ic::SERVER,
         SettingsTab::Network => &ic::OUTLINE_GLOBE,
+        SettingsTab::Activity => &CLOCK,
         SettingsTab::Maintenance => &ic::ARCHIVE,
+        SettingsTab::About => &ic::INFO,
     }
 }
 
 fn general_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let autostart_desc = match s.autostart_status {
         AutostartStatus::Enabled(backend) => format!(
-            "Start minimized to the system tray when you sign in ({})",
+            "Open Radar in the tray when you sign in ({})",
             backend.display_label()
         ),
         AutostartStatus::RequiresApproval(backend) => format!(
             "Registered in {} — enable Radar in your system startup settings",
             backend.display_label()
         ),
-        AutostartStatus::Disabled => {
-            "Start minimized to the system tray when you sign in".to_string()
-        }
+        AutostartStatus::Disabled => "Open Radar in the tray when you sign in".to_string(),
     };
     let autostart_switch = Switch::new(s.autostart_status.is_enabled())
         .key("settings-autostart-toggle")
@@ -310,7 +320,7 @@ fn general_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 
     let start_min_switch = Switch::new(s.start_minimized)
         .key("settings-start-minimized-toggle")
-        .label("Start minimized to tray")
+        .label("Start minimized")
         .hide_label()
         .on_toggle(|st: &mut AppState| st.toggle_start_minimized())
         .build(k);
@@ -335,7 +345,7 @@ fn general_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .label("Preferred browser")
         .appearance(SelectAppearance::Field)
         .control_size(ControlSize::Regular)
-        .width(152.0)
+        .width(180.0)
         .current(Some(current_browser_opt))
         .open_state(&s.preferred_browser_select, |st: &mut AppState| {
             &mut st.preferred_browser_select
@@ -350,62 +360,79 @@ fn general_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             other => st.set_preferred_browser(other),
         })
         .build(k, layer);
-    let browser_controls = row()
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
-        .center_y()
-        .flex_wrap()
-        .child(browser_select)
-        .child(
-            TextInput::new(&s.preferred_browser_custom_input)
-                .label("Custom browser executable or path")
-                .placeholder("Custom path")
-                .width(Some(160.0))
-                .on_edit(|st: &mut AppState| &mut st.preferred_browser_custom_input)
-                .on_submit(|st: &mut AppState, _| st.save_custom_preferred_browser())
-                .build(k)
-                .key("settings-preferred-browser-input"),
-        )
-        .child(
-            Button::new("Save")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Regular)
-                .on_press(|st: &mut AppState| st.save_custom_preferred_browser())
-                .build(k)
-                .key("settings-preferred-browser-save-btn"),
-        );
+
+    let mut browser_rows = vec![setting_row(
+        "Preferred browser",
+        Some("Browser Radar opens for companion tabs"),
+        browser_select,
+        k,
+    )];
+    if current_browser_opt == "custom" || !s.preferred_browser_custom_input.text.trim().is_empty() {
+        browser_rows.push(setting_row(
+            "Custom browser path",
+            Some("Program name or full path to the browser executable"),
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    TextInput::new(&s.preferred_browser_custom_input)
+                        .label("Custom browser executable or path")
+                        .placeholder("Custom path")
+                        .width(Some(180.0))
+                        .on_edit(|st: &mut AppState| &mut st.preferred_browser_custom_input)
+                        .on_submit(|st: &mut AppState, _| st.save_custom_preferred_browser())
+                        .build(k)
+                        .key("settings-preferred-browser-input"),
+                )
+                .child(
+                    Button::new("Save")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|st: &mut AppState| st.save_custom_preferred_browser())
+                        .build(k)
+                        .key("settings-preferred-browser-save-btn"),
+                ),
+            k,
+        ));
+    }
 
     col()
         .w_full()
         .min_w(0.0)
-        .gap(12.0)
-        .child(section_header("Startup and browser", None, k))
-        .child(group_card(
-            k,
-            vec![
-                setting_row(
-                    "Launch at login",
-                    Some(&autostart_desc),
-                    autostart_switch,
+        .gap(18.0)
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(section_header("Startup", None, k))
+                .child(group_card(
                     k,
-                ),
-                setting_row(
-                    "Start minimized",
-                    Some("Launch directly to the system tray on startup (applies on next launch)"),
-                    start_min_switch,
-                    k,
-                ),
-                stacked_setting_row(
-                    "Preferred browser",
-                    Some(
-                        "Overrides the default browser probe order when cold-launching Radar Companion (machine-local)",
-                    ),
-                    browser_controls,
-                    k,
-                ),
-            ],
-        ))
+                    vec![
+                        setting_row(
+                            "Launch at login",
+                            Some(&autostart_desc),
+                            autostart_switch,
+                            k,
+                        ),
+                        setting_row(
+                            "Start minimized",
+                            Some("Hide the main window on launch and stay in the tray"),
+                            start_min_switch,
+                            k,
+                        ),
+                    ],
+                )),
+        )
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(section_header("Browser", None, k))
+                .child(group_card(k, browser_rows)),
+        )
+        .child(crate::ui::settings_advanced::general_advanced_section(s, k))
 }
 
 fn appearance_pane(s: &AppState, k: &Kit) -> El {
@@ -446,37 +473,30 @@ fn appearance_pane(s: &AppState, k: &Kit) -> El {
         }
     })
     .build(theme_pill_k);
-    let zoom_controls = col().w_full().min_w(0.0).gap(8.0).child(zoom_seg).child(
-        row()
-            .gap(8.0)
-            .center_y()
-            .child(
-                text("Custom")
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
-                    .single_line(),
-            )
-            .child(
-                TextInput::new(&s.ui_zoom_input)
-                    .label("Custom UI zoom")
-                    .placeholder("1.25")
-                    .width(Some(72.0))
-                    .invalid(s.ui_zoom_error.is_some())
-                    .on_edit(|st: &mut AppState| &mut st.ui_zoom_input)
-                    .on_change(|st: &mut AppState, _| st.ui_zoom_error = None)
-                    .on_submit(|st: &mut AppState, _| st.save_ui_zoom_input())
-                    .build(k)
-                    .key("settings-ui-zoom-input"),
-            )
-            .child(
-                Button::new("Apply")
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Regular)
-                    .on_press(|st: &mut AppState| st.save_ui_zoom_input())
-                    .build(k)
-                    .key("settings-ui-zoom-save-btn"),
-            ),
-    );
+
+    let custom_zoom_controls = row()
+        .gap(6.0)
+        .center_y()
+        .child(
+            TextInput::new(&s.ui_zoom_input)
+                .label("Custom UI zoom")
+                .placeholder("1.25")
+                .width(Some(72.0))
+                .invalid(s.ui_zoom_error.is_some())
+                .on_edit(|st: &mut AppState| &mut st.ui_zoom_input)
+                .on_change(|st: &mut AppState, _| st.ui_zoom_error = None)
+                .on_submit(|st: &mut AppState, _| st.save_ui_zoom_input())
+                .build(k)
+                .key("settings-ui-zoom-input"),
+        )
+        .child(
+            Button::new("Apply")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
+                .on_press(|st: &mut AppState| st.save_ui_zoom_input())
+                .build(k)
+                .key("settings-ui-zoom-save-btn"),
+        );
 
     col()
         .w_full()
@@ -488,18 +508,24 @@ fn appearance_pane(s: &AppState, k: &Kit) -> El {
             vec![
                 setting_row(
                     "Theme",
-                    Some("Defaults to Auto following system preference"),
+                    Some("Auto follows your computer light or dark mode"),
                     theme_seg,
                     k,
                 ),
-                stacked_setting_row(
+                setting_row(
                     "UI zoom",
+                    Some("Adjust text and control size (default 1.25×)"),
+                    zoom_seg,
+                    k,
+                ),
+                setting_row(
+                    "Custom zoom",
                     Some(
                         s.ui_zoom_error
                             .as_deref()
-                            .unwrap_or("Scale interface from 0.75× to 2.00× (default 1.25×, live)"),
+                            .unwrap_or("Set any scale between 0.75× and 2.00×"),
                     ),
-                    zoom_controls,
+                    custom_zoom_controls,
                     k,
                 ),
             ],
@@ -512,14 +538,14 @@ fn appearance_pane(s: &AppState, k: &Kit) -> El {
 fn inbox_pane(s: &AppState, k: &Kit) -> El {
     let auto_read_switch = Switch::new(s.inbox_auto_mark_read)
         .key("settings-inbox-auto-read-toggle")
-        .label("Mark jobs read on selection")
+        .label("Mark read on open")
         .hide_label()
         .on_toggle(|st: &mut AppState| st.toggle_inbox_auto_mark_read())
         .build(k);
 
     let deferred_banner_switch = Switch::new(s.inbox_show_deferred_banner)
         .key("settings-inbox-deferred-banner-toggle")
-        .label("Show deferred arrival banner")
+        .label("Hold new jobs in a banner")
         .hide_label()
         .on_toggle(|st: &mut AppState| st.toggle_inbox_show_deferred_banner())
         .build(k);
@@ -528,222 +554,95 @@ fn inbox_pane(s: &AppState, k: &Kit) -> El {
         .w_full()
         .min_w(0.0)
         .gap(12.0)
-        .child(section_header("Reading behavior", None, k))
+        .child(section_header("Reading", None, k))
         .child(group_card(
             k,
             vec![
                 setting_row(
-                    "Auto-read on selection",
-                    Some("Mark unread Inbox jobs as read immediately when clicked or selected"),
+                    "Mark read on open",
+                    Some("Mark a job as read when you select it"),
                     auto_read_switch,
                     k,
                 ),
                 setting_row(
-                    "Deferred arrival banner",
-                    Some(
-                        "Buffer live incoming jobs behind the banner while scrolling, editing, or viewing modals",
-                    ),
+                    "Hold new jobs in a banner",
+                    Some("Keep your place while reading or typing until you load new jobs"),
                     deferred_banner_switch,
                     k,
                 ),
             ],
         ))
+        .child(crate::ui::settings_advanced::inbox_advanced_section(s, k))
 }
 
 fn analytics_pane(s: &AppState, k: &Kit) -> El {
     let theme_pill_k = pill_kit(k, 28.0, 14.0);
-    let tz_seg = SegmentedControl::new(
-        &["UTC+2 (fixed)", "Africa/Cairo (DST)"],
-        Some(s.analytics_timezone.index()),
-    )
-    .key("settings-analytics-tz-seg")
-    .label("Analytics timezone")
-    .segment_key(0, "analytics-tz-utc2")
-    .segment_key(1, "analytics-tz-cairo")
-    .fit()
-    .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
-        st.set_analytics_timezone(AnalyticsTimezone::from_index(i));
-    })
-    .build(theme_pill_k);
+    let tz_seg = SegmentedControl::new(&["UTC+2", "Cairo DST"], Some(s.analytics_timezone.index()))
+        .key("settings-analytics-tz-seg")
+        .label("Analytics timezone")
+        .segment_key(0, "analytics-tz-utc2")
+        .segment_key(1, "analytics-tz-cairo")
+        .fit()
+        .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
+            st.set_analytics_timezone(AnalyticsTimezone::from_index(i));
+        })
+        .build(theme_pill_k);
 
     let range_label = match s.analytics.time_range {
         AnalyticsTimeRange::Days7 => "Last 7 days",
-        AnalyticsTimeRange::Days30 => "Last 30 days (default)",
+        AnalyticsTimeRange::Days30 => "Last 30 days",
         AnalyticsTimeRange::Days90 => "Last 90 days",
         AnalyticsTimeRange::All => "All time",
     };
     let is_default_range = s.analytics.time_range == AnalyticsTimeRange::Days30;
-    let range_trailing = row()
-        .gap(8.0)
-        .center_y()
-        .child(
-            Badge::new(range_label)
-                .variant(BadgeVariant::Neutral)
-                .build(k)
-                .key("settings-analytics-range-badge"),
-        )
-        .child(
-            Button::new("Reset to 30 days")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .disabled(is_default_range)
-                .on_press(|st: &mut AppState| {
-                    st.set_analytics_time_range(AnalyticsTimeRange::Days30);
-                })
-                .build(k)
-                .key("settings-analytics-range-reset-btn"),
-        );
 
     col()
         .w_full()
         .min_w(0.0)
         .gap(12.0)
-        .child(section_header("Charts and history", None, k))
+        .child(section_header(
+            "Charts",
+            Some(
+                Button::new("Reset range")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .disabled(is_default_range)
+                    .on_press(|st: &mut AppState| {
+                        st.set_analytics_time_range(AnalyticsTimeRange::Days30);
+                    })
+                    .build(k)
+                    .key("settings-analytics-range-reset-btn"),
+            ),
+            k,
+        ))
         .child(group_card(
             k,
             vec![
                 setting_row(
                     "Timezone",
-                    Some("Fixed UTC+2 keeps daily buckets uniform; Africa/Cairo follows Egypt DST"),
+                    Some("Fixed UTC+2 keeps daily totals even; Cairo follows DST"),
                     tz_seg,
                     k,
                 ),
                 setting_row(
                     "Saved time range",
-                    Some(
-                        "Remembered across launches and synced when you switch windows in Analytics",
-                    ),
-                    range_trailing,
+                    Some("Matches the range selected in Analytics"),
+                    Badge::new(range_label)
+                        .variant(BadgeVariant::Neutral)
+                        .build(k)
+                        .key("settings-analytics-range-badge"),
                     k,
                 ),
             ],
         ))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn platform_switch_row(
-    row_key: String,
-    plat: Platform,
-    desc: &str,
-    enabled: bool,
-    checked: bool,
-    switch_key: &'static str,
-    switch_label: String,
-    k: &Kit,
-    on_toggle: impl Fn(&mut AppState) + 'static,
-) -> El {
-    row()
-        .key(row_key)
-        .w_full()
-        .min_w(0.0)
-        .px(16.0)
-        .py(12.0)
-        .gap(16.0)
-        .center_y()
-        .opacity(if enabled { 1.0 } else { 0.55 })
-        .child(
-            row()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(12.0)
-                .center_y()
-                .child(platform_tile(plat, 18.0, k))
-                .child(
-                    col()
-                        .gap(2.0)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(
-                            text(plat.display_name())
-                                .font(k.ty.ui_medium)
-                                .color(if enabled {
-                                    k.c.text_base
-                                } else {
-                                    k.c.text_muted
-                                })
-                                .single_line(),
-                        )
-                        .child(text(desc).font(k.ty.small).color(k.c.text_faint).truncate()),
-                ),
-        )
-        .child(
-            Switch::new(checked)
-                .key(switch_key)
-                .label(switch_label)
-                .hide_label()
-                .disabled(!enabled)
-                .on_toggle(on_toggle)
-                .build(k),
-        )
-}
-
 fn notifications_pane(s: &AppState, k: &Kit) -> El {
-    let platform_alert_rows: Vec<El> = Platform::ALL
-        .into_iter()
-        .map(|plat| {
-            let platform_enabled = s.is_platform_enabled(plat);
-            let alerts_muted = s.is_platform_alerts_muted(plat);
-            let alerts_toggle_key = match plat {
-                Platform::Mostaql => "src-alerts-mostaql",
-                Platform::Khamsat => "src-alerts-khamsat",
-                Platform::Nafezly => "src-alerts-nafezly",
-                Platform::Kafiil => "src-alerts-kafiil",
-            };
-            let desc = if !platform_enabled {
-                "Platform disabled in Sources"
-            } else if alerts_muted {
-                "Alerts muted"
-            } else {
-                "Alerts active"
-            };
-            platform_switch_row(
-                format!("notif-alert-row-{}", plat.as_str()),
-                plat,
-                desc,
-                platform_enabled,
-                !alerts_muted,
-                alerts_toggle_key,
-                format!("{} alerts", plat.display_name()),
-                k,
-                move |st: &mut AppState| st.toggle_platform_alerts_muted(plat),
-            )
-        })
-        .collect();
-
-    let window_controls = row()
-        .gap(6.0)
-        .center_y()
-        .child(time_input(
-            "quiet-start",
-            "Quiet Hours Start",
-            &s.quiet_start_input,
-            k,
-            |st| &mut st.quiet_start_input,
-            |st, _| st.save_quiet_hours(),
-        ))
-        .child(text("–").font(k.ty.ui).color(k.c.text_faint))
-        .child(time_input(
-            "quiet-end",
-            "Quiet Hours End",
-            &s.quiet_end_input,
-            k,
-            |st| &mut st.quiet_end_input,
-            |st, _| st.save_quiet_hours(),
-        ))
-        .child(
-            Button::new("Save")
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Regular)
-                .on_press(|st: &mut AppState| st.save_quiet_hours())
-                .build(k)
-                .key("quiet-save"),
-        );
-
     let sending_test = s.test_notification_sending;
     let mut test_btn_builder = Button::new(if sending_test {
         "Sending…"
     } else {
-        "Send test notification"
+        "Send test"
     })
     .variant(ButtonVariant::Neutral)
     .control_size(ControlSize::Regular)
@@ -756,12 +655,9 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
 
     let muted_count = s.muted_enabled_platforms_count();
     let desktop_alerts_desc = match muted_count {
-        0 => "OS popups for new jobs (or matched jobs when filters are active)".to_string(),
-        1 => "OS popups for new jobs (or matched jobs when filters are active) · 1 platform muted"
-            .to_string(),
-        n => format!(
-            "OS popups for new jobs (or matched jobs when filters are active) · {n} platforms muted"
-        ),
+        0 => "Turn individual sites on or off inside Platforms".to_string(),
+        1 => "Turn individual sites on or off inside Platforms · 1 site muted".to_string(),
+        n => format!("Turn individual sites on or off inside Platforms · {n} sites muted"),
     };
 
     let batch_threshold_invalid = s.notification_batch_threshold_error.is_some();
@@ -770,7 +666,7 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
         .center_y()
         .child(
             TextInput::new(&s.notification_batch_threshold_input)
-                .label("Batch summary threshold")
+                .label("Group popups after")
                 .placeholder("4")
                 .width(Some(60.0))
                 .invalid(batch_threshold_invalid)
@@ -791,15 +687,15 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
     let batch_threshold_desc = s
         .notification_batch_threshold_error
         .as_deref()
-        .unwrap_or("Group into one summary popup at or above this count (2–50)");
+        .unwrap_or("Combine new jobs into one popup when at least this many arrive (2 to 50)");
 
     let click_pill_k = pill_kit(k, 28.0, 12.0);
     let click_action_seg = SegmentedControl::new(
-        &["Open Radar", "Open job URL"],
+        &["Open Radar", "Job URL"],
         Some(s.notification_prefs.default_click_action.index()),
     )
     .key("notif-click-action-seg")
-    .label("Default notification click action")
+    .label("Clicking a job popup")
     .segment_key(0, "notif-click-open-window")
     .segment_key(1, "notif-click-open-url")
     .fit()
@@ -811,21 +707,24 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
     col()
         .w_full()
         .min_w(0.0)
-        .gap(20.0)
+        .gap(18.0)
         .child(
             col()
                 .w_full()
                 .min_w(0.0)
-                .gap(12.0)
-                .child(section_header("Platform alerts", None, k))
-                .child(group_card(k, platform_alert_rows)),
-        )
-        .child(
-            col()
-                .w_full()
-                .min_w(0.0)
-                .gap(12.0)
-                .child(section_header("Delivery", None, k))
+                .gap(8.0)
+                .child(section_header(
+                    "Delivery",
+                    Some(
+                        Button::new("Platforms")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .on_press(|st: &mut AppState| st.open_platform_settings(None))
+                            .build(k)
+                            .key("notif-open-platforms-btn"),
+                    ),
+                    k,
+                ))
                 .child(group_card(
                     k,
                     vec![
@@ -841,8 +740,8 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
                             k,
                         ),
                         setting_row(
-                            "Quiet hours (Cairo time)",
-                            Some("Mute popups overnight; never replay"),
+                            "Quiet hours",
+                            Some("Silence popups overnight in Cairo time without replaying them"),
                             Switch::new(s.quiet_hours.enabled)
                                 .key("quiet-toggle")
                                 .label("Quiet hours enabled")
@@ -854,10 +753,57 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
                                 .build(k),
                             k,
                         ),
-                        setting_row("Silent window", None, window_controls, k),
+                        setting_row(
+                            "Quiet hours start",
+                            Some("Time overnight silence begins (Cairo)"),
+                            row()
+                                .gap(6.0)
+                                .center_y()
+                                .child(time_input(
+                                    "quiet-start",
+                                    "Quiet hours start",
+                                    &s.quiet_start_input,
+                                    k,
+                                    |st| &mut st.quiet_start_input,
+                                    |st, _| st.save_quiet_hours(),
+                                ))
+                                .child(
+                                    Button::new("Save")
+                                        .variant(ButtonVariant::Neutral)
+                                        .control_size(ControlSize::Regular)
+                                        .on_press(|st: &mut AppState| st.save_quiet_hours())
+                                        .build(k)
+                                        .key("quiet-save"),
+                                ),
+                            k,
+                        ),
+                        setting_row(
+                            "Quiet hours end",
+                            Some("Time overnight silence ends (Cairo)"),
+                            row()
+                                .gap(6.0)
+                                .center_y()
+                                .child(time_input(
+                                    "quiet-end",
+                                    "Quiet hours end",
+                                    &s.quiet_end_input,
+                                    k,
+                                    |st| &mut st.quiet_end_input,
+                                    |st, _| st.save_quiet_hours(),
+                                ))
+                                .child(
+                                    Button::new("Save")
+                                        .variant(ButtonVariant::Neutral)
+                                        .control_size(ControlSize::Regular)
+                                        .on_press(|st: &mut AppState| st.save_quiet_hours())
+                                        .build(k)
+                                        .key("quiet-end-save"),
+                                ),
+                            k,
+                        ),
                         setting_row(
                             "Test delivery",
-                            Some("Bypasses pause, quiet hours, and filter profiles"),
+                            Some("Show a sample popup right now"),
                             test_btn,
                             k,
                         ),
@@ -868,14 +814,14 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
             col()
                 .w_full()
                 .min_w(0.0)
-                .gap(12.0)
+                .gap(8.0)
                 .child(section_header("Alert types", None, k))
                 .child(group_card(
                     k,
                     vec![
                         setting_row(
                             "Tracked job alerts",
-                            Some("OS popups for high-signal updates on tracked projects"),
+                            Some("Popups when a tracked job changes"),
                             Switch::new(s.notification_prefs.tracked_alerts_enabled)
                                 .key("notif-tracked-alerts-toggle")
                                 .label("Tracked job alerts")
@@ -890,7 +836,7 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
                         ),
                         setting_row(
                             "Scraper health warnings",
-                            Some("OS popups when a platform blocks or fails repeatedly"),
+                            Some("Popups when a site blocks or fails repeatedly"),
                             Switch::new(s.notification_prefs.health_warnings_enabled)
                                 .key("notif-health-warnings-toggle")
                                 .label("Scraper health warnings")
@@ -904,11 +850,11 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
                             k,
                         ),
                         setting_row(
-                            "Coverage-gap OS alerts",
-                            Some("Also send an OS popup for scrape outages (in addition to in-app toast)"),
+                            "Missing listings popup",
+                            Some("Show an OS popup when a site seems to miss new jobs"),
                             Switch::new(s.notification_prefs.coverage_gap_os_alerts)
                                 .key("notif-coverage-gap-os-toggle")
-                                .label("Coverage-gap OS alerts")
+                                .label("Missing listings popup")
                                 .hide_label()
                                 .on_toggle(|st: &mut AppState| {
                                     st.notification_prefs.coverage_gap_os_alerts =
@@ -919,11 +865,11 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
                             k,
                         ),
                         setting_row(
-                            "Mute Low quality job alerts",
-                            Some("Still save Low-tier jobs to Inbox without firing desktop popups"),
+                            "Mute Low-band jobs",
+                            Some("Save Low-band jobs quietly without popping up"),
                             Switch::new(s.notification_prefs.mute_low_quality_alerts)
                                 .key("notif-mute-low-quality-toggle")
-                                .label("Mute Low quality job alerts")
+                                .label("Mute Low-band jobs")
                                 .hide_label()
                                 .on_toggle(|st: &mut AppState| {
                                     st.notification_prefs.mute_low_quality_alerts =
@@ -940,17 +886,17 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
             col()
                 .w_full()
                 .min_w(0.0)
-                .gap(12.0)
+                .gap(8.0)
                 .child(section_header("Behavior", None, k))
                 .child(group_card(
                     k,
                     vec![
                         setting_row(
-                            "Notification sound",
-                            Some("Play system sound with OS notifications"),
+                            "Sound",
+                            Some("Play system sound with OS popups"),
                             Switch::new(s.notification_prefs.sound_enabled)
                                 .key("notif-sound-toggle")
-                                .label("Notification sound")
+                                .label("Sound")
                                 .hide_label()
                                 .on_toggle(|st: &mut AppState| {
                                     st.notification_prefs.sound_enabled =
@@ -962,7 +908,7 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
                         ),
                         setting_row(
                             "Tray unread badge",
-                            Some("Show unread count and indicator dot on the system tray icon"),
+                            Some("Show unread count on the tray icon"),
                             Switch::new(s.notification_prefs.tray_unread_badge_enabled)
                                 .key("notif-tray-badge-toggle")
                                 .label("Tray unread badge")
@@ -976,14 +922,14 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
                             k,
                         ),
                         setting_row(
-                            "Batch summary threshold",
+                            "Group popups after",
                             Some(batch_threshold_desc),
                             batch_threshold_controls,
                             k,
                         ),
                         setting_row(
-                            "Default click action",
-                            Some("Action when clicking a job notification body"),
+                            "Clicking a job popup",
+                            Some("Choose whether clicking opens Radar or the job page"),
                             click_action_seg,
                             k,
                         ),
@@ -1026,33 +972,22 @@ fn server_pane(s: &AppState, k: &Kit) -> El {
             stack = stack.child(local_mode_section(s, k).key("local-mode-section"));
         }
     }
-    stack
-        .child(crate::ui::settings_advanced::server_advanced_section(s, k))
-        .child(updates_section(s, k).key("updates-section"))
+    stack.child(crate::ui::settings_advanced::server_advanced_section(s, k))
 }
 
-fn updates_section(s: &AppState, k: &Kit) -> El {
+fn about_pane(s: &AppState, k: &Kit) -> El {
     let channel_pill_k = pill_kit(k, 28.0, 12.0);
     let busy = s.update_status.is_busy();
     let disabled_updates = matches!(s.update_status, UpdateUiStatus::Disabled { .. });
 
     let status_summary = s.update_status.summary_line(CURRENT_APP_VERSION);
-    let status_color = match &s.update_status {
-        UpdateUiStatus::Ready { .. } | UpdateUiStatus::UpToDate => success_color(k),
-        UpdateUiStatus::Error { .. } => danger_color(k),
-        UpdateUiStatus::Downloading { .. }
-        | UpdateUiStatus::DownloadRequired { .. }
-        | UpdateUiStatus::AwaitingQuit { .. }
-        | UpdateUiStatus::Installing { .. } => warning_color(k),
-        _ => k.c.text_faint,
-    };
 
     let check_label = if matches!(s.update_status, UpdateUiStatus::Checking) {
         "Checking…"
     } else {
-        "Check for updates"
+        "Check now"
     };
-    let mut action_btns = row().gap(8.0).center_y().child(
+    let mut check_controls = row().gap(8.0).center_y().child(
         Button::new(check_label)
             .icon(&ic::REFRESH)
             .variant(ButtonVariant::Neutral)
@@ -1065,7 +1000,7 @@ fn updates_section(s: &AppState, k: &Kit) -> El {
 
     match &s.update_status {
         UpdateUiStatus::Ready { .. } => {
-            action_btns = action_btns.child(
+            check_controls = check_controls.child(
                 Button::new("Restart to update")
                     .variant(ButtonVariant::Contrast)
                     .control_size(ControlSize::Regular)
@@ -1075,7 +1010,7 @@ fn updates_section(s: &AppState, k: &Kit) -> El {
             );
         }
         UpdateUiStatus::DownloadRequired { .. } => {
-            action_btns = action_btns.child(
+            check_controls = check_controls.child(
                 Button::new("Download update")
                     .variant(ButtonVariant::Contrast)
                     .control_size(ControlSize::Regular)
@@ -1087,47 +1022,25 @@ fn updates_section(s: &AppState, k: &Kit) -> El {
         _ => {}
     }
 
-    let status_row = row()
-        .key("updates-status-row")
-        .w_full()
-        .min_w(0.0)
-        .px(16.0)
-        .py(14.0)
-        .gap(16.0)
-        .center_y()
-        .child(
-            col()
-                .gap(3.0)
-                .grow(1.0)
-                .min_w(0.0)
-                .child(
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            text("Application version")
-                                .font(k.ty.ui_medium)
-                                .color(k.c.text_base),
-                        )
-                        .child(
-                            Badge::new(format!("v{CURRENT_APP_VERSION}"))
-                                .variant(BadgeVariant::Subtle)
-                                .mono()
-                                .build(k)
-                                .key("updates-current-version-badge"),
-                        ),
-                )
-                .child(
-                    text(status_summary)
-                        .font(k.ty.small)
-                        .color(status_color)
-                        .wrap()
-                        .key("updates-status-text"),
-                ),
+    let mut app_rows: Vec<El> = vec![
+        setting_row(
+            "Version",
+            Some(&status_summary),
+            Badge::new(format!("v{CURRENT_APP_VERSION}"))
+                .variant(BadgeVariant::Subtle)
+                .mono()
+                .build(k)
+                .key("updates-current-version-badge"),
+            k,
         )
-        .child(action_btns);
-
-    let mut card_rows: Vec<El> = vec![status_row];
+        .key("updates-status-row"),
+        setting_row(
+            "Check for updates",
+            Some("Look for a newer version of Radar now"),
+            check_controls,
+            k,
+        ),
+    ];
 
     if let UpdateUiStatus::Downloading {
         version,
@@ -1147,7 +1060,7 @@ fn updates_section(s: &AppState, k: &Kit) -> El {
             step.to_string()
         };
         let step_label = match *step {
-            "patching" => format!("Applying binary delta for v{version}"),
+            "patching" => format!("Applying update for v{version}"),
             "unpacking" => format!("Unpacking v{version}"),
             "verifying" => format!("Verifying v{version}"),
             _ => format!("Downloading v{version}"),
@@ -1159,7 +1072,7 @@ fn updates_section(s: &AppState, k: &Kit) -> El {
             .height(6.0)
             .build(k)
             .key("updates-progress-bar");
-        card_rows.push(
+        app_rows.push(
             col()
                 .key("updates-progress-row")
                 .w_full()
@@ -1194,7 +1107,7 @@ fn updates_section(s: &AppState, k: &Kit) -> El {
                     .min_w(0.0)
                     .wrap(),
             );
-        card_rows.push(
+        app_rows.push(
             col()
                 .key("updates-release-notes-row")
                 .w_full()
@@ -1216,10 +1129,10 @@ fn updates_section(s: &AppState, k: &Kit) -> El {
         })
         .build(channel_pill_k);
 
-    card_rows.push(
+    app_rows.push(
         setting_row(
             "Release channel",
-            Some("Stable tracks vetted releases; Beta receives pre-release builds early"),
+            Some("Stable for regular releases; Beta to try changes early"),
             channel_seg,
             k,
         )
@@ -1228,17 +1141,15 @@ fn updates_section(s: &AppState, k: &Kit) -> El {
 
     let autocheck_switch = Switch::new(s.update_auto_check)
         .key("updates-autocheck-toggle")
-        .label("Automatically check for updates")
+        .label("Automatic update checks")
         .hide_label()
         .on_toggle(|st: &mut AppState| st.toggle_update_auto_check())
         .build(k);
 
-    card_rows.push(
+    app_rows.push(
         setting_row(
             "Automatic update checks",
-            Some(
-                "Check in the background off the UI thread and verify Ed25519 signatures before staging",
-            ),
+            Some("Check quietly in the background and verify signed updates"),
             autocheck_switch,
             k,
         )
@@ -1246,84 +1157,138 @@ fn updates_section(s: &AppState, k: &Kit) -> El {
     );
 
     let url_desc = s.update_server_url_error.as_deref().unwrap_or(
-        "Optional https:// update server URL override. Leave blank to use the default service and GitHub Releases fallback. Excluded from Settings Export.",
+        "Optional HTTPS update server address. Blank uses the default service. Excluded from settings export.",
     );
-    let mut url_controls = row()
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
-        .center_y()
-        .flex_wrap()
-        .child(
-            TextInput::new(&s.update_server_url_input)
-                .label("Custom update server URL")
-                .placeholder("https://updates.radar.dev")
-                .width(Some(240.0))
-                .invalid(s.update_server_url_error.is_some())
-                .on_edit(|st: &mut AppState| &mut st.update_server_url_input)
-                .on_change(|st: &mut AppState, _| st.update_server_url_error = None)
-                .on_submit(|st: &mut AppState, _| st.save_update_server_url())
-                .build(k)
-                .key("updates-server-url-input"),
-        )
-        .child(
-            Button::new("Save")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Regular)
-                .on_press(|st: &mut AppState| st.save_update_server_url())
-                .build(k)
-                .key("updates-server-url-save-btn"),
-        );
-    if !s.update_server_url.is_empty() || !s.update_server_url_input.text.trim().is_empty() {
-        url_controls = url_controls.child(
-            Button::new("Clear")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Regular)
-                .on_press(|st: &mut AppState| st.clear_update_server_url())
-                .build(k)
-                .key("updates-server-url-clear-btn"),
-        );
-    }
+    let adv_url_row = setting_row(
+        "Custom update server URL",
+        Some(url_desc),
+        TextInput::new(&s.update_server_url_input)
+            .label("Custom update server URL")
+            .placeholder("https://updates.radar.dev")
+            .width(Some(240.0))
+            .invalid(s.update_server_url_error.is_some())
+            .on_edit(|st: &mut AppState| &mut st.update_server_url_input)
+            .on_change(|st: &mut AppState, _| st.update_server_url_error = None)
+            .on_submit(|st: &mut AppState, _| st.save_update_server_url())
+            .build(k)
+            .key("updates-server-url-input"),
+        k,
+    )
+    .key("updates-row-server-url");
 
-    card_rows.push(
-        col()
-            .key("updates-row-server-url")
-            .w_full()
-            .min_w(0.0)
-            .px(16.0)
-            .py(14.0)
-            .gap(10.0)
-            .child(
-                col()
-                    .gap(2.0)
-                    .w_full()
-                    .min_w(0.0)
-                    .child(
-                        text("Custom update server URL")
-                            .font(k.ty.ui_medium)
-                            .color(k.c.text_base),
-                    )
-                    .child(
-                        text(url_desc)
-                            .font(k.ty.small)
-                            .color(if s.update_server_url_error.is_some() {
-                                danger_color(k)
-                            } else {
-                                k.c.text_faint
-                            })
-                            .wrap(),
-                    ),
-            )
-            .child(url_controls),
+    let customized = !s.update_server_url.trim().is_empty();
+    let adv_summary = if customized {
+        "Custom update server URL active".to_string()
+    } else {
+        "Custom update server URL override".to_string()
+    };
+    let adv_rows = if s.advanced_about_expanded {
+        vec![adv_url_row]
+    } else {
+        Vec::new()
+    };
+    let adv_section = crate::ui::settings_advanced::collapsible_advanced_section(
+        "adv-about-toggle",
+        "adv-about-body",
+        "updates-server-url-clear-btn",
+        "updates-server-url-save-btn",
+        adv_summary,
+        s.advanced_about_expanded,
+        customized,
+        s.update_server_url_error.as_deref(),
+        k,
+        |st: &mut AppState| st.advanced_about_expanded = !st.advanced_about_expanded,
+        |st: &mut AppState| st.clear_update_server_url(),
+        |st: &mut AppState| st.save_update_server_url(),
+        adv_rows,
+    );
+
+    let legal_card = group_card(
+        k,
+        vec![
+            setting_row(
+                "Privacy",
+                Some("Data stays on your computer; Gemini requests need your confirmation"),
+                Badge::new("Local-first")
+                    .variant(BadgeVariant::Success)
+                    .build(k)
+                    .key("about-privacy-badge"),
+                k,
+            ),
+            setting_row(
+                "License",
+                Some("Proprietary — All Rights Reserved"),
+                Button::new("View license")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(|st: &mut AppState| st.license_dialog_open = true)
+                    .build(k)
+                    .key("about-view-license-btn"),
+                k,
+            ),
+        ],
     );
 
     col()
         .w_full()
         .min_w(0.0)
-        .gap(8.0)
-        .pt(8.0)
-        .child(section_header("Updates", None, k).key("updates-section-header"))
-        .child(group_card(k, card_rows).key("updates-card"))
+        .gap(18.0)
+        .child(
+            col()
+                .key("updates-section")
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(section_header("App", None, k).key("updates-section-header"))
+                .child(group_card(k, app_rows).key("updates-card")),
+        )
+        .child(adv_section)
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(section_header("Legal", None, k))
+                .child(legal_card),
+        )
+}
+
+/// Modal dialog showing Radar's embedded proprietary license text.
+pub fn build_license_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    if !s.license_dialog_open {
+        return;
+    }
+    let body = col()
+        .key("license-dialog-body")
+        .w_full()
+        .max_h(420.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            text(RADAR_LICENSE_TEXT)
+                .font(k.ty.small.mono())
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap(),
+        )
+        .scroll_bar(k);
+    let footer = row().w_full().gap(8.0).child(spacer()).child(
+        Button::new("Close")
+            .variant(ButtonVariant::Contrast)
+            .on_press(|st: &mut AppState| st.license_dialog_open = false)
+            .build(k)
+            .key("license-dialog-close-btn"),
+    );
+    Dialog::new("license-dialog", "Proprietary License")
+        .open(true)
+        .width(560.0)
+        .fit()
+        .body_padded(true)
+        .on_close(|st: &mut AppState| st.license_dialog_open = false)
+        .child(body)
+        .footer(footer)
+        .build(k, layer);
 }
 
 fn network_pane(s: &AppState, k: &Kit) -> El {
@@ -1398,146 +1363,104 @@ fn radar_server_section(s: &AppState, k: &Kit) -> El {
         );
     }
 
-    let schedule_controls = row()
-        .gap(6.0)
-        .center_y()
-        .child(time_input(
-            "server-start",
-            "Window start (Cairo time)",
-            &s.server_start_input,
-            k,
-            |st| &mut st.server_start_input,
-            |st, _| st.save_server_schedule(),
-        ))
-        .child(text("–").font(k.ty.ui).color(k.c.text_faint))
-        .child(time_input(
-            "server-end",
-            "Window end (Cairo time)",
-            &s.server_end_input,
-            k,
-            |st| &mut st.server_end_input,
-            |st, _| st.save_server_schedule(),
-        ))
-        .child(
-            Button::new("Update")
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Regular)
-                .on_press(|st: &mut AppState| st.save_server_schedule())
-                .build(k)
-                .key("server-schedule-save"),
-        );
-
     let stack = col().w_full().gap(12.0);
 
-    let local_ip_rows: Vec<El> = Platform::ALL
-        .into_iter()
-        .map(|plat| {
-            let platform_enabled = s.is_platform_enabled(plat);
-            let (_, local_on) = s.platform_health_record(plat);
-            let local_toggle_key = match plat {
-                Platform::Mostaql => "fb-mostaql",
-                Platform::Khamsat => "fb-khamsat",
-                Platform::Nafezly => "fb-nafezly",
-                Platform::Kafiil => "fb-kafiil",
-            };
-            let desc = if !platform_enabled {
-                "Platform disabled in Sources"
-            } else if local_on {
-                "Scraping via local residential IP"
-            } else {
-                "Using Remote"
-            };
-            platform_switch_row(
-                format!("server-local-ip-row-{}", plat.as_str()),
-                plat,
-                desc,
-                platform_enabled,
-                local_on,
-                local_toggle_key,
-                format!("{} local IP fallback", plat.display_name()),
+    stack.child(group_card(
+        k,
+        vec![
+            setting_row("Server address", Some(&url_desc), url_controls, k),
+            setting_row(
+                "Server scraping",
+                Some(if server_paused {
+                    "Scraping is currently paused"
+                } else {
+                    "Pause or resume checking sites on the server"
+                }),
+                Button::new(if server_paused {
+                    "Resume server"
+                } else {
+                    "Pause server"
+                })
+                .variant(if server_paused {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Neutral
+                })
+                .control_size(ControlSize::Regular)
+                .on_press(|st: &mut AppState| st.toggle_server_pause())
+                .build(k)
+                .key("server-pause-toggle"),
                 k,
-                move |st: &mut AppState| st.toggle_local_scraper(plat),
-            )
-        })
-        .collect();
-
-    stack
-        .child(group_card(
-            k,
-            vec![
-                setting_row("Tailscale endpoint", Some(&url_desc), url_controls, k),
-                setting_row(
-                    "Remote scraping",
-                    Some(if server_paused {
-                        "Scraping is currently paused"
-                    } else {
-                        "Pause all server polling"
-                    }),
-                    Button::new(if server_paused {
-                        "Resume server"
-                    } else {
-                        "Pause server"
-                    })
-                    .variant(if server_paused {
-                        ButtonVariant::Contrast
-                    } else {
-                        ButtonVariant::Neutral
-                    })
-                    .control_size(ControlSize::Regular)
-                    .on_press(|st: &mut AppState| st.toggle_server_pause())
+            ),
+            setting_row(
+                "Schedule start (Cairo)",
+                Some("Daily time checking starts"),
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(time_input(
+                        "server-start",
+                        "Schedule start (Cairo)",
+                        &s.server_start_input,
+                        k,
+                        |st| &mut st.server_start_input,
+                        |st, _| st.save_server_schedule(),
+                    ))
+                    .child(
+                        Button::new("Save")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Regular)
+                            .on_press(|st: &mut AppState| st.save_server_schedule())
+                            .build(k)
+                            .key("server-schedule-save"),
+                    ),
+                k,
+            ),
+            setting_row(
+                "Schedule end (Cairo)",
+                Some("Daily time checking stops"),
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(time_input(
+                        "server-end",
+                        "Schedule end (Cairo)",
+                        &s.server_end_input,
+                        k,
+                        |st| &mut st.server_end_input,
+                        |st, _| st.save_server_schedule(),
+                    ))
+                    .child(
+                        Button::new("Save")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Regular)
+                            .on_press(|st: &mut AppState| st.save_server_schedule())
+                            .build(k)
+                            .key("server-schedule-end-save"),
+                    ),
+                k,
+            ),
+            setting_row(
+                "Local IP fallback",
+                Some("Choose which sites check from this computer inside Platforms"),
+                Button::new("Open Platforms")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(|st: &mut AppState| st.open_platform_settings(None))
                     .build(k)
-                    .key("server-pause-toggle"),
-                    k,
-                ),
-                setting_row("12h Cairo time window", None, schedule_controls, k),
-            ],
-        ))
-        .child(
-            col()
-                .w_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .pt(8.0)
-                .child(section_header("Local residential IP", None, k))
-                .child(group_card(k, local_ip_rows)),
-        )
+                    .key("server-open-platforms-btn"),
+                k,
+            ),
+        ],
+    ))
 }
 
 fn local_mode_section(s: &AppState, k: &Kit) -> El {
-    let window_controls = row()
-        .gap(6.0)
-        .center_y()
-        .child(time_input(
-            "local-start",
-            "Local window start (Cairo time)",
-            &s.local_start_input,
-            k,
-            |st| &mut st.local_start_input,
-            |st, _| st.save_local_window(),
-        ))
-        .child(text("–").font(k.ty.ui).color(k.c.text_faint))
-        .child(time_input(
-            "local-end",
-            "Local window end (Cairo time)",
-            &s.local_end_input,
-            k,
-            |st| &mut st.local_end_input,
-            |st, _| st.save_local_window(),
-        ))
-        .child(
-            Button::new("Save")
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Regular)
-                .on_press(|st: &mut AppState| st.save_local_window())
-                .build(k)
-                .key("local-window-save"),
-        );
-
     let local_mode_desc = if s.local_paused {
         "Paused — no local marketplace requests will run".to_string()
     } else {
         format!(
-            "Polling directly from this computer ({}–{}s jittered)",
+            "Polling directly from this computer ({} to {}s jittered)",
             s.tuning.server.discovery_poll_min_secs, s.tuning.server.discovery_poll_max_secs
         )
     };
@@ -1564,9 +1487,51 @@ fn local_mode_section(s: &AppState, k: &Kit) -> El {
                 k,
             ),
             setting_row(
-                "Cairo time window",
-                Some("00:00–00:00 spans all 24 hours"),
-                window_controls,
+                "Schedule start (Cairo)",
+                Some("Daily time local checks start (00:00 to 00:00 runs all day)"),
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(time_input(
+                        "local-start",
+                        "Local schedule start (Cairo)",
+                        &s.local_start_input,
+                        k,
+                        |st| &mut st.local_start_input,
+                        |st, _| st.save_local_window(),
+                    ))
+                    .child(
+                        Button::new("Save")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Regular)
+                            .on_press(|st: &mut AppState| st.save_local_window())
+                            .build(k)
+                            .key("local-window-save"),
+                    ),
+                k,
+            ),
+            setting_row(
+                "Schedule end (Cairo)",
+                Some("Daily time local checks stop"),
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(time_input(
+                        "local-end",
+                        "Local schedule end (Cairo)",
+                        &s.local_end_input,
+                        k,
+                        |st| &mut st.local_end_input,
+                        |st, _| st.save_local_window(),
+                    ))
+                    .child(
+                        Button::new("Save")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Regular)
+                            .on_press(|st: &mut AppState| st.save_local_window())
+                            .build(k)
+                            .key("local-window-end-save"),
+                    ),
                 k,
             ),
         ],
@@ -1612,17 +1577,17 @@ fn browser_fallback_card(s: &AppState, k: &Kit) -> El {
     });
 
     let enable_desc = if enabled_overridden {
-        "Used when AWS WAF challenges appear · Overridden by RADAR_BROWSER_FALLBACK"
+        "Use moli when a site blocks normal requests · Overridden by RADAR_BROWSER_FALLBACK"
     } else {
-        "Used automatically when AWS WAF challenges appear"
+        "Use moli when a site blocks normal requests"
     };
     card_rows.push(
         setting_row(
-            "Enable moli fallback",
+            "Use moli fallback",
             Some(enable_desc),
             Switch::new(effective_enabled)
                 .key("moli-enabled-toggle")
-                .label("Enable headless browser fallback")
+                .label("Use moli fallback")
                 .hide_label()
                 .disabled(enabled_overridden)
                 .on_toggle(|st: &mut AppState| st.toggle_moli_enabled())
@@ -1694,51 +1659,73 @@ fn browser_fallback_card(s: &AppState, k: &Kit) -> El {
     );
 
     let timeout_invalid = s.moli_timeout_error.is_some();
-    let timeout_controls = row()
-        .gap(6.0)
-        .center_y()
-        .child(text("Ready").font(k.ty.small).color(k.c.text_faint))
-        .child(
-            TextInput::new(&s.moli_readiness_timeout_input)
-                .label("Readiness timeout in seconds")
-                .placeholder("30")
-                .width(Some(54.0))
-                .invalid(timeout_invalid)
-                .on_edit(|st: &mut AppState| &mut st.moli_readiness_timeout_input)
-                .on_change(|st: &mut AppState, _| st.moli_timeout_error = None)
-                .on_submit(|st: &mut AppState, _| st.save_moli_settings())
-                .build(k)
-                .key("moli-readiness-timeout-input"),
-        )
-        .child(text("Process").font(k.ty.small).color(k.c.text_faint))
-        .child(
-            TextInput::new(&s.moli_process_timeout_input)
-                .label("Process timeout in seconds")
-                .placeholder("40")
-                .width(Some(54.0))
-                .invalid(timeout_invalid)
-                .on_edit(|st: &mut AppState| &mut st.moli_process_timeout_input)
-                .on_change(|st: &mut AppState, _| st.moli_timeout_error = None)
-                .on_submit(|st: &mut AppState, _| st.save_moli_settings())
-                .build(k)
-                .key("moli-process-timeout-input"),
-        )
-        .child(
-            Button::new("Save")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Regular)
-                .on_press(|st: &mut AppState| st.save_moli_settings())
-                .build(k)
-                .key("moli-timeouts-save-btn"),
-        );
     card_rows.push(
         setting_row(
-            "Timeouts",
-            Some("Readiness wait and process kill limit (1–300s)"),
-            timeout_controls,
+            "Startup timeout",
+            Some(
+                s.moli_timeout_error
+                    .as_deref()
+                    .unwrap_or("Seconds to wait for moli to start (1 to 300)"),
+            ),
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    TextInput::new(&s.moli_readiness_timeout_input)
+                        .label("Startup timeout in seconds")
+                        .placeholder("30")
+                        .width(Some(64.0))
+                        .invalid(timeout_invalid)
+                        .on_edit(|st: &mut AppState| &mut st.moli_readiness_timeout_input)
+                        .on_change(|st: &mut AppState, _| st.moli_timeout_error = None)
+                        .on_submit(|st: &mut AppState, _| st.save_moli_settings())
+                        .build(k)
+                        .key("moli-readiness-timeout-input"),
+                )
+                .child(text("sec").font(k.ty.small).color(k.c.text_faint))
+                .child(
+                    Button::new("Save")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|st: &mut AppState| st.save_moli_settings())
+                        .build(k)
+                        .key("moli-timeouts-save-btn"),
+                ),
             k,
         )
-        .key("moli-row-timeouts"),
+        .key("moli-row-readiness-timeout"),
+    );
+    card_rows.push(
+        setting_row(
+            "Run timeout",
+            Some("Seconds before stopping a stuck check (1 to 300)"),
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    TextInput::new(&s.moli_process_timeout_input)
+                        .label("Run timeout in seconds")
+                        .placeholder("40")
+                        .width(Some(64.0))
+                        .invalid(timeout_invalid)
+                        .on_edit(|st: &mut AppState| &mut st.moli_process_timeout_input)
+                        .on_change(|st: &mut AppState, _| st.moli_timeout_error = None)
+                        .on_submit(|st: &mut AppState, _| st.save_moli_settings())
+                        .build(k)
+                        .key("moli-process-timeout-input"),
+                )
+                .child(text("sec").font(k.ty.small).color(k.c.text_faint))
+                .child(
+                    Button::new("Save")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|st: &mut AppState| st.save_moli_settings())
+                        .build(k)
+                        .key("moli-process-timeout-save-btn"),
+                ),
+            k,
+        )
+        .key("moli-row-process-timeout"),
     );
 
     if matches!(
@@ -1837,7 +1824,7 @@ fn browser_fallback_card(s: &AppState, k: &Kit) -> El {
         .min_w(0.0)
         .gap(8.0)
         .pt(8.0)
-        .child(section_header("Headless browser fallback", None, k).key("moli-section-header"));
+        .child(section_header("Backup browser", None, k).key("moli-section-header"));
     if let Some(banner) = override_banner {
         section = section.child(banner);
     }
@@ -1931,87 +1918,97 @@ fn proxy_settings_card(s: &AppState, k: &Kit) -> El {
                 .child(url_controls),
         );
 
-        let auth_desc = if s.proxy_credentials_configured {
-            "Credentials stored in system keyring (slot proxy-auth) — excluded from SQLite, logs, and exports"
+        let user_desc = if s.proxy_credentials_configured {
+            "Stored in your OS password storage"
         } else {
-            "Optional username and password stored only in system keyring"
+            "Optional proxy username"
         };
-        let mut auth_controls = row()
-            .gap(6.0)
-            .center_y()
-            .child(
-                TextInput::new(&s.proxy_username_input)
-                    .label("Proxy username")
-                    .placeholder("Username")
-                    .width(Some(136.0))
-                    .on_edit(|st: &mut AppState| &mut st.proxy_username_input)
-                    .on_submit(|st: &mut AppState, _| st.save_proxy_credentials())
-                    .build(k)
-                    .key("proxy-username-input"),
+        card_rows.push(
+            setting_row(
+                "Proxy username",
+                Some(user_desc),
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        TextInput::new(&s.proxy_username_input)
+                            .label("Proxy username")
+                            .placeholder("Username")
+                            .width(Some(160.0))
+                            .on_edit(|st: &mut AppState| &mut st.proxy_username_input)
+                            .on_submit(|st: &mut AppState, _| st.save_proxy_credentials())
+                            .build(k)
+                            .key("proxy-username-input"),
+                    )
+                    .child(
+                        Button::new("Save")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Regular)
+                            .on_press(|st: &mut AppState| st.save_proxy_credentials())
+                            .build(k)
+                            .key("proxy-auth-save-btn"),
+                    ),
+                k,
             )
-            .child(
-                TextInput::new(&s.proxy_password_input)
-                    .label("Proxy password")
-                    .placeholder(if s.proxy_credentials_configured {
-                        "Replace password"
-                    } else {
-                        "Password"
-                    })
-                    .width(Some(156.0))
-                    .on_edit(|st: &mut AppState| &mut st.proxy_password_input)
-                    .on_submit(|st: &mut AppState, _| st.save_proxy_credentials())
-                    .build(k)
-                    .key("proxy-password-input"),
-            )
-            .child(
-                Button::new(if s.proxy_credentials_configured {
-                    "Replace"
+            .key("proxy-row-username"),
+        );
+        card_rows.push(
+            setting_row(
+                "Proxy password",
+                Some(if s.proxy_credentials_configured {
+                    "Replace the password stored in your OS password storage"
                 } else {
-                    "Save"
-                })
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Regular)
-                .on_press(|st: &mut AppState| st.save_proxy_credentials())
-                .build(k)
-                .key("proxy-auth-save-btn"),
-            );
+                    "Optional proxy password stored only in your OS password storage"
+                }),
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        TextInput::new(&s.proxy_password_input)
+                            .label("Proxy password")
+                            .placeholder(if s.proxy_credentials_configured {
+                                "Replace password"
+                            } else {
+                                "Password"
+                            })
+                            .width(Some(160.0))
+                            .on_edit(|st: &mut AppState| &mut st.proxy_password_input)
+                            .on_submit(|st: &mut AppState, _| st.save_proxy_credentials())
+                            .build(k)
+                            .key("proxy-password-input"),
+                    )
+                    .child(
+                        Button::new(if s.proxy_credentials_configured {
+                            "Replace"
+                        } else {
+                            "Save"
+                        })
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|st: &mut AppState| st.save_proxy_credentials())
+                        .build(k)
+                        .key("proxy-password-save-btn"),
+                    ),
+                k,
+            )
+            .key("proxy-row-password"),
+        );
         if s.proxy_credentials_configured {
-            auth_controls = auth_controls.child(
-                Button::new("Clear")
-                    .variant(ButtonVariant::Danger)
-                    .control_size(ControlSize::Regular)
-                    .on_press(|st: &mut AppState| st.delete_proxy_credentials())
-                    .build(k)
-                    .key("proxy-auth-clear-btn"),
+            card_rows.push(
+                setting_row(
+                    "Saved proxy login",
+                    Some("Remove saved proxy username and password from your OS password storage"),
+                    Button::new("Clear")
+                        .variant(ButtonVariant::Danger)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|st: &mut AppState| st.delete_proxy_credentials())
+                        .build(k)
+                        .key("proxy-auth-clear-btn"),
+                    k,
+                )
+                .key("proxy-row-auth-clear"),
             );
         }
-        card_rows.push(
-            col()
-                .key("proxy-row-auth")
-                .w_full()
-                .min_w(0.0)
-                .px(16.0)
-                .py(14.0)
-                .gap(10.0)
-                .child(
-                    col()
-                        .gap(2.0)
-                        .w_full()
-                        .min_w(0.0)
-                        .child(
-                            text("Proxy authentication")
-                                .font(k.ty.ui_medium)
-                                .color(k.c.text_base),
-                        )
-                        .child(
-                            text(auth_desc)
-                                .font(k.ty.small)
-                                .color(k.c.text_faint)
-                                .wrap(),
-                        ),
-                )
-                .child(auth_controls),
-        );
     }
 
     card_rows.push(
@@ -2085,7 +2082,7 @@ fn proxy_settings_card(s: &AppState, k: &Kit) -> El {
         .min_w(0.0)
         .gap(8.0)
         .pt(8.0)
-        .child(section_header("Network proxy", None, k).key("proxy-section-header"))
+        .child(section_header("Proxy", None, k).key("proxy-section-header"))
         .child(card)
 }
 
@@ -2094,316 +2091,659 @@ fn format_opt_rel_time(ts: Option<chrono::DateTime<chrono::Utc>>, now_ms: i64) -
         .unwrap_or_else(|| "Never".to_string())
 }
 
-fn sources_pane(s: &AppState, k: &Kit, now_ms: i64) -> El {
-    let rows = Platform::ALL
-        .into_iter()
-        .map(|plat| {
-            let platform_enabled = s.is_platform_enabled(plat);
-            let alerts_muted = s.is_platform_alerts_muted(plat);
-            let source_mode = s.platform_listing_source(plat);
-            let (health, local_on) = s.platform_health_record(plat);
-            let status = s.platform_effective_health(plat);
-            let (code, mut detail) =
-                format_source_line(s, plat, platform_enabled, local_on, health, status, now_ms);
-            if platform_enabled && alerts_muted {
-                detail.push_str(" · Alerts muted");
-            }
-            if platform_enabled && plat.supports_rss() {
-                if health.is_some_and(|h| h.rss_fallback_active) {
-                    detail.push_str(" · RSS fallback active");
-                } else if source_mode == ListingSourceMode::RssPrimary {
-                    detail.push_str(" · RSS primary");
-                } else if source_mode == ListingSourceMode::RssFallback {
-                    detail.push_str(" · RSS fallback");
+fn scope_pill(
+    key: String,
+    label: &'static str,
+    dot_color: Option<rune::Color>,
+    active: bool,
+    k: &Kit,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    let mut r = row()
+        .key(key)
+        .role("tab")
+        .label(label)
+        .h(28.0)
+        .px(11.0)
+        .gap(6.0)
+        .center_y()
+        .radius(14.0)
+        .border(
+            0.5,
+            if active {
+                k.c.border_strong
+            } else {
+                k.c.border_muted
+            },
+        )
+        .cursor(rune::Cursor::Pointer)
+        .on_press(on_press);
+    if let Some(dc) = dot_color {
+        r = r.child(status_dot(dc, 6.0));
+    }
+    r = r.child(
+        text(label)
+            .font(if active {
+                k.ty.small_medium
+            } else {
+                k.ty.small
+            })
+            .color(if active {
+                k.c.text_base
+            } else {
+                k.c.text_muted
+            })
+            .single_line(),
+    );
+    k.hover_surface(
+        r,
+        if active { k.c.layer_03 } else { k.c.bg_base },
+        k.c.hover,
+        false,
+        true,
+    )
+}
+
+fn platforms_pane(s: &AppState, k: &Kit, now_ms: i64) -> El {
+    let mut pills = row().gap(6.0).center_y().flex_wrap().child(scope_pill(
+        "platforms-scope-all".into(),
+        "All platforms",
+        None,
+        s.settings_platform_scope.is_none(),
+        k,
+        |st: &mut AppState| st.settings_platform_scope = None,
+    ));
+    for plat in Platform::ALL {
+        let st_health = s.platform_effective_health(plat);
+        let dot_c = health_dot_color(st_health, k);
+        pills = pills.child(scope_pill(
+            format!("platforms-scope-{}", plat.as_str()),
+            plat.display_name(),
+            Some(dot_c),
+            s.settings_platform_scope == Some(plat),
+            k,
+            move |st: &mut AppState| st.settings_platform_scope = Some(plat),
+        ));
+    }
+
+    let scope_bar = row()
+        .key("platforms-scope-bar")
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            text("Scope")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .single_line(),
+        )
+        .child(pills);
+
+    let Some(plat) = s.settings_platform_scope else {
+        let rows: Vec<El> = Platform::ALL
+            .into_iter()
+            .map(|plat| {
+                let enabled = s.is_platform_enabled(plat);
+                let alerts_muted = s.is_platform_alerts_muted(plat);
+                let source_mode = s.platform_listing_source(plat);
+                let (health, local_on) = s.platform_health_record(plat);
+                let status = s.platform_effective_health(plat);
+                let (code, _) =
+                    format_source_line(s, plat, enabled, local_on, health, status, now_ms);
+                let active_gap = if enabled {
+                    health.and_then(|h| h.unacknowledged_coverage_warning())
+                } else {
+                    None
+                };
+                let show_status_badge = active_gap.is_none()
+                    && (status == HealthStatus::Backoff || status == HealthStatus::Warning);
+                let mut parts = Vec::new();
+                if !show_status_badge {
+                    parts.push(code.clone());
                 }
-            }
-            let last_check = format_opt_rel_time(health.and_then(|h| h.last_check_at), now_ms);
-            let last_new_job = format_opt_rel_time(health.and_then(|h| h.last_new_job_at), now_ms);
-            let timing_line = format!("Last check {last_check} · Last new job {last_new_job}");
-            let active_gap = if platform_enabled {
-                health.and_then(|h| h.unacknowledged_coverage_warning())
-            } else {
-                None
-            };
-            let dot_color = health_dot_color(status, k);
-            let indicator_key = if status == HealthStatus::Disabled {
-                format!("status-ring-{}", plat.as_str())
-            } else {
-                format!("status-dot-{}", plat.as_str())
-            };
-            let enabled_toggle_key = match plat {
-                Platform::Mostaql => "src-enabled-mostaql",
-                Platform::Khamsat => "src-enabled-khamsat",
-                Platform::Nafezly => "src-enabled-nafezly",
-                Platform::Kafiil => "src-enabled-kafiil",
-            };
-
-            let mut title_row = row()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    text(plat.display_name())
-                        .font(k.ty.ui_medium)
-                        .color(if platform_enabled {
-                            k.c.text_base
+                parts.push(if alerts_muted {
+                    "Alerts muted".to_string()
+                } else {
+                    "Alerts on".to_string()
+                });
+                if plat.supports_rss() {
+                    let rss_label = match source_mode {
+                        ListingSourceMode::HtmlOnly => "HTML",
+                        ListingSourceMode::RssFallback => "Fallback",
+                        ListingSourceMode::RssPrimary => "RSS",
+                    };
+                    parts.push(format!("Source: {rss_label}"));
+                }
+                if local_on {
+                    parts.push("Local IP".to_string());
+                }
+                if plat.supports_auto_submit() && s.is_platform_auto_submit_enabled(plat) {
+                    parts.push("Auto-submit".to_string());
+                }
+                let mut title_row = row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(platform_status_indicator(status, k, 7.0).key(
+                        if status == HealthStatus::Disabled {
+                            format!("status-ring-{}", plat.as_str())
                         } else {
-                            k.c.text_muted
-                        })
-                        .single_line(),
-                )
-                .child(platform_status_indicator(status, k, 7.0).key(indicator_key))
-                .child(
-                    text(code)
-                        .font(k.ty.small.mono())
-                        .color(dot_color)
-                        .single_line(),
-                );
-            if let Some(gap) = active_gap {
-                title_row = title_row.child(
-                    Badge::new(gap.kind.display_label())
-                        .variant(BadgeVariant::Warning)
-                        .build(k)
-                        .key(format!("src-gap-badge-{}", plat.as_str())),
-                );
-            }
-
-            let info_cluster = row()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(12.0)
-                .center_y()
-                .opacity(if platform_enabled { 1.0 } else { 0.55 })
-                .child(platform_tile(plat, 18.0, k))
-                .child(
-                    col()
-                        .gap(2.0)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(title_row)
-                        .child(
-                            text(detail)
+                            format!("status-dot-{}", plat.as_str())
+                        },
+                    ))
+                    .child(
+                        text(plat.display_name())
+                            .font(k.ty.ui_medium)
+                            .color(if enabled {
+                                k.c.text_base
+                            } else {
+                                k.c.text_muted
+                            })
+                            .single_line(),
+                    );
+                if let Some(gap) = active_gap {
+                    title_row = title_row.child(
+                        Badge::new(gap.kind.display_label())
+                            .variant(BadgeVariant::Warning)
+                            .build(k)
+                            .key(format!("src-gap-badge-{}", plat.as_str())),
+                    );
+                } else if show_status_badge {
+                    title_row = title_row.child(
+                        Badge::new(code)
+                            .variant(BadgeVariant::Warning)
+                            .build(k)
+                            .key(format!("plat-status-badge-{}", plat.as_str())),
+                    );
+                }
+                row()
+                    .key(format!("health-row-{}", plat.as_str()))
+                    .w_full()
+                    .min_w(0.0)
+                    .px(16.0)
+                    .py(13.0)
+                    .gap(16.0)
+                    .center_y()
+                    .child(
+                        col().gap(2.0).grow(1.0).min_w(0.0).child(title_row).child(
+                            text(parts.join(" · "))
                                 .font(k.ty.small)
                                 .color(k.c.text_faint)
                                 .truncate(),
-                        )
-                        .child(
-                            text(timing_line)
-                                .font(k.ty.caption())
-                                .color(k.c.text_faint)
-                                .truncate(),
                         ),
-                );
+                    )
+                    .child(
+                        Button::new("Open")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |st: &mut AppState| {
+                                st.settings_platform_scope = Some(plat);
+                            })
+                            .build(k)
+                            .key(format!("plat-open-{}", plat.as_str())),
+                    )
+            })
+            .collect();
 
-            let enabled_control = row()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    text("Enabled")
-                        .font(k.ty.small)
-                        .color(if platform_enabled {
-                            k.c.text_muted
-                        } else {
-                            k.c.text_faint
-                        })
-                        .single_line(),
-                )
-                .child(
-                    Switch::new(platform_enabled)
-                        .key(enabled_toggle_key)
-                        .label(format!("{} enabled", plat.display_name()))
-                        .hide_label()
-                        .on_toggle(move |st: &mut AppState| st.toggle_platform_enabled(plat))
-                        .build(k),
-                );
+        let copy_report_btn = Button::new("Copy health report")
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .on_press(|st: &mut AppState| st.copy_health_report())
+            .build(k)
+            .key("sources-copy-health-report");
 
-            let mut item = col()
-                .key(format!("health-row-{}", plat.as_str()))
+        return col().w_full().min_w(0.0).gap(16.0).child(scope_bar).child(
+            col()
                 .w_full()
                 .min_w(0.0)
-                .px(16.0)
-                .py(14.0)
-                .gap(10.0)
-                .child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(12.0)
-                        .center_y()
-                        .child(info_cluster)
-                        .child(enabled_control),
-                );
+                .gap(8.0)
+                .child(section_header("Marketplaces", Some(copy_report_btn), k))
+                .child(group_card(k, rows)),
+        );
+    };
 
-            if plat.supports_rss() {
-                let source_hint = match source_mode {
-                    ListingSourceMode::HtmlOnly => "HTML listing pages only",
-                    ListingSourceMode::RssFallback => {
-                        "Switches to public RSS after repeated anti-bot blocks"
-                    }
-                    ListingSourceMode::RssPrimary => {
-                        "Polls public RSS first; details load in Stage 2"
-                    }
-                };
-                let seg_pill_k = pill_kit(k, 26.0, 12.0);
-                let seg_key = format!("src-source-seg-{}", plat.as_str());
-                let key_html = format!("src-source-{}-html", plat.as_str());
-                let key_fallback = format!("src-source-{}-fallback", plat.as_str());
-                let key_rss = format!("src-source-{}-rss", plat.as_str());
-                let source_seg =
-                    SegmentedControl::new(&["HTML", "Fallback", "RSS"], Some(source_mode.index()))
-                        .key(seg_key)
-                        .label(format!("{} listing source", plat.display_name()))
-                        .segment_key(0, key_html)
-                        .segment_key(1, key_fallback)
-                        .segment_key(2, key_rss)
-                        .fit()
-                        .on_pick(move |st: &mut AppState, i: usize, _: &mut Tx| {
-                            st.set_platform_listing_source(plat, ListingSourceMode::from_index(i));
-                        })
-                        .build(seg_pill_k);
+    // Single-platform scoped view
+    let platform_enabled = s.is_platform_enabled(plat);
+    let alerts_muted = s.is_platform_alerts_muted(plat);
+    let source_mode = s.platform_listing_source(plat);
+    let (health, local_on) = s.platform_health_record(plat);
+    let status = s.platform_effective_health(plat);
+    let (code, detail) =
+        format_source_line(s, plat, platform_enabled, local_on, health, status, now_ms);
+    let last_check = format_opt_rel_time(health.and_then(|h| h.last_check_at), now_ms);
+    let last_new_job = format_opt_rel_time(health.and_then(|h| h.last_new_job_at), now_ms);
+    let timing_line = format!("{detail} · Last check {last_check} · Last new job {last_new_job}");
+    let active_gap = if platform_enabled {
+        health.and_then(|h| h.unacknowledged_coverage_warning())
+    } else {
+        None
+    };
 
-                item = item.child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(12.0)
-                        .center_y()
-                        .opacity(if platform_enabled { 1.0 } else { 0.55 })
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .gap(1.0)
-                                .child(
-                                    text("Listing source")
-                                        .font(k.ty.small)
-                                        .color(k.c.text_muted)
-                                        .single_line(),
-                                )
-                                .child(
-                                    text(source_hint)
-                                        .font(k.ty.caption())
-                                        .color(k.c.text_faint)
-                                        .truncate(),
-                                ),
-                        )
-                        .child(source_seg)
-                        .key(format!("src-source-row-{}", plat.as_str())),
-                );
-            }
+    let enabled_toggle_key = match plat {
+        Platform::Mostaql => "src-enabled-mostaql",
+        Platform::Khamsat => "src-enabled-khamsat",
+        Platform::Nafezly => "src-enabled-nafezly",
+        Platform::Kafiil => "src-enabled-kafiil",
+    };
+    let local_toggle_key = match plat {
+        Platform::Mostaql => "fb-mostaql",
+        Platform::Khamsat => "fb-khamsat",
+        Platform::Nafezly => "fb-nafezly",
+        Platform::Kafiil => "fb-kafiil",
+    };
+    let alerts_toggle_key = match plat {
+        Platform::Mostaql => "src-alerts-mostaql",
+        Platform::Khamsat => "src-alerts-khamsat",
+        Platform::Nafezly => "src-alerts-nafezly",
+        Platform::Kafiil => "src-alerts-kafiil",
+    };
 
-            if let Some(gap) = active_gap {
-                let dismiss_btn = Button::new("Dismiss")
+    let health_badge_variant = match status {
+        HealthStatus::Healthy => BadgeVariant::Success,
+        HealthStatus::Backoff | HealthStatus::Warning => BadgeVariant::Warning,
+        _ => BadgeVariant::Subtle,
+    };
+
+    let mut disc_rows = vec![
+        setting_row(
+            "Enabled",
+            Some("Look for new jobs on this site"),
+            Switch::new(platform_enabled)
+                .key(enabled_toggle_key)
+                .label(format!("{} enabled", plat.display_name()))
+                .hide_label()
+                .on_toggle(move |st: &mut AppState| st.toggle_platform_enabled(plat))
+                .build(k),
+            k,
+        ),
+        setting_row(
+            "Health",
+            Some(&timing_line),
+            Badge::new(code)
+                .variant(health_badge_variant)
+                .build(k)
+                .key(format!("plat-health-badge-{}", plat.as_str())),
+            k,
+        )
+        .key(format!("health-row-{}", plat.as_str())),
+    ];
+
+    if let Some(gap) = active_gap {
+        disc_rows.push(
+            setting_row(
+                gap.kind.display_label(),
+                Some(&gap.message),
+                Button::new("Dismiss")
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .on_press(move |st: &mut AppState| st.dismiss_coverage_warning(plat))
                     .build(k)
-                    .key(format!("src-dismiss-gap-{}", plat.as_str()));
-                item = item.child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(12.0)
-                        .center_y()
-                        .child(
-                            text(gap.message.clone())
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .wrap(),
-                        )
-                        .child(dismiss_btn)
-                        .key(format!("src-gap-row-{}", plat.as_str())),
-                );
-            }
+                    .key(format!("src-dismiss-gap-{}", plat.as_str())),
+                k,
+            )
+            .key(format!("src-gap-row-{}", plat.as_str())),
+        );
+    }
 
-            item
-        })
-        .collect();
+    if plat.supports_rss() {
+        let seg_pill_k = pill_kit(k, 26.0, 12.0);
+        let seg_key = format!("src-source-seg-{}", plat.as_str());
+        let key_html = format!("src-source-{}-html", plat.as_str());
+        let key_fallback = format!("src-source-{}-fallback", plat.as_str());
+        let key_rss = format!("src-source-{}-rss", plat.as_str());
+        let source_seg =
+            SegmentedControl::new(&["HTML", "Fallback", "RSS"], Some(source_mode.index()))
+                .key(seg_key)
+                .label(format!("{} listing source", plat.display_name()))
+                .segment_key(0, key_html)
+                .segment_key(1, key_fallback)
+                .segment_key(2, key_rss)
+                .fit()
+                .on_pick(move |st: &mut AppState, i: usize, _: &mut Tx| {
+                    st.set_platform_listing_source(plat, ListingSourceMode::from_index(i));
+                })
+                .build(seg_pill_k);
+        disc_rows.push(
+            setting_row(
+                "Listing source",
+                Some("Use public RSS if normal pages get blocked"),
+                source_seg,
+                k,
+            )
+            .key(format!("src-source-row-{}", plat.as_str())),
+        );
+    }
 
-    let copy_report_btn = Button::new("Copy health report")
-        .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Small)
-        .on_press(|st: &mut AppState| st.copy_health_report())
-        .build(k)
-        .key("sources-copy-health-report");
+    disc_rows.push(setting_row(
+        "Local IP fallback",
+        Some("Check this site from your own computer instead of the remote server"),
+        Switch::new(local_on)
+            .key(local_toggle_key)
+            .label(format!("{} local IP fallback", plat.display_name()))
+            .hide_label()
+            .disabled(!platform_enabled)
+            .on_toggle(move |st: &mut AppState| st.toggle_local_scraper(plat))
+            .build(k),
+        k,
+    ));
+    disc_rows.push(setting_row(
+        "Desktop alerts",
+        Some("Show OS popups for new jobs on this site"),
+        Switch::new(!alerts_muted)
+            .key(alerts_toggle_key)
+            .label(format!("{} desktop alerts", plat.display_name()))
+            .hide_label()
+            .disabled(!platform_enabled)
+            .on_toggle(move |st: &mut AppState| st.toggle_platform_alerts_muted(plat))
+            .build(k),
+        k,
+    ));
+
+    // Automation and quota
+    let auto_supported = plat.supports_auto_submit();
+    let auto_submit_on = auto_supported && s.is_platform_auto_submit_enabled(plat);
+    let auto_apply_on = auto_supported && s.is_platform_auto_apply_on_arrival_enabled(plat);
+    let auto_submit_desc = if auto_supported {
+        "Allow submit on Apply click when every check passes"
+    } else {
+        "Unavailable until live Khamsat form checks are finished (#48)"
+    };
+    let auto_apply_desc = if auto_supported {
+        "Run matching new jobs when they arrive"
+    } else {
+        "Unavailable until live Khamsat form checks are finished (#48)"
+    };
+
+    let mut auto_rows = vec![
+        setting_row(
+            "Auto-submit",
+            Some(auto_submit_desc),
+            Switch::new(auto_submit_on)
+                .key(format!("auto-submit-plat-{}", plat.as_str()))
+                .label(format!("Enable auto-submit for {}", plat.display_name()))
+                .hide_label()
+                .disabled(!auto_supported || !platform_enabled)
+                .on_toggle(move |st: &mut AppState| st.toggle_platform_auto_submit_enabled(plat))
+                .build(k),
+            k,
+        ),
+        setting_row(
+            "Auto-apply on arrival",
+            Some(auto_apply_desc),
+            Switch::new(auto_apply_on)
+                .key(format!("auto-apply-plat-{}", plat.as_str()))
+                .label(format!(
+                    "Enable auto-apply on arrival for {}",
+                    plat.display_name()
+                ))
+                .hide_label()
+                .disabled(!auto_supported || !platform_enabled)
+                .on_toggle(move |st: &mut AppState| {
+                    st.toggle_platform_auto_apply_on_arrival_enabled(plat)
+                })
+                .build(k),
+            k,
+        ),
+    ];
+
+    let now_utc = DateTime::from_timestamp_millis(now_ms).unwrap_or_else(Utc::now);
+    let is_stale_for = |st: Option<&radar_core::ProposalSyncState>| {
+        if s.apply_policy.quota_stale_hours == 0 {
+            return false;
+        }
+        match st.and_then(|st| st.quota_fetched_at.or(st.last_synced_at)) {
+            None => true,
+            Some(ts) => (now_utc - ts).num_hours() > i64::from(s.apply_policy.quota_stale_hours),
+        }
+    };
+
+    match plat {
+        Platform::Mostaql => {
+            let (used_30d, _) =
+                rolling_30d_bid_usage(&s.sent_applications, Platform::Mostaql, now_utc);
+            let st_sync = s.proposal_sync_states.get(&Platform::Mostaql);
+            let is_stale = is_stale_for(st_sync);
+            let readout = match (
+                st_sync.and_then(|st| st.available_bids),
+                st_sync.and_then(|st| st.active_projects_count),
+            ) {
+                (Some(avail), Some(active)) => {
+                    format!("{avail} bids left · {active} active · {used_30d} used in 30 days")
+                }
+                (Some(avail), None) => {
+                    format!("{avail} bids left · active not set · {used_30d} used in 30 days")
+                }
+                _ => format!("Not synced yet · {used_30d} used in 30 days"),
+            };
+            auto_rows.push(setting_row(
+                "Bid quota",
+                Some(&readout),
+                Badge::new(if is_stale {
+                    "Out of date"
+                } else {
+                    "Up to date"
+                })
+                .variant(if is_stale {
+                    BadgeVariant::Warning
+                } else {
+                    BadgeVariant::Success
+                })
+                .build(k)
+                .key("quota-staleness-badge"),
+                k,
+            ));
+            auto_rows.push(setting_row(
+                "Available bids override",
+                Some("Replace the synced Mostaql bid count manually"),
+                TextInput::new(&s.quota_available_bids_input)
+                    .label("Available bids override")
+                    .placeholder("Not set")
+                    .width(Some(88.0))
+                    .on_edit(|st: &mut AppState| &mut st.quota_available_bids_input)
+                    .build(k)
+                    .key("quota-available-bids-input"),
+                k,
+            ));
+            auto_rows.push(setting_row(
+                "Active projects override",
+                Some("Replace the synced Mostaql active project count manually"),
+                TextInput::new(&s.quota_active_projects_input)
+                    .label("Active projects override")
+                    .placeholder("Not set")
+                    .width(Some(88.0))
+                    .on_edit(|st: &mut AppState| &mut st.quota_active_projects_input)
+                    .build(k)
+                    .key("quota-active-projects-input"),
+                k,
+            ));
+        }
+        Platform::Khamsat => {
+            auto_rows.push(setting_row(
+                "Bid quota",
+                Some("Khamsat does not track bid counts"),
+                Badge::new("None").variant(BadgeVariant::Subtle).build(k),
+                k,
+            ));
+            auto_rows.push(setting_row(
+                "Category allowlist",
+                Some("Only match these Khamsat categories (blank allows all)"),
+                TextInput::new(&s.fp_khamsat_cats_input)
+                    .label("Khamsat category allowlist")
+                    .placeholder("برمجة وتطوير")
+                    .width(Some(220.0))
+                    .on_edit(|st: &mut AppState| &mut st.fp_khamsat_cats_input)
+                    .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                    .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
+                    .build(k)
+                    .key("fp-khamsat-cats-input"),
+                k,
+            ));
+        }
+        Platform::Nafezly => {
+            let st_sync = s.proposal_sync_states.get(&Platform::Nafezly);
+            let underway = st_sync.and_then(|st| st.active_projects_count);
+            let is_stale = s.apply_policy.quota_stale_hours > 0
+                && (underway.is_none() || is_stale_for(st_sync));
+            let readout = match underway {
+                Some(n) => format!("{n} active projects underway"),
+                None => "Not synced yet".to_string(),
+            };
+            auto_rows.push(
+                setting_row(
+                    "Bid quota",
+                    Some(&readout),
+                    Badge::new(if is_stale {
+                        "Out of date"
+                    } else {
+                        "Up to date"
+                    })
+                    .variant(if is_stale {
+                        BadgeVariant::Warning
+                    } else {
+                        BadgeVariant::Success
+                    })
+                    .build(k)
+                    .key("nafezly-quota-badge"),
+                    k,
+                )
+                .key("settings-nafezly-quota-row"),
+            );
+        }
+        Platform::Kafiil => {
+            let st_sync = s.proposal_sync_states.get(&Platform::Kafiil);
+            let has_quota = st_sync.is_some_and(|st| {
+                st.available_bids.is_some()
+                    || st.max_bids_limit.is_some()
+                    || st.total_bids_count.is_some()
+                    || st.waiting_bids_count.is_some()
+                    || st.active_projects_count.is_some()
+            });
+            let is_stale =
+                s.apply_policy.quota_stale_hours > 0 && (!has_quota || is_stale_for(st_sync));
+            let readout = if let Some(st) = st_sync.filter(|_| has_quota) {
+                let mut parts = Vec::new();
+                match (st.available_bids, st.max_bids_limit) {
+                    (Some(avail), Some(cap)) => parts.push(format!("{avail} of {cap} bids left")),
+                    (Some(avail), None) => parts.push(format!("{avail} bids left")),
+                    (None, Some(cap)) => parts.push(format!("Max cap: {cap}")),
+                    (None, None) => {}
+                }
+                if let Some(total) = st.total_bids_count {
+                    parts.push(format!("{total} total"));
+                }
+                if let Some(waiting) = st.waiting_bids_count {
+                    parts.push(format!("{waiting} waiting"));
+                }
+                if let Some(accepted) = st.active_projects_count {
+                    parts.push(format!("{accepted} accepted"));
+                }
+                parts.join(" · ")
+            } else {
+                "Not synced yet".to_string()
+            };
+            auto_rows.push(
+                setting_row(
+                    "Bid quota",
+                    Some(&readout),
+                    Badge::new(if is_stale {
+                        "Out of date"
+                    } else {
+                        "Up to date"
+                    })
+                    .variant(if is_stale {
+                        BadgeVariant::Warning
+                    } else {
+                        BadgeVariant::Success
+                    })
+                    .build(k)
+                    .key("kafiil-quota-badge"),
+                    k,
+                )
+                .key("settings-kafiil-quota-row"),
+            );
+        }
+    }
+
+    let disc_title = match plat {
+        Platform::Mostaql => "Mostaql discovery and alerts",
+        Platform::Khamsat => "Khamsat discovery and alerts",
+        Platform::Nafezly => "Nafezly discovery and alerts",
+        Platform::Kafiil => "Kafiil discovery and alerts",
+    };
+    let auto_title = match plat {
+        Platform::Mostaql => "Mostaql automation and quota",
+        Platform::Khamsat => "Khamsat automation and quota",
+        Platform::Nafezly => "Nafezly automation and quota",
+        Platform::Kafiil => "Kafiil automation and quota",
+    };
+    let auto_action = (plat == Platform::Mostaql).then(|| {
+        Button::new("Save override")
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .on_press(|st: &mut AppState| st.save_manual_quota_override())
+            .build(k)
+            .key("quota-manual-save-btn")
+    });
 
     col()
         .w_full()
         .min_w(0.0)
-        .gap(12.0)
-        .child(section_header("Platforms", Some(copy_report_btn), k))
-        .child(group_card(k, rows))
-        .child(crate::ui::settings_advanced::sources_advanced_section(s, k))
+        .gap(18.0)
+        .child(scope_bar)
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(section_header(disc_title, None, k))
+                .child(group_card(k, disc_rows)),
+        )
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(section_header(auto_title, auto_action, k))
+                .child(group_card(k, auto_rows)),
+        )
+        .child(crate::ui::settings_advanced::platform_advanced_section(
+            s, plat, k,
+        ))
 }
 
 fn maintenance_pane(s: &AppState, k: &Kit) -> El {
     let pill_k = pill_kit(k, 26.0, 12.0);
+    let storage_ok = s.secret_store_ready;
     let local_card = group_card(
         k,
-        vec![
-            setting_row(
-                "SQLite WAL",
-                Some(s.auto_vacuum_mode.cleanup_space_note()),
-                row()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        Badge::new(s.auto_vacuum_mode.display_label())
-                            .variant(BadgeVariant::Neutral)
-                            .build(k)
-                            .key("storage-auto-vacuum-badge"),
-                    )
-                    .child(
-                        text("Active")
-                            .font(k.ty.caption().mono())
-                            .color(success_color(k)),
-                    ),
-                k,
-            ),
-            setting_row(
-                "System keyring",
-                Some("OS credential store"),
-                text(if s.secret_store_ready {
-                    "Ready"
-                } else {
-                    "Unavailable"
-                })
-                .font(k.ty.caption().mono())
-                .color(if s.secret_store_ready {
-                    success_color(k)
-                } else {
-                    warning_color(k)
-                }),
-                k,
-            ),
-        ],
+        vec![setting_row(
+            "Database and OS keyring",
+            Some(if storage_ok {
+                "Local database is healthy and OS password storage is ready"
+            } else {
+                "Local database is healthy; OS password storage is unavailable"
+            }),
+            Badge::new(if storage_ok {
+                "Healthy"
+            } else {
+                "Keyring unavailable"
+            })
+            .variant(if storage_ok {
+                BadgeVariant::Success
+            } else {
+                BadgeVariant::Warning
+            })
+            .build(k)
+            .key("storage-health-badge"),
+            k,
+        )],
     );
-
-    let transfer_btns = row()
-        .gap(8.0)
-        .center_y()
-        .child(
-            Button::new("Export settings")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Regular)
-                .on_press(|st: &mut AppState| st.request_export_settings())
-                .build(k)
-                .key("storage-export-settings-btn"),
-        )
-        .child(
-            Button::new("Import settings")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Regular)
-                .on_press(|st: &mut AppState| st.request_import_settings())
-                .build(k)
-                .key("storage-import-settings-btn"),
-        );
 
     let desktop_backup_btn = Button::new(if s.desktop_backup_in_flight {
         "Exporting…"
     } else {
-        "Export desktop backup"
+        "Export"
     })
     .variant(ButtonVariant::Neutral)
     .control_size(ControlSize::Regular)
@@ -2415,7 +2755,7 @@ fn maintenance_pane(s: &AppState, k: &Kit) -> El {
     let restore_backup_btn = Button::new(if s.restore_in_flight {
         "Restoring…"
     } else {
-        "Restore backup…"
+        "Restore…"
     })
     .variant(ButtonVariant::Neutral)
     .control_size(ControlSize::Regular)
@@ -2447,35 +2787,25 @@ fn maintenance_pane(s: &AppState, k: &Kit) -> El {
         Some(ts) => ts.format("%Y-%m-%d %H:%M UTC").to_string(),
         None => "Never".to_string(),
     };
-    let last_backup_controls = row()
-        .gap(10.0)
-        .center_y()
-        .child(
-            text(last_backup_label)
-                .font(k.ty.caption().mono())
-                .color(k.c.text_muted)
-                .key("storage-last-auto-backup-label"),
-        )
-        .child(
-            Button::new(if s.auto_backup_in_flight {
-                "Backing up…"
-            } else {
-                "Back up now"
-            })
-            .variant(ButtonVariant::Neutral)
-            .control_size(ControlSize::Small)
-            .disabled(s.auto_backup_in_flight)
-            .on_press(|st: &mut AppState| st.request_run_auto_backup_now())
-            .build(k)
-            .key("storage-auto-backup-now-btn"),
-        );
+    let last_backup_desc = format!("Last automatic backup: {last_backup_label}");
+    let run_backup_btn = Button::new(if s.auto_backup_in_flight {
+        "Backing up…"
+    } else {
+        "Back up now"
+    })
+    .variant(ButtonVariant::Neutral)
+    .control_size(ControlSize::Small)
+    .disabled(s.auto_backup_in_flight)
+    .on_press(|st: &mut AppState| st.request_run_auto_backup_now())
+    .build(k)
+    .key("storage-auto-backup-now-btn");
 
     let retention_count_controls = row()
         .gap(6.0)
         .center_y()
         .child(
             TextInput::new(&s.backup_retention_input)
-                .label("Backup retention count")
+                .label("Keep newest backups")
                 .placeholder("7")
                 .width(Some(64.0))
                 .invalid(s.backup_retention_error.is_some())
@@ -2485,7 +2815,7 @@ fn maintenance_pane(s: &AppState, k: &Kit) -> El {
                 .build(k)
                 .key("storage-backup-retention-input"),
         )
-        .child(text("snapshots").font(k.ty.small).color(k.c.text_faint))
+        .child(text("copies").font(k.ty.small).color(k.c.text_faint))
         .child(
             Button::new("Save")
                 .variant(ButtonVariant::Neutral)
@@ -2528,57 +2858,50 @@ fn maintenance_pane(s: &AppState, k: &Kit) -> El {
                 .key("storage-backup-dir-reset-btn"),
         );
 
-    let backup_action_btns = row()
-        .gap(8.0)
-        .center_y()
-        .child(desktop_backup_btn)
-        .child(restore_backup_btn);
-
     let backups_card = group_card(
         k,
         vec![
             setting_row(
                 "Automatic backups",
-                Some(
-                    "Create verified WAL-safe SQLite snapshots automatically on schedule. Local backups are unencrypted.",
-                ),
+                Some("Save verified local database copies on schedule (not encrypted)"),
                 auto_backup_switch,
                 k,
             ),
             setting_row(
                 "Backup schedule",
-                Some("How often automatic snapshots run while Radar is open."),
+                Some("How often automatic copies run while Radar is open"),
                 backup_cadence_seg,
                 k,
             ),
             setting_row(
-                "Last automatic backup",
-                Some("Timestamp of the most recent verified scheduled snapshot."),
-                last_backup_controls,
-                k,
-            ),
-            setting_row(
-                "Backup retention",
-                Some(s.backup_retention_error.as_deref().unwrap_or(
-                    "Keep the newest snapshots and prune older automatic backups (1–100).",
-                )),
+                "Backups to keep",
+                Some(
+                    s.backup_retention_error
+                        .as_deref()
+                        .unwrap_or("Keep the newest copies and remove older ones (1 to 100)"),
+                ),
                 retention_count_controls,
                 k,
             ),
             stacked_setting_row(
-                "Backup directory",
+                "Backup folder",
                 Some(
-                    "Defaults to backups/ next to desktop.db. Machine-local path excluded from settings export.",
+                    "Defaults to backups/ next to your database (not included in settings export)",
                 ),
                 backup_dir_controls,
                 k,
             ),
-            stacked_setting_row(
-                "Manual backup & restore",
-                Some(
-                    "Export a snapshot to a custom file, or validate and hot-swap a backup without restarting.",
-                ),
-                backup_action_btns,
+            setting_row("Run backup now", Some(&last_backup_desc), run_backup_btn, k),
+            setting_row(
+                "Export backup",
+                Some("Save a copy of the database to a file"),
+                desktop_backup_btn,
+                k,
+            ),
+            setting_row(
+                "Restore backup",
+                Some("Replace local data from a checked backup file"),
+                restore_backup_btn,
                 k,
             ),
         ],
@@ -2586,14 +2909,14 @@ fn maintenance_pane(s: &AppState, k: &Kit) -> El {
 
     let server_backup_enabled = s.monitoring_mode == MonitoringMode::Radar;
     let server_backup_desc = if server_backup_enabled {
-        "Stream a consistent offline snapshot from the remote server. Backups are unencrypted."
+        "Save a copy from the remote server (not encrypted)"
     } else {
-        "Available only in Remote mode."
+        "Available only in Remote mode"
     };
     let server_backup_btn = Button::new(if s.server_backup_in_flight {
         "Exporting…"
     } else {
-        "Export server backup"
+        "Export"
     })
     .variant(ButtonVariant::Neutral)
     .control_size(ControlSize::Regular)
@@ -2619,10 +2942,10 @@ fn maintenance_pane(s: &AppState, k: &Kit) -> El {
             }
         })
         .build(pill_k);
-    let cutoff_controls = row()
-        .gap(8.0)
+
+    let custom_cutoff_controls = row()
+        .gap(6.0)
         .center_y()
-        .child(cutoff_seg)
         .child(
             TextInput::new(&s.cleanup_cutoff_input)
                 .label("Custom cleanup cutoff days")
@@ -2635,6 +2958,7 @@ fn maintenance_pane(s: &AppState, k: &Kit) -> El {
                 .build(k)
                 .key("storage-cleanup-cutoff-input"),
         )
+        .child(text("days").font(k.ty.small).color(k.c.text_faint))
         .child(
             Button::new("Save")
                 .variant(ButtonVariant::Neutral)
@@ -2649,7 +2973,7 @@ fn maintenance_pane(s: &AppState, k: &Kit) -> El {
         Some(s.history_auto_prune_schedule.index()),
     )
     .key("storage-auto-prune-seg")
-    .label("Automatic history prune")
+    .label("Automatic history cleanup")
     .segment_key(0, "auto-prune-off")
     .segment_key(1, "auto-prune-daily")
     .segment_key(2, "auto-prune-weekly")
@@ -2664,11 +2988,11 @@ fn maintenance_pane(s: &AppState, k: &Kit) -> El {
             && let Some(snap) = &s.server_health
         {
             format!(
-                "Prune tracked change events older than this (default 90 days · server: {} days)",
+                "Remove tracked change events older than this (default 90 days · server: {} days)",
                 snap.config.tracked_event_retention_days
             )
         } else {
-            "Prune tracked change events older than this (default 90 days)".to_string()
+            "Remove tracked change events older than this (default 90 days)".to_string()
         }
     });
     let retention_controls = row()
@@ -2676,7 +3000,7 @@ fn maintenance_pane(s: &AppState, k: &Kit) -> El {
         .center_y()
         .child(
             TextInput::new(&s.tracked_event_retention_input)
-                .label("Tracked-event retention days")
+                .label("Tracked event retention days")
                 .placeholder("90")
                 .width(Some(72.0))
                 .invalid(s.tracked_event_retention_error.is_some())
@@ -2696,7 +3020,7 @@ fn maintenance_pane(s: &AppState, k: &Kit) -> El {
                 .key("storage-tracked-retention-save-btn"),
         );
 
-    let cleanup_btn = Button::new("Clean up history")
+    let cleanup_btn = Button::new("Clean up")
         .icon(&ic::TRASH)
         .variant(ButtonVariant::Danger)
         .control_size(ControlSize::Regular)
@@ -2705,20 +3029,33 @@ fn maintenance_pane(s: &AppState, k: &Kit) -> El {
         .key("storage-cleanup-history-btn");
 
     let cleanup_desc = format!(
-        "Removes listings scraped more than {} days ago while protecting bookmarked, applied, tracked, proposal-linked, noted, and active-draft jobs. {}",
+        "Removes jobs older than {} days while keeping bookmarked, applied, tracked, proposal-linked, noted, and active-draft jobs",
         s.cleanup_cutoff_days,
-        s.auto_vacuum_mode.cleanup_space_note()
     );
 
     let data_card = group_card(
         k,
         vec![
-            stacked_setting_row(
-                "Settings transfer",
-                Some(
-                    "Export or import filter profiles, preferences, and alert rules as JSON. API keys, passwords, browser pairing, backup folder, and server URLs are excluded. Importing resets proposal sync cursors.",
-                ),
-                transfer_btns,
+            setting_row(
+                "Export settings",
+                Some("Save settings as JSON without keys or server URLs"),
+                Button::new("Export")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|st: &mut AppState| st.request_export_settings())
+                    .build(k)
+                    .key("storage-export-settings-btn"),
+                k,
+            ),
+            setting_row(
+                "Import settings",
+                Some("Load settings from a JSON file (resets proposal sync cursors)"),
+                Button::new("Import")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|st: &mut AppState| st.request_import_settings())
+                    .build(k)
+                    .key("storage-import-settings-btn"),
                 k,
             ),
             setting_row(
@@ -2727,30 +3064,36 @@ fn maintenance_pane(s: &AppState, k: &Kit) -> El {
                 server_backup_btn,
                 k,
             ),
-            stacked_setting_row(
-                "Cleanup window",
-                Some(s.cleanup_cutoff_error.as_deref().unwrap_or(
-                    "Prune local listings scraped earlier than the selected age (1–3650 days)",
-                )),
-                cutoff_controls,
+            setting_row(
+                "Cleanup cutoff",
+                Some("Remove old local jobs scraped before this age"),
+                cutoff_seg,
                 k,
             ),
             setting_row(
-                "Automatic history prune",
+                "Custom cutoff",
                 Some(
-                    "Automatically run safe job history cleanup on a schedule using the cleanup window above",
+                    s.cleanup_cutoff_error
+                        .as_deref()
+                        .unwrap_or("Set any age between 1 and 3650 days"),
                 ),
+                custom_cutoff_controls,
+                k,
+            ),
+            setting_row(
+                "Automatic cleanup",
+                Some("Run safe history cleanup on a schedule using the cutoff above"),
                 auto_prune_seg,
                 k,
             ),
             setting_row(
-                "Tracked-event retention",
+                "Tracked event retention",
                 Some(retention_desc.as_str()),
                 retention_controls,
                 k,
             ),
             setting_row(
-                "Job history cleanup",
+                "Clean up old history",
                 Some(cleanup_desc.as_str()),
                 cleanup_btn,
                 k,
@@ -2761,20 +3104,20 @@ fn maintenance_pane(s: &AppState, k: &Kit) -> El {
     col()
         .w_full()
         .min_w(0.0)
-        .gap(20.0)
+        .gap(18.0)
         .child(
             col()
                 .w_full()
                 .min_w(0.0)
-                .gap(12.0)
-                .child(section_header("Local storage", None, k))
+                .gap(8.0)
+                .child(section_header("Storage", None, k))
                 .child(local_card),
         )
         .child(
             col()
                 .w_full()
                 .min_w(0.0)
-                .gap(12.0)
+                .gap(8.0)
                 .child(section_header("Backups", None, k))
                 .child(backups_card),
         )
@@ -2782,7 +3125,7 @@ fn maintenance_pane(s: &AppState, k: &Kit) -> El {
             col()
                 .w_full()
                 .min_w(0.0)
-                .gap(12.0)
+                .gap(8.0)
                 .child(section_header("Data", None, k))
                 .child(data_card),
         )
@@ -2815,7 +3158,7 @@ pub fn build_restore_backup_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             .wrap(),
         )
         .child(
-            text("Radar will save a pre-restore safety copy of your current database, remove stale WAL/SHM files, swap the verified backup into place, run forward migrations, reset sync cursors, and reload the UI without restarting.")
+            text("Radar will save a safety copy of your current database, remove temporary database files, swap the verified backup into place, run updates, reset sync cursors, and reload the UI without restarting.")
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .w_full()
@@ -2953,7 +3296,7 @@ pub fn build_import_settings_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) 
         )
         .child(
             Button::new(if s.import_settings_mode == SettingsImportMode::Replace {
-                "Replace & import"
+                "Replace and import"
             } else {
                 "Import settings"
             })
@@ -3127,10 +3470,12 @@ pub fn build_dialog(
                 SettingsTab::General,
                 SettingsTab::Appearance,
                 SettingsTab::Inbox,
+                SettingsTab::Tracked,
                 SettingsTab::Analytics,
                 SettingsTab::Notifications,
             ],
         ),
+        ("Marketplaces", &[SettingsTab::Platforms]),
         (
             "Models",
             &[
@@ -3138,45 +3483,57 @@ pub fn build_dialog(
                 SettingsTab::Bridge,
                 SettingsTab::Drafting,
                 SettingsTab::Estimates,
+                SettingsTab::ScoreCheck,
             ],
         ),
         (
             "Workflow",
             &[
+                SettingsTab::Profile,
                 SettingsTab::Scoring,
+                SettingsTab::Guardrails,
                 SettingsTab::ApplyRules,
+                SettingsTab::AutoSubmit,
+                SettingsTab::AutoApply,
                 SettingsTab::Prefill,
                 SettingsTab::Applications,
             ],
         ),
-        (
-            "Monitoring",
-            &[
-                SettingsTab::Sources,
-                SettingsTab::Server,
-                SettingsTab::Network,
-            ],
-        ),
+        ("Connections", &[SettingsTab::Server, SettingsTab::Network]),
+    ];
+
+    let footer_tabs: &[SettingsTab] = &[
+        SettingsTab::Activity,
+        SettingsTab::Maintenance,
+        SettingsTab::About,
     ];
 
     let tab_key = |tab: SettingsTab| match tab {
         SettingsTab::General => "settings-tab-general",
         SettingsTab::Appearance => "settings-tab-appearance",
         SettingsTab::Inbox => "settings-tab-inbox",
+        SettingsTab::Tracked => "settings-tab-tracked",
         SettingsTab::Analytics => "settings-tab-analytics",
         SettingsTab::Notifications => "settings-tab-notifications",
+        SettingsTab::Platforms => "settings-tab-platforms",
         SettingsTab::Providers => "settings-tab-providers",
         SettingsTab::Bridge => "settings-tab-bridge",
         SettingsTab::Drafting => "settings-tab-drafting",
         SettingsTab::Estimates => "settings-tab-estimates",
+        SettingsTab::ScoreCheck => "settings-tab-score-check",
+        SettingsTab::Profile => "settings-tab-profile",
         SettingsTab::Scoring => "settings-tab-scoring",
+        SettingsTab::Guardrails => "settings-tab-guardrails",
         SettingsTab::ApplyRules => "settings-tab-apply-rules",
+        SettingsTab::AutoSubmit => "settings-tab-auto-submit",
+        SettingsTab::AutoApply => "settings-tab-auto-apply",
         SettingsTab::Prefill => "settings-tab-prefill",
         SettingsTab::Applications => "settings-tab-applications",
-        SettingsTab::Sources => "settings-tab-sources",
         SettingsTab::Server => "settings-tab-server",
         SettingsTab::Network => "settings-tab-network",
+        SettingsTab::Activity => "settings-tab-activity",
         SettingsTab::Maintenance => "settings-tab-maintenance",
+        SettingsTab::About => "settings-tab-about",
     };
 
     let render_tab_row = |tab: SettingsTab| {
@@ -3210,12 +3567,12 @@ pub fn build_dialog(
             );
         if tab == SettingsTab::Server {
             r = r.child(spacer()).child(status_dot(conn_dot, 6.0));
-        } else if tab == SettingsTab::Sources
+        } else if tab == SettingsTab::Platforms
             && let Some(c) = source_issue
         {
             r = r
                 .child(spacer())
-                .child(status_dot(c, 6.0).key("settings-tab-sources-dot"));
+                .child(status_dot(c, 6.0).key("settings-tab-platforms-dot"));
         }
         if selected {
             r.fill(k.c.layer_03)
@@ -3250,7 +3607,12 @@ pub fn build_dialog(
             nav_list = nav_list.child(render_tab_row(tab));
         }
     }
-    if SettingsTab::Maintenance.matches_search(&query) {
+    let visible_footer: Vec<SettingsTab> = footer_tabs
+        .iter()
+        .copied()
+        .filter(|t| t.matches_search(&query))
+        .collect();
+    if !visible_footer.is_empty() {
         if any_match {
             nav_list = nav_list.child(
                 col()
@@ -3261,7 +3623,9 @@ pub fn build_dialog(
             );
         }
         any_match = true;
-        nav_list = nav_list.child(render_tab_row(SettingsTab::Maintenance));
+        for tab in visible_footer {
+            nav_list = nav_list.child(render_tab_row(tab));
+        }
     }
     if !any_match {
         nav_list = nav_list.child(
@@ -3295,40 +3659,86 @@ pub fn build_dialog(
                 .scroll_bar(k),
         );
 
-    let pane = match s.settings_tab {
-        SettingsTab::General => general_pane(s, k, layer).key("settings-pane-general"),
-        SettingsTab::Appearance => appearance_pane(s, k).key("settings-pane-appearance"),
-        SettingsTab::Inbox => inbox_pane(s, k).key("settings-pane-inbox"),
-        SettingsTab::Analytics => analytics_pane(s, k).key("settings-pane-analytics"),
-        SettingsTab::Notifications => notifications_pane(s, k).key("settings-pane-notifications"),
-        SettingsTab::Providers => {
-            crate::ui::settings_ai::providers_pane(s, k).key("settings-pane-providers")
-        }
-        SettingsTab::Bridge => {
-            crate::ui::settings_ai::bridge_pane(s, k).key("settings-pane-bridge")
-        }
-        SettingsTab::Drafting => {
-            crate::ui::settings_ai::drafting_pane(s, k, layer).key("settings-pane-drafting")
-        }
-        SettingsTab::Estimates => {
-            crate::ui::settings_ai::estimates_pane(s, k, layer).key("settings-pane-estimates")
-        }
-        SettingsTab::Scoring => {
-            crate::ui::settings_ai::scoring_pane(s, k, now_ms, layer).key("settings-pane-scoring")
-        }
-        SettingsTab::ApplyRules => {
-            crate::ui::settings_apply_rules::pane(s, k, layer).key("settings-pane-apply-rules")
-        }
-        SettingsTab::Prefill => {
-            crate::ui::settings_templates::pane(s, k).key("settings-pane-prefill")
-        }
-        SettingsTab::Applications => {
-            crate::ui::settings_ai::applications_pane(s, k).key("settings-pane-applications")
-        }
-        SettingsTab::Sources => sources_pane(s, k, now_ms).key("settings-pane-sources"),
-        SettingsTab::Server => server_pane(s, k).key("settings-pane-server"),
-        SettingsTab::Network => network_pane(s, k).key("settings-pane-network"),
-        SettingsTab::Maintenance => maintenance_pane(s, k).key("settings-pane-maintenance"),
+    let (pane_key, pane_content) = match s.settings_tab {
+        SettingsTab::General => ("settings-pane-general", general_pane(s, k, layer)),
+        SettingsTab::Appearance => ("settings-pane-appearance", appearance_pane(s, k)),
+        SettingsTab::Inbox => ("settings-pane-inbox", inbox_pane(s, k)),
+        SettingsTab::Tracked => (
+            "settings-pane-tracked",
+            crate::ui::settings_advanced::tracked_tuning_pane(s, k),
+        ),
+        SettingsTab::Analytics => ("settings-pane-analytics", analytics_pane(s, k)),
+        SettingsTab::Notifications => ("settings-pane-notifications", notifications_pane(s, k)),
+        SettingsTab::Platforms => ("settings-pane-platforms", platforms_pane(s, k, now_ms)),
+        SettingsTab::Providers => (
+            "settings-pane-providers",
+            crate::ui::settings_ai::providers_pane(s, k),
+        ),
+        SettingsTab::Bridge => (
+            "settings-pane-bridge",
+            crate::ui::settings_ai::bridge_pane(s, k),
+        ),
+        SettingsTab::Drafting => (
+            "settings-pane-drafting",
+            crate::ui::settings_ai::drafting_pane(s, k, layer),
+        ),
+        SettingsTab::Estimates => (
+            "settings-pane-estimates",
+            crate::ui::settings_ai::estimates_pane(s, k, layer),
+        ),
+        SettingsTab::ScoreCheck => (
+            "settings-pane-score-check",
+            crate::ui::settings_ai::score_check_pane(s, k, layer),
+        ),
+        SettingsTab::Profile => (
+            "settings-pane-profile",
+            crate::ui::settings_ai::profile_pane(s, k),
+        ),
+        SettingsTab::Scoring => (
+            "settings-pane-scoring",
+            crate::ui::settings_ai::scoring_pane(s, k),
+        ),
+        SettingsTab::Guardrails => (
+            "settings-pane-guardrails",
+            crate::ui::settings_ai::guardrails_pane(s, k),
+        ),
+        SettingsTab::ApplyRules => (
+            "settings-pane-apply-rules",
+            crate::ui::settings_apply_rules::pane(s, k, layer),
+        ),
+        SettingsTab::AutoSubmit => (
+            "settings-pane-auto-submit",
+            crate::ui::settings_apply_rules::auto_submit_pane(s, k),
+        ),
+        SettingsTab::AutoApply => (
+            "settings-pane-auto-apply",
+            crate::ui::settings_apply_rules::auto_apply_pane(s, k),
+        ),
+        SettingsTab::Prefill => (
+            "settings-pane-prefill",
+            crate::ui::settings_templates::pane(s, k),
+        ),
+        SettingsTab::Applications => (
+            "settings-pane-applications",
+            crate::ui::settings_ai::applications_pane(s, k),
+        ),
+        SettingsTab::Server => ("settings-pane-server", server_pane(s, k)),
+        SettingsTab::Network => ("settings-pane-network", network_pane(s, k)),
+        SettingsTab::Activity => (
+            "settings-pane-activity",
+            crate::ui::settings_ai::activity_pane(s, k),
+        ),
+        SettingsTab::Maintenance => ("settings-pane-maintenance", maintenance_pane(s, k)),
+        SettingsTab::About => ("settings-pane-about", about_pane(s, k)),
+    };
+    let pane = col().key(pane_key).w_full().min_w(0.0).child(pane_content);
+
+    let header_badge = match s.settings_tab {
+        SettingsTab::Scoring => Some(("Rules only", BadgeVariant::Success)),
+        SettingsTab::Platforms => Some(("6 tabs to 1", BadgeVariant::Success)),
+        SettingsTab::Tracked => Some(("Moved from Sources", BadgeVariant::Success)),
+        SettingsTab::ScoreCheck => Some(("Moved from Scoring", BadgeVariant::Success)),
+        _ => None,
     };
 
     let breadcrumb = row()
@@ -3344,6 +3754,33 @@ pub fn build_dialog(
                 .color(k.c.text_base),
         );
 
+    let mut header_row = row()
+        .w_full()
+        .px(24.0)
+        .h(52.0)
+        .gap(12.0)
+        .center_y()
+        .child(breadcrumb);
+    if let Some((label, variant)) = header_badge {
+        header_row = header_row.child(Badge::new(label).variant(variant).build(k));
+    } else if s.settings_tab == SettingsTab::About {
+        header_row = header_row.child(
+            Badge::new(format!("v{CURRENT_APP_VERSION}"))
+                .variant(BadgeVariant::Subtle)
+                .mono()
+                .build(k),
+        );
+    }
+    header_row = header_row.child(
+        IconButton::new(&ic::CLOSE)
+            .variant(IconButtonVariant::Ghost)
+            .control_size(ControlSize::Regular)
+            .label("Close settings")
+            .on_press(|st: &mut AppState| st.request_close_settings())
+            .build(k)
+            .key("settings-close-btn"),
+    );
+
     let body = row()
         .key("settings-modal-body")
         .w_full()
@@ -3358,24 +3795,7 @@ pub fn build_dialog(
                 .min_w(0.0)
                 .h_full()
                 .min_h(0.0)
-                .child(
-                    row()
-                        .w_full()
-                        .px(24.0)
-                        .h(52.0)
-                        .gap(12.0)
-                        .center_y()
-                        .child(breadcrumb)
-                        .child(
-                            IconButton::new(&ic::CLOSE)
-                                .variant(IconButtonVariant::Ghost)
-                                .control_size(ControlSize::Regular)
-                                .label("Close settings")
-                                .on_press(|st: &mut AppState| st.request_close_settings())
-                                .build(k)
-                                .key("settings-close-btn"),
-                        ),
-                )
+                .child(header_row)
                 .child(Divider::horizontal().build(k))
                 .child(
                     col()

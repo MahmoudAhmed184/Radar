@@ -145,7 +145,7 @@ pub fn split_button(s: &AppState, job: &DesktopJob, k: &Kit, layer: &mut Vec<El>
             s.apply_policy.auto_submit_mode,
             job.job.platform,
             s.is_platform_auto_submit_enabled(job.job.platform),
-            s.apply_policy.global_paused,
+            s.apply_policy.pause_prefill_handoff,
         );
 
     let palette = SplitButtonPalette::success(k, true);
@@ -161,10 +161,10 @@ pub fn split_button(s: &AppState, job: &DesktopJob, k: &Kit, layer: &mut Vec<El>
             (ApplyAction::AiGenerateAndPrefill, true) => (
                 "Apply",
                 &ic::PROMPT,
-                "Apply (Auto-submit armed): AI Generate & Prefill (A)",
+                "Apply (Auto-submit armed): Propose with AI (A)",
             ),
             (ApplyAction::AiGenerateAndPrefill, false) => {
-                ("Apply", &ic::PROMPT, "Apply: AI Generate & Prefill (A)")
+                ("Apply", &ic::PROMPT, "Apply: Propose with AI (A)")
             }
             (ApplyAction::PrefillTemplate, true) => (
                 "Apply",
@@ -245,7 +245,7 @@ pub fn split_button(s: &AppState, job: &DesktopJob, k: &Kit, layer: &mut Vec<El>
                     if let Some(stage) = in_flight {
                         stage.label()
                     } else {
-                        "AI Prefill"
+                        "Propose with AI"
                     },
                     &ic::PROMPT,
                     k,
@@ -602,7 +602,7 @@ pub fn build_preview_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .key("prefill-preview-cancel-btn"),
         )
         .child(
-            Button::new("Copy & Open")
+            Button::new("Copy and Open")
                 .icon(&ic::COPY)
                 .variant(ButtonVariant::Neutral)
                 .on_press(|st: &mut AppState| st.copy_and_open_from_preview())

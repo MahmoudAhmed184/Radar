@@ -855,8 +855,8 @@ pub fn view(
                     ),
                     TrackedTab::Stopped => (
                         track_icon(false),
-                        "No stopped watches",
-                        "Untracked, closed, or completed watches will appear here.",
+                        "No stopped tracked jobs",
+                        "Untracked, closed, or completed tracked jobs will appear here.",
                     ),
                 },
                 SidebarView::Notes | SidebarView::Applications | SidebarView::Analytics => {
