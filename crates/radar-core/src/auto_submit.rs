@@ -370,6 +370,24 @@ fn evaluate_account_guardrails(
 pub fn evaluate_auto_submit_guardrails(
     input: &AutoSubmitGuardrailInput<'_>,
 ) -> AutoSubmitGuardrailVerdict {
+    evaluate_auto_submit_guardrails_inner(input, None)
+}
+
+/// Same fail-closed guardrail check as [`evaluate_auto_submit_guardrails`], except the
+/// button's own effective action and auto-submit setting control eligibility directly
+/// instead of `policy.auto_submit_mode`, `resolved.apply_action`, and `resolved.auto_submit`.
+pub fn evaluate_auto_submit_guardrails_for_button(
+    input: &AutoSubmitGuardrailInput<'_>,
+    effective_action: ApplyAction,
+    button_auto_submit: bool,
+) -> AutoSubmitGuardrailVerdict {
+    evaluate_auto_submit_guardrails_inner(input, Some((effective_action, button_auto_submit)))
+}
+
+fn evaluate_auto_submit_guardrails_inner(
+    input: &AutoSubmitGuardrailInput<'_>,
+    button_override: Option<(ApplyAction, bool)>,
+) -> AutoSubmitGuardrailVerdict {
     let mut failures = Vec::new();
     let mut allow_prefill = true;
     let platform = input.job.platform;
@@ -384,7 +402,11 @@ pub fn evaluate_auto_submit_guardrails(
         });
     }
 
-    if input.policy.auto_submit_mode == AutoSubmitMode::Off {
+    let enabled = match button_override {
+        Some((_, on)) => on,
+        None => input.policy.auto_submit_mode != AutoSubmitMode::Off,
+    };
+    if !enabled {
         failures.push(AutoSubmitGuardrailFailure::AutoSubmitDisabled);
     }
 
@@ -394,16 +416,24 @@ pub fn evaluate_auto_submit_guardrails(
         failures.push(AutoSubmitGuardrailFailure::PlatformDisabled { platform });
     }
 
+    let checked_action = match button_override {
+        Some((action, _)) => action,
+        None => input.resolved.apply_action.value,
+    };
     if !matches!(
-        input.resolved.apply_action.value,
+        checked_action,
         ApplyAction::PrefillTemplate | ApplyAction::AiGenerateAndPrefill
     ) {
         failures.push(AutoSubmitGuardrailFailure::ActionNotEligible {
-            action: input.resolved.apply_action.value,
+            action: checked_action,
         });
     }
 
-    if !input.resolved.auto_submit.value {
+    let rule_enabled = match button_override {
+        Some((_, on)) => on,
+        None => input.resolved.auto_submit.value,
+    };
+    if !rule_enabled {
         failures.push(AutoSubmitGuardrailFailure::RuleDisabled);
     }
 
@@ -931,6 +961,10 @@ mod tests {
         all_rule.categories.clear();
         let defaults = ApplyResolutionDefaults {
             default_apply_action: action,
+            app_apply_action: action,
+            notification_apply_action: action,
+            app_apply_auto_submit: false,
+            notification_apply_auto_submit: false,
             auto_submit_mode: AutoSubmitMode::RulesOnly,
             default_templates: &[],
             personas: &[],
@@ -1212,6 +1246,10 @@ mod tests {
         };
         let defaults = ApplyResolutionDefaults {
             default_apply_action: ApplyAction::AiGenerateAndPrefill,
+            app_apply_action: ApplyAction::AiGenerateAndPrefill,
+            notification_apply_action: ApplyAction::AiGenerateAndPrefill,
+            app_apply_auto_submit: false,
+            notification_apply_auto_submit: false,
             auto_submit_mode: AutoSubmitMode::Off,
             default_templates: &[],
             personas: &[],
@@ -1456,6 +1494,10 @@ mod tests {
             };
             let defaults = ApplyResolutionDefaults {
                 default_apply_action: ApplyAction::AiGenerateAndPrefill,
+                app_apply_action: ApplyAction::AiGenerateAndPrefill,
+                notification_apply_action: ApplyAction::AiGenerateAndPrefill,
+                app_apply_auto_submit: false,
+                notification_apply_auto_submit: false,
                 auto_submit_mode: AutoSubmitMode::RulesOnly,
                 default_templates: &[],
                 personas: &[],
