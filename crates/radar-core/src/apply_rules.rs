@@ -21,24 +21,28 @@ fn default_true() -> bool {
 }
 
 /// Action triggered by clicking the unified **Apply** button (or notification **Prefill**)
-/// when no saved draft already exists for the job (`#63`).
-///
-/// Later extended by `#165` with `ai_generate_and_prefill`.
+/// when no saved draft already exists for the job (`#63`, `#165`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApplyAction {
     #[default]
     PrefillTemplate,
     OpenPropose,
+    AiGenerateAndPrefill,
 }
 
 impl ApplyAction {
-    pub const ALL: [ApplyAction; 2] = [ApplyAction::PrefillTemplate, ApplyAction::OpenPropose];
+    pub const ALL: [ApplyAction; 3] = [
+        ApplyAction::PrefillTemplate,
+        ApplyAction::OpenPropose,
+        ApplyAction::AiGenerateAndPrefill,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
             ApplyAction::PrefillTemplate => "prefill_template",
             ApplyAction::OpenPropose => "open_propose",
+            ApplyAction::AiGenerateAndPrefill => "ai_generate_and_prefill",
         }
     }
 
@@ -46,6 +50,7 @@ impl ApplyAction {
         match self {
             ApplyAction::PrefillTemplate => "Prefill with template",
             ApplyAction::OpenPropose => "Open Composer",
+            ApplyAction::AiGenerateAndPrefill => "AI Generate & Prefill",
         }
     }
 
@@ -53,6 +58,7 @@ impl ApplyAction {
         match self {
             ApplyAction::PrefillTemplate => "Prefill",
             ApplyAction::OpenPropose => "Open Composer",
+            ApplyAction::AiGenerateAndPrefill => "AI Prefill",
         }
     }
 
@@ -60,12 +66,14 @@ impl ApplyAction {
         match self {
             ApplyAction::PrefillTemplate => 0,
             ApplyAction::OpenPropose => 1,
+            ApplyAction::AiGenerateAndPrefill => 2,
         }
     }
 
     pub fn from_index(idx: usize) -> Self {
         match idx {
             1 => ApplyAction::OpenPropose,
+            2 => ApplyAction::AiGenerateAndPrefill,
             _ => ApplyAction::PrefillTemplate,
         }
     }
@@ -84,6 +92,7 @@ impl FromStr for ApplyAction {
         match s.trim().to_ascii_lowercase().as_str() {
             "prefill_template" | "prefill" => Ok(ApplyAction::PrefillTemplate),
             "open_propose" | "propose" | "open_composer" => Ok(ApplyAction::OpenPropose),
+            "ai_generate_and_prefill" | "ai_prefill" => Ok(ApplyAction::AiGenerateAndPrefill),
             other => Err(format!("unknown apply action: {other}")),
         }
     }
@@ -1475,5 +1484,91 @@ mod tests {
         assert_eq!(ok.platforms, vec![Platform::Mostaql]);
         assert_eq!(ok.include_keywords, vec!["rust"]);
         assert_eq!(ok.persona_id, None);
+    }
+
+    #[test]
+    fn apply_action_supports_ai_generate_and_prefill_roundtrip_and_resolution() {
+        assert_eq!(ApplyAction::ALL.len(), 3);
+        for action in ApplyAction::ALL {
+            assert_eq!(ApplyAction::from_str(action.as_str()).unwrap(), action);
+            assert_eq!(ApplyAction::from_index(action.index()), action);
+            let json = serde_json::to_string(&action).unwrap();
+            assert_eq!(serde_json::from_str::<ApplyAction>(&json).unwrap(), action);
+        }
+        assert_eq!(
+            ApplyAction::from_str("ai_generate_and_prefill").unwrap(),
+            ApplyAction::AiGenerateAndPrefill
+        );
+        assert_eq!(
+            ApplyAction::from_str("ai_prefill").unwrap(),
+            ApplyAction::AiGenerateAndPrefill
+        );
+        assert_eq!(
+            ApplyAction::AiGenerateAndPrefill.as_str(),
+            "ai_generate_and_prefill"
+        );
+        assert_eq!(
+            ApplyAction::AiGenerateAndPrefill.display_name(),
+            "AI Generate & Prefill"
+        );
+        assert_eq!(
+            ApplyAction::AiGenerateAndPrefill.short_label(),
+            "AI Prefill"
+        );
+
+        // Verify rule stacking resolves AiGenerateAndPrefill along with persona, prompts, style & pricing.
+        let tpls = sample_templates();
+        let personas = sample_personas();
+        let sys = sample_system_prompts();
+        let pts = sample_prompt_templates();
+        let defaults = make_defaults(&tpls, &personas, &sys, &pts);
+        let en_job = make_job(
+            Platform::Mostaql,
+            "Build Rust API",
+            "Need Rust service",
+            Some("برمجة، تطوير المواقع والتطبيقات"),
+            Some((400.0, 800.0)),
+            Some(3),
+        );
+        let ctx = ApplyRuleMatchContext::from_job(&en_job, Some(88), &[]);
+        let rules = vec![
+            ApplyRule {
+                id: 1,
+                name: "AI VIP".into(),
+                enabled: true,
+                sort_order: 0,
+                apply_action: Some(ApplyAction::AiGenerateAndPrefill),
+                persona_id: Some("p-vip".into()),
+                prompt_template_id: Some(21),
+                price_position_pct: Some(70),
+                ..ApplyRule::default()
+            },
+            ApplyRule {
+                id: 2,
+                name: "Lower Stack".into(),
+                enabled: true,
+                sort_order: 1,
+                apply_action: Some(ApplyAction::OpenPropose),
+                system_prompt_id: Some(11),
+                include_style_examples: Some(true),
+                extra_days: Some(4),
+                ..ApplyRule::default()
+            },
+        ];
+        let resolved = resolve_apply_settings(&rules, &ctx, &defaults);
+        assert_eq!(
+            resolved.apply_action.value,
+            ApplyAction::AiGenerateAndPrefill
+        );
+        assert_eq!(resolved.persona.as_ref().unwrap().value.id, "p-vip");
+        assert_eq!(resolved.system_prompt.as_ref().unwrap().value.id, 11);
+        assert_eq!(resolved.prompt_template.as_ref().unwrap().value.id, 21);
+        assert!(resolved.include_style_examples.value);
+        assert_eq!(resolved.price_position_pct.value, 70);
+        assert_eq!(resolved.extra_days.value, 4);
+        assert_eq!(
+            resolved.summary_for_composer(),
+            "Rules: AI VIP, Lower Stack"
+        );
     }
 }
