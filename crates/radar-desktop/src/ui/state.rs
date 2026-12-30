@@ -59,12 +59,13 @@ use radar_core::{
     validate_update_server_url,
 };
 use radar_storage::{
-    AnalyticsQuery, AnalyticsReport, AnalyticsScope, AnalyticsTimeRange, AnalyticsTimezone,
-    DesktopStore, InboxCounts, InboxTabCounts, JobListFilter, JobListQuery, JobPage, JobPageCursor,
-    JobRowProjection, JobTrackedFilter, PlatformPreference, PostingTimeMode, ProfilePipelineRow,
-    SyncState, TrendMode, build_analytics_report_in_memory, build_search_text_norm,
-    default_backup_dir_for_db, normalize_note, parse_search_query, parse_settings_import_json,
-    restore_backup_into_path, validate_desktop_backup,
+    AnalyticsExtraInputs, AnalyticsQuery, AnalyticsReport, AnalyticsScope, AnalyticsTimeRange,
+    AnalyticsTimezone, BreakdownDimension, DesktopStore, InboxCounts, InboxTabCounts,
+    JobListFilter, JobListQuery, JobPage, JobPageCursor, JobRowProjection, JobTrackedFilter,
+    PlatformPreference, PostingTimeMode, ProfilePipelineRow, SyncState, TrendMode,
+    build_analytics_report_in_memory, build_search_text_norm, default_backup_dir_for_db,
+    normalize_note, parse_search_query, parse_settings_import_json, restore_backup_into_path,
+    validate_desktop_backup,
 };
 pub use radar_storage::{JobQualityFilter as QualityTierFilter, JobSortOrder as InboxSortOrder};
 use rune::{TextEdit, Tx, WakeKey};
@@ -176,9 +177,10 @@ pub enum AnalyticsTab {
     Overview,
     Market,
     Profiles,
+    Applications,
 }
 
-/// Independent state backing the read-only Analytics view (#17).
+/// Independent state backing the read-only Analytics view (#17, #9).
 pub struct AnalyticsState {
     pub tab: AnalyticsTab,
     pub filter_menu_open: bool,
@@ -192,6 +194,7 @@ pub struct AnalyticsState {
     pub platforms: Vec<Platform>,
     pub trend_mode: TrendMode,
     pub posting_time_mode: PostingTimeMode,
+    pub breakdown_dimension: BreakdownDimension,
     pub report: Option<AnalyticsReport>,
     pub loading: bool,
     pub error: Option<String>,
@@ -205,6 +208,11 @@ pub struct AnalyticsState {
     pub posting_hover: Option<usize>,
     pub category_hover: Option<usize>,
     pub skill_hover: Option<usize>,
+    pub speed_hover: Option<usize>,
+    pub avg_offer_hover: Option<usize>,
+    pub kafiil_price_hover: Option<usize>,
+    pub kafiil_duration_hover: Option<usize>,
+    pub comms_hover: Option<usize>,
 }
 
 impl AnalyticsState {
@@ -222,6 +230,7 @@ impl AnalyticsState {
             platforms: Vec::new(),
             trend_mode: TrendMode::default(),
             posting_time_mode: PostingTimeMode::default(),
+            breakdown_dimension: BreakdownDimension::default(),
             report: None,
             loading: false,
             error: None,
@@ -234,6 +243,11 @@ impl AnalyticsState {
             posting_hover: None,
             category_hover: None,
             skill_hover: None,
+            speed_hover: None,
+            avg_offer_hover: None,
+            kafiil_price_hover: None,
+            kafiil_duration_hover: None,
+            comms_hover: None,
         }
     }
 
@@ -8851,6 +8865,23 @@ impl AppState {
         self.analytics.tab = tab;
     }
 
+    pub fn set_analytics_breakdown_dimension(&mut self, dim: BreakdownDimension) {
+        self.analytics.breakdown_dimension = dim;
+    }
+
+    fn clear_analytics_hovers(&mut self) {
+        self.analytics.trend_hover = None;
+        self.analytics.budget_hover = None;
+        self.analytics.posting_hover = None;
+        self.analytics.category_hover = None;
+        self.analytics.skill_hover = None;
+        self.analytics.speed_hover = None;
+        self.analytics.avg_offer_hover = None;
+        self.analytics.kafiil_price_hover = None;
+        self.analytics.kafiil_duration_hover = None;
+        self.analytics.comms_hover = None;
+    }
+
     pub fn toggle_analytics_filter_menu(&mut self) {
         self.analytics.filter_menu_open = !self.analytics.filter_menu_open;
         if !self.analytics.filter_menu_open {
@@ -8881,11 +8912,7 @@ impl AppState {
         self.analytics.profile_ids.clear();
         self.analytics.profiles_search = TextEdit::new("");
         self.analytics.profiles_dropdown_open = false;
-        self.analytics.trend_hover = None;
-        self.analytics.budget_hover = None;
-        self.analytics.posting_hover = None;
-        self.analytics.category_hover = None;
-        self.analytics.skill_hover = None;
+        self.clear_analytics_hovers();
         self.refresh_analytics();
     }
 
@@ -8906,11 +8933,7 @@ impl AppState {
         if let Some(eng) = &self.engine {
             let _ = eng.store.set_analytics_time_range(range);
         }
-        self.analytics.trend_hover = None;
-        self.analytics.budget_hover = None;
-        self.analytics.posting_hover = None;
-        self.analytics.category_hover = None;
-        self.analytics.skill_hover = None;
+        self.clear_analytics_hovers();
         self.refresh_analytics();
     }
 
@@ -8950,11 +8973,7 @@ impl AppState {
         } else {
             self.analytics.platforms.push(platform);
         }
-        self.analytics.trend_hover = None;
-        self.analytics.budget_hover = None;
-        self.analytics.posting_hover = None;
-        self.analytics.category_hover = None;
-        self.analytics.skill_hover = None;
+        self.clear_analytics_hovers();
         self.refresh_analytics();
     }
 
@@ -9003,7 +9022,28 @@ impl AppState {
             });
         } else {
             self.analytics.loading = false;
-            match build_analytics_report_in_memory(&self.jobs, &self.profiles, &query) {
+            let flat_events: Vec<TrackedEvent> = self
+                .tracked_events
+                .values()
+                .flat_map(|v| v.iter().cloned())
+                .collect();
+            let flat_decisions: Vec<ApplyDecisionRecord> =
+                self.apply_decisions.values().cloned().collect();
+            let flat_sync_states: Vec<ProposalSyncState> =
+                self.proposal_sync_states.values().cloned().collect();
+            let extra = AnalyticsExtraInputs {
+                proposals: &self.sent_applications,
+                drafts: &self.all_drafts,
+                tracked_events: &flat_events,
+                apply_decisions: &flat_decisions,
+                apply_policy: Some(&self.apply_policy),
+                prompt_templates: &self.prompt_templates,
+                default_templates: &self.default_templates,
+                personas: &self.personas,
+                sync_states: &flat_sync_states,
+            };
+            match build_analytics_report_in_memory(&self.jobs, &self.profiles, Some(&extra), &query)
+            {
                 Ok(report) => {
                     self.analytics.error = None;
                     self.analytics.report = Some(report);
@@ -9388,6 +9428,473 @@ impl AppState {
                 notes: None,
             });
         }
+
+        // Enrich analytics demo jobs with platform-scoped bid comparison metadata.
+        for j in &mut self.jobs {
+            match j.job.platform {
+                Platform::Mostaql => {
+                    let m = radar_core::ClientMetrics {
+                        ongoing_communications: radar_core::MetricValue::Value((j.id as u32) % 5),
+                        avg_offer_amount: radar_core::MetricValue::Value(
+                            180.0 + ((j.id as f64 * 75.0) % 620.0),
+                        ),
+                        ..radar_core::ClientMetrics::default()
+                    };
+                    j.job.client_metrics_json = m.to_json_if_non_empty();
+                }
+                Platform::Kafiil => {
+                    let m = radar_core::ClientMetrics {
+                        avg_offer_amount: radar_core::MetricValue::Value(
+                            90.0 + ((j.id as f64 * 55.0) % 340.0),
+                        ),
+                        ..radar_core::ClientMetrics::default()
+                    };
+                    j.job.client_metrics_json = m.to_json_if_non_empty();
+                    j.job.agreed_price = Some(120.0 + ((j.id as f64 * 80.0) % 360.0));
+                    j.job.agreed_duration_days = Some(3 + ((j.id as u32 * 4) % 18));
+                }
+                _ => {}
+            }
+        }
+
+        // Ensure demo proposal #1 has submitted_at >= job #3 posted_at for realistic response speed.
+        if let Some(j3_posted) = self
+            .jobs
+            .iter()
+            .find(|j| j.id == 3)
+            .and_then(|j| j.job.posted_at)
+            && let Some(p1) = self.sent_applications.iter_mut().find(|p| p.id == 1)
+        {
+            p1.submitted_at = Some(j3_posted + Duration::minutes(12));
+        }
+
+        // Seed realistic outcomes across all 6 buckets, platforms, response speeds, and drafts.
+        self.sent_applications.extend([
+            ProposalRecord {
+                id: 101,
+                job_id: Some(10),
+                platform: Platform::Mostaql,
+                external_job_id: Some("2026-01".into()),
+                external_bid_id: Some("9101".into()),
+                source: ProposalOrigin::Extension,
+                project_title: "Rust Backend Sync Service".into(),
+                project_url: "https://mostaql.com/project/2026-01".into(),
+                status: ProposalStatus::Completed,
+                raw_status: Some("مكتمل".into()),
+                bid_amount: Some(420.0),
+                currency: Some("USD".into()),
+                duration_days: Some(8),
+                body: Some("Detailed Rust + SQLite delivery plan.".into()),
+                notes: None,
+                submitted_at: Some(
+                    self.jobs
+                        .iter()
+                        .find(|j| j.id == 10)
+                        .and_then(|j| j.job.posted_at)
+                        .unwrap_or(now - Duration::days(3))
+                        + Duration::minutes(25),
+                ),
+                last_seen_at: Some(now - Duration::hours(2)),
+                is_hidden: false,
+                is_pinned: false,
+                language: Some("en".into()),
+                skills: vec!["Rust".into(), "SQLite".into()],
+                category: Some("برمجة، تطوير المواقع والتطبيقات".into()),
+                outcome: Some(ProposalOutcome::Won),
+                created_at: now - Duration::days(3),
+                updated_at: now - Duration::hours(2),
+            },
+            ProposalRecord {
+                id: 102,
+                job_id: Some(11),
+                platform: Platform::Mostaql,
+                external_job_id: Some("2026-02".into()),
+                external_bid_id: Some("9102".into()),
+                source: ProposalOrigin::Extension,
+                project_title: "High-Throughput API Migration".into(),
+                project_url: "https://mostaql.com/project/2026-02".into(),
+                status: ProposalStatus::Excluded,
+                raw_status: Some("مستبعد".into()),
+                bid_amount: Some(1450.0),
+                currency: Some("USD".into()),
+                duration_days: Some(18),
+                body: Some("Architecture migration outline.".into()),
+                notes: None,
+                submitted_at: Some(
+                    self.jobs
+                        .iter()
+                        .find(|j| j.id == 11)
+                        .and_then(|j| j.job.posted_at)
+                        .unwrap_or(now - Duration::days(5))
+                        + Duration::hours(8),
+                ),
+                last_seen_at: Some(now - Duration::hours(6)),
+                is_hidden: false,
+                is_pinned: false,
+                language: Some("en".into()),
+                skills: vec!["Rust".into(), "API".into()],
+                category: Some("برمجة، تطوير المواقع والتطبيقات".into()),
+                outcome: Some(ProposalOutcome::Lost),
+                created_at: now - Duration::days(5),
+                updated_at: now - Duration::hours(6),
+            },
+            ProposalRecord {
+                id: 103,
+                job_id: Some(12),
+                platform: Platform::Mostaql,
+                external_job_id: Some("2026-03".into()),
+                external_bid_id: Some("9103".into()),
+                source: ProposalOrigin::Extension,
+                project_title: "RAG Knowledge Assistant".into(),
+                project_url: "https://mostaql.com/project/2026-03".into(),
+                status: ProposalStatus::Closed,
+                raw_status: Some("مغلق".into()),
+                bid_amount: Some(190.0),
+                currency: Some("USD".into()),
+                duration_days: Some(5),
+                body: Some("Python RAG pipeline proposal.".into()),
+                notes: None,
+                submitted_at: Some(
+                    self.jobs
+                        .iter()
+                        .find(|j| j.id == 12)
+                        .and_then(|j| j.job.posted_at)
+                        .unwrap_or(now - Duration::days(7))
+                        + Duration::hours(3),
+                ),
+                last_seen_at: Some(now - Duration::days(1)),
+                is_hidden: false,
+                is_pinned: false,
+                language: Some("ar".into()),
+                skills: vec!["Python".into(), "LLM".into()],
+                category: Some("ذكاء اصطناعي وتعلم الآلة".into()),
+                outcome: None,
+                created_at: now - Duration::days(7),
+                updated_at: now - Duration::days(1),
+            },
+            ProposalRecord {
+                id: 104,
+                job_id: Some(17),
+                platform: Platform::Khamsat,
+                external_job_id: Some("2026-08".into()),
+                external_bid_id: Some("9104".into()),
+                source: ProposalOrigin::Manual,
+                project_title: "تطوير سكربت أتمتة".into(),
+                project_url: "https://khamsat.com/requests/2026-08".into(),
+                status: ProposalStatus::Withdrawn,
+                raw_status: Some("منسحب".into()),
+                bid_amount: Some(75.0),
+                currency: Some("USD".into()),
+                duration_days: Some(3),
+                body: Some("عرض سريع لتنفيذ السكربت.".into()),
+                notes: None,
+                submitted_at: Some(
+                    self.jobs
+                        .iter()
+                        .find(|j| j.id == 17)
+                        .and_then(|j| j.job.posted_at)
+                        .unwrap_or(now - Duration::days(8))
+                        + Duration::hours(14),
+                ),
+                last_seen_at: Some(now - Duration::days(2)),
+                is_hidden: false,
+                is_pinned: false,
+                language: Some("ar".into()),
+                skills: vec![],
+                category: Some("برمجة".into()),
+                outcome: Some(ProposalOutcome::Withdrawn),
+                created_at: now - Duration::days(8),
+                updated_at: now - Duration::days(2),
+            },
+            ProposalRecord {
+                id: 105,
+                job_id: Some(22),
+                platform: Platform::Kafiil,
+                external_job_id: Some("2026-13".into()),
+                external_bid_id: Some("9105".into()),
+                source: ProposalOrigin::Extension,
+                project_title: "PostgreSQL Reporting Queries".into(),
+                project_url: "https://kafiil.com/project/2026-13".into(),
+                status: ProposalStatus::Pending,
+                raw_status: Some("بانتظار".into()),
+                bid_amount: Some(290.0),
+                currency: Some("USD".into()),
+                duration_days: Some(6),
+                body: Some("Indexing and SQL optimization plan.".into()),
+                notes: None,
+                submitted_at: Some(
+                    self.jobs
+                        .iter()
+                        .find(|j| j.id == 22)
+                        .and_then(|j| j.job.posted_at)
+                        .unwrap_or(now - Duration::days(4))
+                        + Duration::minutes(42),
+                ),
+                last_seen_at: Some(now - Duration::hours(1)),
+                is_hidden: false,
+                is_pinned: false,
+                language: Some("en".into()),
+                skills: vec!["SQL".into(), "PostgreSQL".into()],
+                category: Some("قواعد البيانات".into()),
+                outcome: None,
+                created_at: now - Duration::days(4),
+                updated_at: now - Duration::hours(1),
+            },
+            ProposalRecord {
+                id: 106,
+                job_id: Some(20),
+                platform: Platform::Nafezly,
+                external_job_id: Some("2026-11".into()),
+                external_bid_id: Some("9106".into()),
+                source: ProposalOrigin::Extension,
+                project_title: "Dockerized Rust Service".into(),
+                project_url: "https://nafezly.com/project/2026-11".into(),
+                status: ProposalStatus::Cancelled,
+                raw_status: Some("ملغي".into()),
+                bid_amount: Some(980.0),
+                currency: Some("USD".into()),
+                duration_days: Some(14),
+                body: Some("End-to-end Rust deployment proposal.".into()),
+                notes: None,
+                submitted_at: Some(
+                    self.jobs
+                        .iter()
+                        .find(|j| j.id == 20)
+                        .and_then(|j| j.job.posted_at)
+                        .unwrap_or(now - Duration::days(9))
+                        + Duration::days(2),
+                ),
+                last_seen_at: Some(now - Duration::days(3)),
+                is_hidden: false,
+                is_pinned: false,
+                language: Some("en".into()),
+                skills: vec!["Rust".into(), "Docker".into()],
+                category: Some("برمجة، تطوير المواقع والتطبيقات".into()),
+                outcome: None,
+                created_at: now - Duration::days(9),
+                updated_at: now - Duration::days(3),
+            },
+        ]);
+
+        self.all_drafts.extend([
+            ProposalDraft {
+                id: 101,
+                job_id: Some(10),
+                platform: Platform::Mostaql,
+                external_job_id: Some("2026-01".into()),
+                system_prompt_id: Some(1),
+                template_id: None,
+                prompt_template_id: Some(1),
+                draft_text: "Prefilled Rust backend proposal.".into(),
+                model_name: Some(DEFAULT_GEMINI_MODEL_ID.into()),
+                execution_mode: Some(ExecutionMode::DirectApi),
+                provider: Some("gemini".into()),
+                prompt_snapshot: None,
+                suggested_bid: Some(420.0),
+                suggested_days: Some(8),
+                currency: Some("USD".into()),
+                request_id: None,
+                error_reason: None,
+                expires_at: None,
+                user_edited: false,
+                style_example_ids: vec![],
+                linter_flags: vec![],
+                persona_id: Some("22222222-2222-4222-8222-222222222222".into()),
+                persona_name: Some("Rust and Extensions".into()),
+                status: DraftStatus::Prefilled,
+                created_at: now - Duration::days(3),
+                updated_at: now - Duration::days(3),
+            },
+            ProposalDraft {
+                id: 102,
+                job_id: Some(11),
+                platform: Platform::Mostaql,
+                external_job_id: Some("2026-02".into()),
+                system_prompt_id: Some(1),
+                template_id: None,
+                prompt_template_id: Some(2),
+                draft_text: "Concise API migration bid.".into(),
+                model_name: Some(DEFAULT_GEMINI_MODEL_ID.into()),
+                execution_mode: Some(ExecutionMode::WebBridge),
+                provider: Some("claude".into()),
+                prompt_snapshot: None,
+                suggested_bid: Some(1450.0),
+                suggested_days: Some(18),
+                currency: Some("USD".into()),
+                request_id: None,
+                error_reason: None,
+                expires_at: None,
+                user_edited: false,
+                style_example_ids: vec![],
+                linter_flags: vec![],
+                persona_id: Some("22222222-2222-4222-8222-222222222222".into()),
+                persona_name: Some("Rust and Extensions".into()),
+                status: DraftStatus::Prefilled,
+                created_at: now - Duration::days(5),
+                updated_at: now - Duration::days(5),
+            },
+            ProposalDraft {
+                id: 103,
+                job_id: Some(12),
+                platform: Platform::Mostaql,
+                external_job_id: Some("2026-03".into()),
+                system_prompt_id: Some(1),
+                template_id: None,
+                prompt_template_id: Some(3),
+                draft_text: "Failed RAG draft attempt.".into(),
+                model_name: Some(DEFAULT_GEMINI_MODEL_ID.into()),
+                execution_mode: Some(ExecutionMode::DirectApi),
+                provider: Some("gemini".into()),
+                prompt_snapshot: None,
+                suggested_bid: None,
+                suggested_days: None,
+                currency: Some("USD".into()),
+                request_id: None,
+                error_reason: Some("timeout".into()),
+                expires_at: None,
+                user_edited: false,
+                style_example_ids: vec![],
+                linter_flags: vec![],
+                persona_id: Some("11111111-1111-4111-8111-111111111111".into()),
+                persona_name: Some("Default".into()),
+                status: DraftStatus::Failed,
+                created_at: now - Duration::days(7),
+                updated_at: now - Duration::days(7),
+            },
+            ProposalDraft {
+                id: 104,
+                job_id: Some(22),
+                platform: Platform::Kafiil,
+                external_job_id: Some("2026-13".into()),
+                system_prompt_id: Some(1),
+                template_id: None,
+                prompt_template_id: Some(1),
+                draft_text: "Kafiil SQL tuning proposal.".into(),
+                model_name: Some(DEFAULT_GEMINI_MODEL_ID.into()),
+                execution_mode: Some(ExecutionMode::Prefill),
+                provider: Some("gemini".into()),
+                prompt_snapshot: None,
+                suggested_bid: Some(290.0),
+                suggested_days: Some(6),
+                currency: Some("USD".into()),
+                request_id: None,
+                error_reason: None,
+                expires_at: None,
+                user_edited: false,
+                style_example_ids: vec![],
+                linter_flags: vec![],
+                persona_id: Some("11111111-1111-4111-8111-111111111111".into()),
+                persona_name: Some("Default".into()),
+                status: DraftStatus::Prefilled,
+                created_at: now - Duration::days(4),
+                updated_at: now - Duration::days(4),
+            },
+        ]);
+
+        for (jid, score, tier, decision) in [
+            (
+                10,
+                88,
+                ScoreTier::High,
+                radar_core::ApplyDecisionKind::Apply,
+            ),
+            (
+                11,
+                72,
+                ScoreTier::Mid,
+                radar_core::ApplyDecisionKind::Review,
+            ),
+            (
+                12,
+                84,
+                ScoreTier::High,
+                radar_core::ApplyDecisionKind::Apply,
+            ),
+            (22, 58, ScoreTier::Low, radar_core::ApplyDecisionKind::Skip),
+            (
+                20,
+                90,
+                ScoreTier::High,
+                radar_core::ApplyDecisionKind::Apply,
+            ),
+        ] {
+            self.apply_decisions.insert(
+                jid,
+                ApplyDecisionRecord {
+                    id: jid,
+                    job_id: jid,
+                    rules_version: 1,
+                    profile_version: 1,
+                    stage1_passed: true,
+                    gate_failures: Vec::new(),
+                    score: Some(score),
+                    sub_scores: None,
+                    score_tier: Some(tier),
+                    decision,
+                    rationale: None,
+                    top_reasons: Vec::new(),
+                    risk_flags: Vec::new(),
+                    suggested_bid: None,
+                    suggested_days: None,
+                    model_name: None,
+                    job_content_hash: None,
+                    thinking_level: None,
+                    llm_refined: false,
+                    baseline_score: Some(score),
+                    baseline_sub_scores: None,
+                    baseline_score_tier: Some(tier),
+                    baseline_decision: Some(decision),
+                    refinement_mode: None,
+                    evaluated_at: now - Duration::days(2),
+                },
+            );
+        }
+
+        self.proposal_sync_states.insert(
+            Platform::Kafiil,
+            ProposalSyncState {
+                platform: Platform::Kafiil,
+                auth_status: ProposalSyncAuthStatus::Ok,
+                last_attempted_at: Some(now - Duration::minutes(20)),
+                last_synced_at: Some(now - Duration::minutes(20)),
+                last_error: None,
+                available_bids: Some(7),
+                active_projects_count: Some(0),
+                total_bids_count: Some(3),
+                waiting_bids_count: Some(1),
+                max_bids_limit: Some(10),
+                active_projects_is_manual: false,
+                quota_fetched_at: Some(now - Duration::minutes(20)),
+                quota_warning: None,
+            },
+        );
+
+        let demo_comms_events = self
+            .tracked_events
+            .entry("mostaql:2026-01".to_string())
+            .or_default();
+        for days_ago in [6_i64, 4, 2, 1] {
+            demo_comms_events.push(TrackedEvent {
+                event_seq_id: 100 + days_ago,
+                platform: Platform::Mostaql,
+                external_id: "2026-01".into(),
+                event_kind: if days_ago == 1 {
+                    radar_core::TrackedEventKind::StatusChanged
+                } else {
+                    radar_core::TrackedEventKind::CommsIncreased
+                },
+                changed_fields: Vec::new(),
+                is_high_signal: true,
+                snapshot: TrackedSnapshot {
+                    offers_count: Some(6 + (6 - days_ago) as u32),
+                    ongoing_communications: Some(1 + (6 - days_ago) as u32),
+                    ..Default::default()
+                },
+                recorded_at: now - Duration::days(days_ago),
+                job_title: Some("Rust Backend Sync Service".into()),
+            });
+        }
+
         self.open_analytics();
     }
 

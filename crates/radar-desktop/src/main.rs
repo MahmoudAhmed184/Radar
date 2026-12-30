@@ -2650,6 +2650,20 @@ fn main() {
                 s.seed_analytics_demo_data();
                 s.set_analytics_tab(radar_desktop::ui::state::AnalyticsTab::Profiles);
             }),
+            ("analytics-applications", |s: &mut AppState| {
+                s.seed_analytics_demo_data();
+                s.set_analytics_tab(radar_desktop::ui::state::AnalyticsTab::Applications);
+            }),
+            ("analytics-applications-light", |s: &mut AppState| {
+                s.seed_analytics_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                s.set_analytics_tab(radar_desktop::ui::state::AnalyticsTab::Applications);
+            }),
+            ("analytics-applications-khamsat", |s: &mut AppState| {
+                s.seed_analytics_demo_data();
+                s.toggle_analytics_platform(radar_core::Platform::Khamsat);
+                s.set_analytics_tab(radar_desktop::ui::state::AnalyticsTab::Applications);
+            }),
             ("analytics-empty", |s: &mut AppState| {
                 s.jobs.clear();
                 s.profiles.clear();

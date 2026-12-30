@@ -1,6 +1,7 @@
 pub mod ai_actions;
 pub mod ai_prefill;
 pub mod analytics;
+pub mod analytics_applications;
 pub mod applications;
 pub mod composer;
 pub mod filters;
@@ -677,7 +678,17 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     cx.caption_color(k.c.text_base);
     let chrome_insets = cx.chrome_insets();
     let integrated = chrome_insets.height > 0.0;
-    let main_w = cx.layout_size("main-pane").map_or(1068.0, |[w, _]| w);
+    let (win_w, _) = cx.window_size();
+    let sidebar_w = if s.sidebar.is_open() { 244.0 } else { 0.0 };
+    let fallback_main_w = if win_w > 1.0 {
+        (win_w - sidebar_w).max(0.0)
+    } else {
+        1068.0
+    };
+    let main_w = cx
+        .layout_size("main-pane")
+        .filter(|&[w, _]| w > 1.0)
+        .map_or(fallback_main_w, |[w, _]| w);
     let compact = main_w < 840.0;
     let mono_meta = k.ty.caption().mono();
     let mut layer: Vec<El> = Vec::new();
