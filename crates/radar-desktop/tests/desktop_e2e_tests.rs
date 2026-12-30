@@ -318,7 +318,7 @@ async fn end_to_end_scrape_sse_catchup_quiet_hours_and_local_fallback() {
     assert!(!health.config.is_platform_enabled(Platform::Khamsat));
 
     let local_inserted = engine
-        .poll_local_fallback_once(Platform::Khamsat)
+        .poll_local_scraper_once(MonitoringMode::Radar, Platform::Khamsat)
         .await
         .unwrap();
     assert!(
@@ -831,7 +831,7 @@ async fn local_fallback_persists_batch_before_dispatch_and_summarizes_four_or_mo
     );
     assert_eq!(
         engine1
-            .poll_local_fallback_once(Platform::Nafezly)
+            .poll_local_scraper_once(MonitoringMode::Radar, Platform::Nafezly)
             .await
             .unwrap(),
         3
@@ -850,7 +850,7 @@ async fn local_fallback_persists_batch_before_dispatch_and_summarizes_four_or_mo
     );
     assert_eq!(
         engine2
-            .poll_local_fallback_once(Platform::Nafezly)
+            .poll_local_scraper_once(MonitoringMode::Radar, Platform::Nafezly)
             .await
             .unwrap(),
         4
@@ -901,7 +901,7 @@ async fn sink_errors_record_failed_without_mutating_is_read_or_badge() {
     // Summary error on 4 local fallback jobs -> all 4 Failed, is_read = false, unread badge = 5.
     assert_eq!(
         engine
-            .poll_local_fallback_once(Platform::Nafezly)
+            .poll_local_scraper_once(MonitoringMode::Radar, Platform::Nafezly)
             .await
             .unwrap(),
         4
@@ -922,7 +922,7 @@ async fn sink_errors_record_failed_without_mutating_is_read_or_badge() {
     transport.set_listing(1, 600);
     assert_eq!(
         engine
-            .poll_local_fallback_once(Platform::Nafezly)
+            .poll_local_scraper_once(MonitoringMode::Radar, Platform::Nafezly)
             .await
             .unwrap(),
         1
@@ -1010,7 +1010,7 @@ async fn health_warnings_bypass_alerts_paused_outside_quiet_hours_and_suppress_d
     // while suppressing the OS popup.
     for _ in 0..3 {
         let _ = engine
-            .poll_local_fallback_once(Platform::Nafezly)
+            .poll_local_scraper_once(MonitoringMode::Radar, Platform::Nafezly)
             .await
             .unwrap();
         clock.advance(ChronoDuration::minutes(35));
@@ -1029,7 +1029,7 @@ async fn health_warnings_bypass_alerts_paused_outside_quiet_hours_and_suppress_d
     store.set_alerts_paused(true).unwrap();
     clock.set(Utc.with_ymd_and_hms(2026, 12, 24, 10, 0, 0).unwrap());
     let _ = engine
-        .poll_local_fallback_once(Platform::Nafezly)
+        .poll_local_scraper_once(MonitoringMode::Radar, Platform::Nafezly)
         .await
         .unwrap();
     assert_eq!(sink.health_warnings.lock().unwrap().len(), 2);
@@ -1038,7 +1038,7 @@ async fn health_warnings_bypass_alerts_paused_outside_quiet_hours_and_suppress_d
     store.set_alerts_paused(false).unwrap();
     clock.advance(ChronoDuration::hours(2));
     let _ = engine
-        .poll_local_fallback_once(Platform::Nafezly)
+        .poll_local_scraper_once(MonitoringMode::Radar, Platform::Nafezly)
         .await
         .unwrap();
     assert_eq!(sink.health_warnings.lock().unwrap().len(), 3);
@@ -1274,7 +1274,7 @@ async fn toggles_derive_server_state_skip_disabled_local_polling_and_handle_offl
     let hits_before = *req_count.lock().unwrap();
     assert_eq!(
         engine
-            .poll_local_fallback_once(Platform::Nafezly)
+            .poll_local_scraper_once(MonitoringMode::Radar, Platform::Nafezly)
             .await
             .unwrap(),
         0
@@ -1397,7 +1397,7 @@ async fn reenable_with_local_ip_quiet_seeds_across_failures_suppresses_summary_a
     //    - quiet-seed clears after success!
     transport.set_listing(4, 900);
     let seeded = engine
-        .poll_local_fallback_once(Platform::Nafezly)
+        .poll_local_scraper_once(MonitoringMode::Radar, Platform::Nafezly)
         .await
         .unwrap();
     assert_eq!(seeded, 4);
@@ -1417,7 +1417,7 @@ async fn reenable_with_local_ip_quiet_seeds_across_failures_suppresses_summary_a
     // 3. Subsequent poll returns 2 brand-new jobs -> notifies normally!
     transport.set_listing(2, 950);
     let live_count = engine
-        .poll_local_fallback_once(Platform::Nafezly)
+        .poll_local_scraper_once(MonitoringMode::Radar, Platform::Nafezly)
         .await
         .unwrap();
     assert_eq!(live_count, 2);
