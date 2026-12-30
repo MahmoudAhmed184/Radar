@@ -391,7 +391,7 @@ pub fn handle_notification_prefill(
             draft.suggested_bid.filter(|v| v.is_finite() && *v > 0.0),
             draft.suggested_days.filter(|d| *d > 0),
         )
-    } else if resolved.apply_action.value == ApplyAction::OpenPropose {
+    } else if resolved.notification_apply_action.value == ApplyAction::OpenPropose {
         tracing::info!(
             job_key = %job_key,
             summary = %resolved.summary_all(),
@@ -401,7 +401,7 @@ pub fn handle_notification_prefill(
             job_id: job.id,
             job_key: job.job.composite_key(),
         };
-    } else if resolved.apply_action.value == ApplyAction::AiGenerateAndPrefill {
+    } else if resolved.notification_apply_action.value == ApplyAction::AiGenerateAndPrefill {
         let ai_settings = deps.store.get_ai_settings().unwrap_or_default();
         if ai_settings.drafting.normalized_mode() == radar_core::ExecutionMode::DirectApi
             && !ai_settings.gemini_privacy_confirmed
@@ -415,9 +415,7 @@ pub fn handle_notification_prefill(
                 job_key: job.job.composite_key(),
             };
         }
-        let policy = deps.store.get_apply_policy().unwrap_or_default();
-        let auto_submit_requested = policy.auto_submit_mode != radar_core::AutoSubmitMode::Off
-            && resolved.auto_submit.value;
+        let auto_submit_requested = resolved.notification_apply_auto_submit.value;
         tracing::info!(
             job_key = %job_key,
             summary = %resolved.summary_all(),
@@ -543,9 +541,8 @@ pub fn handle_notification_prefill(
     }
 
     let apply_policy = deps.store.get_apply_policy().unwrap_or_default();
-    let auto_submit_intent = proposal_source == "template"
-        && apply_policy.auto_submit_mode != radar_core::AutoSubmitMode::Off
-        && resolved.auto_submit.value;
+    let auto_submit_intent =
+        proposal_source == "template" && resolved.notification_apply_auto_submit.value;
     let freelancer_profile = deps.store.get_freelancer_profile().unwrap_or_default();
     let sync_state = deps.store.get_proposal_sync_state(job.job.platform).ok();
     let cached_score = deps
@@ -573,30 +570,34 @@ pub fn handle_notification_prefill(
     );
 
     let verdict = auto_submit_intent.then(|| {
-        radar_core::evaluate_auto_submit_guardrails(&radar_core::AutoSubmitGuardrailInput {
-            job: &job.job,
-            is_applied: job.is_applied,
-            policy: &apply_policy,
-            profile: &freelancer_profile,
-            resolved: &resolved,
-            platform_auto_submit_enabled,
-            source: radar_core::AutoSubmitSource::Template,
-            proposal_text: &req.proposal_text,
-            generation_error: None,
-            bid_usd: req.amount,
-            delivery_days: req.delivery_days,
-            form_limits,
-            recurring_form: precheck.as_ref().is_some_and(|p| p.recurring_form),
-            cached_score,
-            sync_state: sync_state.as_ref(),
-            cairo_day_actions_count,
-            linter_min_chars,
-            pricing,
-            precheck_already_bid: precheck.as_ref().is_some_and(|p| p.already_bid),
-            precheck_login_required: precheck.as_ref().is_some_and(|p| p.login_required),
-            precheck_challenge_detected: false,
-            now,
-        })
+        radar_core::evaluate_auto_submit_guardrails_for_button(
+            &radar_core::AutoSubmitGuardrailInput {
+                job: &job.job,
+                is_applied: job.is_applied,
+                policy: &apply_policy,
+                profile: &freelancer_profile,
+                resolved: &resolved,
+                platform_auto_submit_enabled,
+                source: radar_core::AutoSubmitSource::Template,
+                proposal_text: &req.proposal_text,
+                generation_error: None,
+                bid_usd: req.amount,
+                delivery_days: req.delivery_days,
+                form_limits,
+                recurring_form: precheck.as_ref().is_some_and(|p| p.recurring_form),
+                cached_score,
+                sync_state: sync_state.as_ref(),
+                cairo_day_actions_count,
+                linter_min_chars,
+                pricing,
+                precheck_already_bid: precheck.as_ref().is_some_and(|p| p.already_bid),
+                precheck_login_required: precheck.as_ref().is_some_and(|p| p.login_required),
+                precheck_challenge_detected: false,
+                now,
+            },
+            resolved.notification_apply_action.value,
+            true,
+        )
     });
     let should_submit = verdict.as_ref().is_some_and(|v| v.allow_submit);
     let credit_before = sync_state.as_ref().and_then(|s| s.available_bids);

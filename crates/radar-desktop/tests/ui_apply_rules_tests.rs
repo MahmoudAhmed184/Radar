@@ -112,8 +112,9 @@ fn unified_apply_split_button_menu_items_shortcuts_and_draft_reuse() {
     s.prefill_transport = Some(transport.clone());
 
     // Job 1 in demo data HAS a saved draft (id=1). Job 2 has NO saved draft.
-    // Set default apply action to OpenPropose to verify saved draft reuse wins over open_propose!
+    // Set app apply action to OpenPropose to verify saved draft reuse wins over open_propose!
     s.default_apply_action = ApplyAction::OpenPropose;
+    s.app_apply_action = ApplyAction::OpenPropose;
     s.selected_job_id = Some(1);
 
     let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::default());
@@ -178,15 +179,18 @@ fn unified_apply_split_button_menu_items_shortcuts_and_draft_reuse() {
         rt.frame(1.0 / 60.0);
     }
 
-    // 4. Main Apply on Job 2 with default_apply_action == OpenPropose opens Composer directly.
+    // 4. Main Apply on Job 2 with app_apply_action == OpenPropose opens Composer directly.
     tap(&mut rt, "apply-btn");
     assert!(rt.state.composer.is_some());
     assert_eq!(rt.state.composer.as_ref().unwrap().job_id, 2);
     assert_eq!(transport.calls().len(), 1);
     rt.update(|st, _| st.composer = None);
 
-    // 5. Switch default_apply_action to PrefillTemplate; `P` shortcut still opens Composer directly!
-    rt.update(|st, _| st.default_apply_action = ApplyAction::PrefillTemplate);
+    // 5. Switch app_apply_action to PrefillTemplate; `P` shortcut still opens Composer directly!
+    rt.update(|st, _| {
+        st.default_apply_action = ApplyAction::PrefillTemplate;
+        st.app_apply_action = ApplyAction::PrefillTemplate;
+    });
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);
     }
@@ -251,7 +255,11 @@ fn preview_edit_in_composer_rule_summary_and_scoped_one_time_overrides() {
         min_score: None,
         filter_profile_id: None,
         apply_action: Some(ApplyAction::PrefillTemplate),
+        app_apply_action: None,
+        notification_apply_action: None,
         auto_submit: None,
+        app_apply_auto_submit: None,
+        notification_apply_auto_submit: None,
         auto_apply_on_arrival: None,
         default_template_id: Some(20),
         persona_id: Some(en_persona_id.clone()),
@@ -602,6 +610,8 @@ fn auto_submit_settings_confirm_dialog_kill_switch_khamsat_lock_indicator_and_au
         .id;
     s.selected_job_id = Some(mostaql_job_id);
     s.default_apply_action = ApplyAction::PrefillTemplate;
+    s.app_apply_action = ApplyAction::PrefillTemplate;
+    s.app_apply_auto_submit = false;
 
     let mut rt = Runtime::new(s, view, (1280.0, 900.0), Env::default());
     rt.poll = Some(poll);
@@ -664,15 +674,25 @@ fn auto_submit_settings_confirm_dialog_kill_switch_khamsat_lock_indicator_and_au
     assert!(!rt.state.is_platform_auto_submit_enabled(Platform::Khamsat));
     assert!(rt.state.is_platform_auto_submit_enabled(Platform::Mostaql));
 
-    // Return to main view: indicator now appears when armed!
+    // Return to main view: indicator stays off until App Apply button's own auto-submit toggle is on.
     rt.update(|st, _| st.settings_open = false);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(!has_elem(&rt, "apply-auto-submit-indicator"));
+
+    // Turning on App Apply auto-submit in Scoring arms the indicator directly even if Global mode is Off.
+    rt.update(|st, _| {
+        st.set_auto_submit_mode_now(AutoSubmitMode::Off);
+        st.set_app_apply_auto_submit_now(true);
+    });
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);
     }
     assert!(has_elem(&rt, "apply-auto-submit-indicator"));
 
-    // Instant 1-click kill switch back to Off needs NO confirmation dialog and hides indicator.
-    rt.update(|st, _| st.request_auto_submit_mode(AutoSubmitMode::Off));
+    // Turning App Apply auto-submit back off hides the indicator immediately.
+    rt.update(|st, _| st.set_app_apply_auto_submit_now(false));
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);
     }
@@ -745,4 +765,101 @@ fn auto_submit_settings_confirm_dialog_kill_switch_khamsat_lock_indicator_and_au
         rt.frame(1.0 / 60.0);
     }
     assert!(has_elem(&rt, "ar-prev-auto-apply"));
+}
+
+#[test]
+fn scoring_and_notifications_button_defaults_and_rule_overrides_are_independent() {
+    let mut s = demo_state();
+    s.all_drafts.clear();
+    let transport = RecordingPrefillTransport::new();
+    s.prefill_transport = Some(transport.clone());
+
+    // Keep global default_apply_action & rule.apply_action set to AI — they must NOT shadow
+    // app_apply_action or notification_apply_action!
+    s.default_apply_action = ApplyAction::AiGenerateAndPrefill;
+    s.app_apply_action = ApplyAction::OpenPropose;
+    s.notification_apply_action = ApplyAction::PrefillTemplate;
+    s.app_apply_auto_submit = false;
+    s.notification_apply_auto_submit = true;
+    s.apply_policy.set_all_workflow_paused(false, None);
+    s.apply_policy.auto_submit_mode = radar_core::AutoSubmitMode::Off;
+    if let Some(p) = s
+        .platform_preferences
+        .iter_mut()
+        .find(|p| p.platform == Platform::Mostaql)
+    {
+        p.auto_submit_enabled = true;
+    }
+    let job_id = s
+        .jobs
+        .iter()
+        .find(|j| j.job.platform == Platform::Mostaql && !j.is_applied)
+        .unwrap()
+        .id;
+    s.selected_job_id = Some(job_id);
+    s.apply_rules = vec![ApplyRule {
+        id: 50,
+        name: "AI Arrival Only".into(),
+        enabled: true,
+        sort_order: 0,
+        apply_action: Some(ApplyAction::AiGenerateAndPrefill),
+        ..ApplyRule::default()
+    }];
+
+    let mut rt = Runtime::new(s, view, (1280.0, 900.0), Env::default());
+    rt.poll = Some(poll);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    // Main Apply follows app_apply_action (OpenPropose), ignoring rule.apply_action (AI).
+    assert!(!has_elem(&rt, "apply-auto-submit-indicator"));
+    tap(&mut rt, "apply-btn");
+    assert_eq!(rt.state.composer.as_ref().map(|c| c.job_id), Some(job_id));
+    assert!(transport.calls().is_empty());
+
+    // A rule overriding app_apply_action + app_apply_auto_submit overrides Scoring defaults for matching jobs.
+    rt.update(|st, _| {
+        st.composer = None;
+        st.apply_rules[0].app_apply_action = Some(ApplyAction::PrefillTemplate);
+        st.apply_rules[0].app_apply_auto_submit = Some(true);
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(has_elem(&rt, "apply-auto-submit-indicator"));
+    tap(&mut rt, "apply-btn");
+    assert!(rt.state.composer.is_none());
+    assert_eq!(transport.calls().len(), 1);
+
+    // Settings -> Scoring exposes the App Apply button dropdown + toggle.
+    rt.update(|st, _| st.open_settings(SettingsTab::Scoring));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(has_elem(&rt, "scoring-app-apply-action-select-trigger"));
+    assert!(has_elem(&rt, "scoring-app-apply-auto-submit-toggle"));
+
+    // Settings -> Notifications exposes the Popup Prefill button dropdown + toggle.
+    rt.update(|st, _| st.open_settings(SettingsTab::Notifications));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.update(|_, tx| tx.scroll_to_y("settings-pane-scroll", 900.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(has_elem(&rt, "notif-apply-action-select-trigger"));
+    assert!(has_elem(&rt, "notif-apply-auto-submit-toggle"));
+
+    // Apply Rules Quick Preview shows all 5 action/auto-submit rows.
+    rt.update(|st, _| st.open_settings(SettingsTab::ApplyRules));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(has_elem(&rt, "ar-prev-action"));
+    assert!(has_elem(&rt, "ar-prev-app-action"));
+    assert!(has_elem(&rt, "ar-prev-app-auto-submit"));
+    assert!(has_elem(&rt, "ar-prev-notif-action"));
+    assert!(has_elem(&rt, "ar-prev-notif-auto-submit"));
 }

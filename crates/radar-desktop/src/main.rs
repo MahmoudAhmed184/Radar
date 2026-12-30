@@ -2104,6 +2104,8 @@ fn main() {
                 s.all_drafts.clear();
                 s.apply_rules.clear();
                 s.default_apply_action = radar_core::ApplyAction::PrefillTemplate;
+                s.app_apply_action = radar_core::ApplyAction::PrefillTemplate;
+                s.app_apply_auto_submit = true;
                 s.apply_policy.set_all_workflow_paused(false, None);
                 s.apply_policy.auto_submit_mode = radar_core::AutoSubmitMode::DefaultOn;
                 if let Some(p) = s
@@ -2216,6 +2218,7 @@ fn main() {
             ("apply-menu-ai-prefill", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.default_apply_action = radar_core::ApplyAction::AiGenerateAndPrefill;
+                s.app_apply_action = radar_core::ApplyAction::AiGenerateAndPrefill;
                 s.selected_job_id = Some(2);
                 s.dismiss_all_toasts();
                 s.apply_menu_open = true;

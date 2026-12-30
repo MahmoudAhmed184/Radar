@@ -628,9 +628,7 @@ pub fn build_ai_prefill_input_from_store(
         .flatten();
     let form_limits_cache = bridge_server.form_limits_cache();
     let now_for_cap = engine.now_utc();
-    let auto_submit = (auto_submit_requested
-        && apply_policy.auto_submit_mode != AutoSubmitMode::Off
-        && resolved.auto_submit.value)
+    let auto_submit = (auto_submit_requested && resolved.notification_apply_auto_submit.value)
         .then(|| {
             let profile = store.get_freelancer_profile().unwrap_or_default();
             let platform_auto_submit_enabled = store
@@ -757,6 +755,16 @@ async fn run_bridge_ai_generate(
 
 /// Executes the full **AI Generate & Prefill** pipeline off the UI thread:
 /// precheck -> generate (+ conditional offer estimate) -> FK-safe draft save -> browser prefill.
+fn auto_submit_ctx_armed(ctx: &AiPrefillAutoSubmitContext) -> bool {
+    match ctx.trigger {
+        AutoSubmitTrigger::App => ctx.resolved.app_apply_auto_submit.value,
+        AutoSubmitTrigger::Notification => ctx.resolved.notification_apply_auto_submit.value,
+        AutoSubmitTrigger::Arrival => {
+            ctx.policy.auto_submit_mode != AutoSubmitMode::Off && ctx.resolved.auto_submit.value
+        }
+    }
+}
+
 pub async fn run_ai_prefill_pipeline(
     input: AiPrefillPipelineInput,
     mut on_event: impl FnMut(AiPrefillPipelineEvent) + Send,
@@ -810,26 +818,24 @@ pub async fn run_ai_prefill_pipeline(
                     .clone()
                     .unwrap_or_else(|| format!("{}:{}", platform.as_str(), input.meta.job_id));
                 let auto_submit_audit = input.auto_submit.as_ref().and_then(|ctx| {
-                    (ctx.policy.auto_submit_mode != AutoSubmitMode::Off
-                        && ctx.resolved.auto_submit.value)
-                        .then(|| {
-                            record_pipeline_audit(PipelineAuditBuild {
-                                store: input.store.as_ref(),
-                                ctx,
-                                job_key: &audit_key,
-                                model_name: input.meta.model_name.clone(),
-                                score: ctx.cached_score,
-                                linter_flags: Vec::new(),
-                                action_taken: AUTO_SUBMIT_ACTION_BLOCKED_ABORTED,
-                                gate_failure_reasons: vec![
-                                    "You have already submitted a proposal on this project."
-                                        .to_string(),
-                                ],
-                                error_code: Some("already_bid".to_string()),
-                                response_excerpt: None,
-                                now,
-                            })
+                    auto_submit_ctx_armed(ctx).then(|| {
+                        record_pipeline_audit(PipelineAuditBuild {
+                            store: input.store.as_ref(),
+                            ctx,
+                            job_key: &audit_key,
+                            model_name: input.meta.model_name.clone(),
+                            score: ctx.cached_score,
+                            linter_flags: Vec::new(),
+                            action_taken: AUTO_SUBMIT_ACTION_BLOCKED_ABORTED,
+                            gate_failure_reasons: vec![
+                                "You have already submitted a proposal on this project."
+                                    .to_string(),
+                            ],
+                            error_code: Some("already_bid".to_string()),
+                            response_excerpt: None,
+                            now,
                         })
+                    })
                 });
                 let outcome = AiPrefillPipelineOutcome::AlreadyBid {
                     reason: "You have already submitted a proposal on this project.".to_string(),
@@ -857,23 +863,21 @@ pub async fn run_ai_prefill_pipeline(
                 .clone()
                 .unwrap_or_else(|| format!("{}:{}", platform.as_str(), input.meta.job_id));
             input.auto_submit.as_ref().and_then(|ctx| {
-                (ctx.policy.auto_submit_mode != AutoSubmitMode::Off
-                    && ctx.resolved.auto_submit.value)
-                    .then(|| {
-                        record_pipeline_audit(PipelineAuditBuild {
-                            store: input.store.as_ref(),
-                            ctx,
-                            job_key: &audit_key,
-                            model_name: input.meta.model_name.clone(),
-                            score: ctx.cached_score,
-                            linter_flags: flags,
-                            action_taken: AUTO_SUBMIT_ACTION_BLOCKED_ABORTED,
-                            gate_failure_reasons: vec![reason.to_string()],
-                            error_code: Some(code.to_string()),
-                            response_excerpt: None,
-                            now,
-                        })
+                auto_submit_ctx_armed(ctx).then(|| {
+                    record_pipeline_audit(PipelineAuditBuild {
+                        store: input.store.as_ref(),
+                        ctx,
+                        job_key: &audit_key,
+                        model_name: input.meta.model_name.clone(),
+                        score: ctx.cached_score,
+                        linter_flags: flags,
+                        action_taken: AUTO_SUBMIT_ACTION_BLOCKED_ABORTED,
+                        gate_failure_reasons: vec![reason.to_string()],
+                        error_code: Some(code.to_string()),
+                        response_excerpt: None,
+                        now,
                     })
+                })
             })
         };
     if mode == ExecutionMode::DirectApi {
@@ -1312,36 +1316,47 @@ pub async fn run_ai_prefill_pipeline(
 
     // 6. Evaluate optional `#166` auto-submit guardrails strictly before dispatch.
     let auto_submit_verdict = input.auto_submit.as_ref().and_then(|ctx| {
-        (ctx.policy.auto_submit_mode != AutoSubmitMode::Off && ctx.resolved.auto_submit.value).then(
-            || {
-                evaluate_auto_submit_guardrails(&AutoSubmitGuardrailInput {
-                    job: &input.job,
-                    is_applied: ctx.is_applied,
-                    policy: &ctx.policy,
-                    profile: &ctx.profile,
-                    resolved: &ctx.resolved,
-                    platform_auto_submit_enabled: ctx.platform_auto_submit_enabled,
-                    source: AutoSubmitSource::AiGenerated,
-                    proposal_text: &proposal_text,
-                    generation_error: None,
-                    bid_usd: req.amount,
-                    delivery_days: req.delivery_days,
-                    form_limits: final_limits,
-                    recurring_form: precheck_opt.as_ref().is_some_and(|p| p.recurring_form),
-                    cached_score: ctx.cached_score,
-                    sync_state: ctx.sync_state.as_ref(),
-                    cairo_day_actions_count: ctx.cairo_day_actions_count,
-                    linter_min_chars: input.proposal_linter_min_chars,
-                    pricing: input.meta.pricing,
-                    precheck_already_bid: precheck_opt.as_ref().is_some_and(|p| p.already_bid),
-                    precheck_login_required: precheck_opt
-                        .as_ref()
-                        .is_some_and(|p| p.login_required),
-                    precheck_challenge_detected: false,
-                    now: now_done,
-                })
-            },
-        )
+        auto_submit_ctx_armed(ctx).then(|| {
+            let guardrail_input = AutoSubmitGuardrailInput {
+                job: &input.job,
+                is_applied: ctx.is_applied,
+                policy: &ctx.policy,
+                profile: &ctx.profile,
+                resolved: &ctx.resolved,
+                platform_auto_submit_enabled: ctx.platform_auto_submit_enabled,
+                source: AutoSubmitSource::AiGenerated,
+                proposal_text: &proposal_text,
+                generation_error: None,
+                bid_usd: req.amount,
+                delivery_days: req.delivery_days,
+                form_limits: final_limits,
+                recurring_form: precheck_opt.as_ref().is_some_and(|p| p.recurring_form),
+                cached_score: ctx.cached_score,
+                sync_state: ctx.sync_state.as_ref(),
+                cairo_day_actions_count: ctx.cairo_day_actions_count,
+                linter_min_chars: input.proposal_linter_min_chars,
+                pricing: input.meta.pricing,
+                precheck_already_bid: precheck_opt.as_ref().is_some_and(|p| p.already_bid),
+                precheck_login_required: precheck_opt.as_ref().is_some_and(|p| p.login_required),
+                precheck_challenge_detected: false,
+                now: now_done,
+            };
+            match ctx.trigger {
+                AutoSubmitTrigger::App => radar_core::evaluate_auto_submit_guardrails_for_button(
+                    &guardrail_input,
+                    ctx.resolved.app_apply_action.value,
+                    true,
+                ),
+                AutoSubmitTrigger::Notification => {
+                    radar_core::evaluate_auto_submit_guardrails_for_button(
+                        &guardrail_input,
+                        ctx.resolved.notification_apply_action.value,
+                        true,
+                    )
+                }
+                AutoSubmitTrigger::Arrival => evaluate_auto_submit_guardrails(&guardrail_input),
+            }
+        })
     });
     let submit_sent = auto_submit_verdict.as_ref().is_some_and(|v| v.allow_submit);
     let auto_submit_failure_reasons = auto_submit_verdict

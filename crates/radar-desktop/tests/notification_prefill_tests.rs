@@ -1111,6 +1111,7 @@ fn notification_prefill_follows_apply_rules_open_propose_and_reuses_saved_drafts
             enabled: true,
             platforms: vec![Platform::Mostaql],
             apply_action: Some(ApplyAction::OpenPropose),
+            notification_apply_action: Some(ApplyAction::OpenPropose),
             price_position_pct: Some(80),
             extra_days: Some(3),
             ..ApplyRule::default()
@@ -1124,6 +1125,7 @@ fn notification_prefill_follows_apply_rules_open_propose_and_reuses_saved_drafts
             platforms: vec![Platform::Nafezly],
             language: Some(PersonaLanguage::En),
             apply_action: Some(ApplyAction::PrefillTemplate),
+            notification_apply_action: Some(ApplyAction::PrefillTemplate),
             default_template_id: Some(rust_tpl.id),
             price_position_pct: Some(50),
             extra_days: Some(4),
@@ -1266,6 +1268,7 @@ fn notification_prefill_returns_ai_generate_and_prefill_when_no_saved_draft_exis
             enabled: true,
             platforms: vec![Platform::Mostaql],
             apply_action: Some(ApplyAction::AiGenerateAndPrefill),
+            notification_apply_action: Some(ApplyAction::AiGenerateAndPrefill),
             ..ApplyRule::default()
         })
         .unwrap();
@@ -1363,6 +1366,7 @@ fn notification_auto_submit_passes_blocks_safely_excludes_saved_drafts_and_handl
         store
             .set_auto_submit_settings(AutoSubmitMode::DefaultOn, Some(50), now)
             .unwrap();
+        store.set_notification_apply_auto_submit(true).unwrap();
         store
             .set_platform_auto_submit_enabled(Platform::Mostaql, true)
             .unwrap();
@@ -1421,6 +1425,7 @@ fn notification_auto_submit_passes_blocks_safely_excludes_saved_drafts_and_handl
         store
             .set_auto_submit_settings(AutoSubmitMode::DefaultOn, Some(99), now)
             .unwrap();
+        store.set_notification_apply_auto_submit(true).unwrap();
         store
             .set_platform_auto_submit_enabled(Platform::Mostaql, true)
             .unwrap();
@@ -1478,6 +1483,7 @@ fn notification_auto_submit_passes_blocks_safely_excludes_saved_drafts_and_handl
         store
             .set_auto_submit_settings(AutoSubmitMode::DefaultOn, None, now)
             .unwrap();
+        store.set_notification_apply_auto_submit(true).unwrap();
         store
             .set_platform_auto_submit_enabled(Platform::Mostaql, true)
             .unwrap();
@@ -1560,6 +1566,7 @@ fn notification_auto_submit_passes_blocks_safely_excludes_saved_drafts_and_handl
         store
             .set_auto_submit_settings(AutoSubmitMode::DefaultOn, None, now)
             .unwrap();
+        store.set_notification_apply_auto_submit(true).unwrap();
         store
             .set_platform_auto_submit_enabled(Platform::Mostaql, true)
             .unwrap();
@@ -1585,4 +1592,103 @@ fn notification_auto_submit_passes_blocks_safely_excludes_saved_drafts_and_handl
             "saved draft reuse must stay prefill-only"
         );
     }
+}
+
+#[test]
+fn notification_defaults_and_rule_overrides_are_independent_of_app_and_global_mode() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = DesktopStore::open(dir.path().join("notif-indep.db")).unwrap();
+    let now = Utc::now();
+    let clock = FixedClock(now);
+    let sink = RecordingSink::default();
+    let clipboard = MemoryClipboard::default();
+    let launcher = RecordingUrlLauncher::default();
+    let transport = ScriptedTransport::new(AutofillDispatchOutcome::Prefilled {
+        request_id: "np-ind-1".into(),
+        tab_url: Some("https://mostaql.com/project/77011".into()),
+        form_limits: None,
+    });
+    let job_id = insert_job(
+        &store,
+        1,
+        sample_job(
+            Platform::Mostaql,
+            "77011",
+            "https://mostaql.com/project/77011",
+        ),
+    );
+    store
+        .create_default_template(
+            "Global Static",
+            None,
+            "Hello, I have built several production Rust backend APIs with SQLite and Tokio and can deliver this cleanly.",
+            true,
+        )
+        .unwrap();
+    store
+        .set_default_apply_action(radar_core::ApplyAction::AiGenerateAndPrefill)
+        .unwrap();
+    store
+        .set_app_apply_action(radar_core::ApplyAction::OpenPropose)
+        .unwrap();
+    store.set_app_apply_auto_submit(false).unwrap();
+    store
+        .set_notification_apply_action(radar_core::ApplyAction::PrefillTemplate)
+        .unwrap();
+    store.set_notification_apply_auto_submit(true).unwrap();
+    store
+        .set_platform_auto_submit_enabled(Platform::Mostaql, true)
+        .unwrap();
+    store
+        .update_account_quota_readback(Platform::Mostaql, Some(10), None, now)
+        .unwrap();
+    store
+        .set_auto_submit_settings(radar_core::AutoSubmitMode::Off, Some(50), now)
+        .unwrap();
+    let rule = store
+        .create_apply_rule(&radar_core::ApplyRule {
+            name: "Arrival AI Rule".into(),
+            enabled: true,
+            apply_action: Some(radar_core::ApplyAction::AiGenerateAndPrefill),
+            ..radar_core::ApplyRule::default()
+        })
+        .unwrap();
+
+    let deps = NotificationPrefillDeps {
+        store: &store,
+        clock: &clock,
+        sink: &sink,
+        transport: &transport,
+        clipboard: &clipboard,
+        launcher: &launcher,
+        bridge_enabled: true,
+        proposal_sync_trigger: None,
+        form_limits_cache: None,
+        auth_fetch: None,
+    };
+
+    // 1. rule.apply_action=AI and global auto_submit_mode=Off must NOT override notification's own settings.
+    let out1 = handle_notification_prefill(&deps, "mostaql:77011", None);
+    assert!(matches!(
+        out1,
+        NotificationPrefillOutcome::Dispatched {
+            proposal_source: "template",
+            ..
+        }
+    ));
+    assert!(
+        transport.calls.lock().unwrap()[0].1,
+        "notification_apply_auto_submit=true must arm submit even when global auto_submit_mode=Off; audit={:?}",
+        store.list_automation_audit_log(10).unwrap()
+    );
+
+    // 2. Explicit rule override on notification_apply_action overrides Notifications default to OpenComposer.
+    let mut updated = rule;
+    updated.notification_apply_action = Some(radar_core::ApplyAction::OpenPropose);
+    store.update_apply_rule(&updated).unwrap();
+    let out2 = handle_notification_prefill(&deps, "mostaql:77011", None);
+    assert!(matches!(
+        out2,
+        NotificationPrefillOutcome::OpenComposer { job_id: id, .. } if id == job_id
+    ));
 }

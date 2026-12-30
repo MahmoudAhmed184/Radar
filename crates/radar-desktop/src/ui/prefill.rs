@@ -137,12 +137,13 @@ pub fn split_button(s: &AppState, job: &DesktopJob, k: &Kit, layer: &mut Vec<El>
     let has_saved_draft = s.reusable_draft_for_job(job).is_some();
     let in_flight = s.ai_prefill_in_flight.get(&job_id);
     let resolved = s.resolve_apply_settings_for_job(job);
-    let resolved_action = resolved.apply_action.value;
+    let resolved_action = resolved.app_apply_action.value;
     let auto_submit_armed = !has_saved_draft
         && in_flight.is_none()
         && !job.is_applied
-        && resolved.is_auto_submit_armed(
-            s.apply_policy.auto_submit_mode,
+        && resolved.is_button_auto_submit_armed(
+            resolved_action,
+            resolved.app_apply_auto_submit.value,
             job.job.platform,
             s.is_platform_auto_submit_enabled(job.job.platform),
             s.apply_policy.pause_prefill_handoff,
@@ -1430,7 +1431,7 @@ impl AppState {
             return;
         }
         let resolved = self.resolve_apply_settings_for_job(&job);
-        match resolved.apply_action.value {
+        match resolved.app_apply_action.value {
             ApplyAction::OpenPropose => self.open_composer_for_job(job_id),
             ApplyAction::PrefillTemplate => {
                 self.execute_prefill_template(job_id, false, false, None, true)
@@ -1551,9 +1552,17 @@ impl AppState {
             llm_model,
             now,
         } = input;
-        if self.apply_policy.auto_submit_mode == radar_core::AutoSubmitMode::Off
-            || !resolved.auto_submit.value
-        {
+        let armed = match trigger {
+            radar_core::AutoSubmitTrigger::App => resolved.app_apply_auto_submit.value,
+            radar_core::AutoSubmitTrigger::Notification => {
+                resolved.notification_apply_auto_submit.value
+            }
+            radar_core::AutoSubmitTrigger::Arrival => {
+                self.apply_policy.auto_submit_mode != radar_core::AutoSubmitMode::Off
+                    && resolved.auto_submit.value
+            }
+        };
+        if !armed {
             return None;
         }
         let sync_state = self.proposal_sync_states.get(&job.job.platform);
@@ -1565,32 +1574,49 @@ impl AppState {
             .unwrap_or(0);
         let form_limits = self.form_limits_for_job(&job.job);
         let pricing = resolved.pricing_config();
-        let verdict =
-            radar_core::evaluate_auto_submit_guardrails(&radar_core::AutoSubmitGuardrailInput {
-                job: &job.job,
-                is_applied: job.is_applied,
-                policy: &self.apply_policy,
-                profile: &self.freelancer_profile,
-                resolved,
-                platform_auto_submit_enabled: self
-                    .is_platform_auto_submit_enabled(job.job.platform),
-                source,
-                proposal_text,
-                generation_error: None,
-                bid_usd,
-                delivery_days,
-                form_limits,
-                recurring_form: false,
-                cached_score,
-                sync_state,
-                cairo_day_actions_count,
-                linter_min_chars: self.tuning.proposal_linter_min_chars as usize,
-                pricing,
-                precheck_already_bid: false,
-                precheck_login_required: false,
-                precheck_challenge_detected: false,
-                now,
-            });
+        let guardrail_input = radar_core::AutoSubmitGuardrailInput {
+            job: &job.job,
+            is_applied: job.is_applied,
+            policy: &self.apply_policy,
+            profile: &self.freelancer_profile,
+            resolved,
+            platform_auto_submit_enabled: self.is_platform_auto_submit_enabled(job.job.platform),
+            source,
+            proposal_text,
+            generation_error: None,
+            bid_usd,
+            delivery_days,
+            form_limits,
+            recurring_form: false,
+            cached_score,
+            sync_state,
+            cairo_day_actions_count,
+            linter_min_chars: self.tuning.proposal_linter_min_chars as usize,
+            pricing,
+            precheck_already_bid: false,
+            precheck_login_required: false,
+            precheck_challenge_detected: false,
+            now,
+        };
+        let verdict = match trigger {
+            radar_core::AutoSubmitTrigger::App => {
+                radar_core::evaluate_auto_submit_guardrails_for_button(
+                    &guardrail_input,
+                    resolved.app_apply_action.value,
+                    true,
+                )
+            }
+            radar_core::AutoSubmitTrigger::Notification => {
+                radar_core::evaluate_auto_submit_guardrails_for_button(
+                    &guardrail_input,
+                    resolved.notification_apply_action.value,
+                    true,
+                )
+            }
+            radar_core::AutoSubmitTrigger::Arrival => {
+                radar_core::evaluate_auto_submit_guardrails(&guardrail_input)
+            }
+        };
         Some(AutoSubmitDispatchMeta {
             resolved_summary: radar_core::format_auto_submit_audit_rationale(
                 trigger, source, resolved,

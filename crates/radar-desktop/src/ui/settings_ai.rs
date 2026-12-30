@@ -1642,7 +1642,83 @@ pub fn profile_pane(s: &AppState, k: &Kit) -> El {
 
 /// Settings -> Scoring: pure scoring rules, thresholds, bands, weights, client screening,
 /// and workload limits. Pause controls live solely in Guardrails.
-pub fn scoring_pane(s: &AppState, k: &Kit) -> El {
+pub fn scoring_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
+    let apply_action_opts = [
+        SelectOption::new("prefill_template", "Prefill with template"),
+        SelectOption::new("open_propose", "Open Composer"),
+        SelectOption::new("ai_generate_and_prefill", "Propose with AI"),
+    ];
+    let app_action_select = Select::options("scoring-app-apply-action-select", apply_action_opts)
+        .label("Apply button action")
+        .appearance(SelectAppearance::Field)
+        .control_size(ControlSize::Regular)
+        .width(210.0)
+        .current(Some(s.app_apply_action.as_str()))
+        .open_state(&s.scoring_app_apply_action_select, |st: &mut AppState| {
+            &mut st.scoring_app_apply_action_select
+        })
+        .on_choose(|st: &mut AppState, id, _: &mut Tx| {
+            if let Ok(action) = id.parse::<radar_core::ApplyAction>() {
+                st.set_app_apply_action_now(action);
+            }
+        })
+        .build(k, layer);
+
+    let app_is_composer = s.app_apply_action == radar_core::ApplyAction::OpenPropose;
+    let enabled_auto_submit_sites = s
+        .platform_preferences
+        .iter()
+        .filter(|p| p.platform.supports_auto_submit() && p.auto_submit_enabled)
+        .count();
+    let app_auto_submit_desc = if app_is_composer {
+        "Unavailable while Apply button opens Composer"
+    } else if s.app_apply_auto_submit && enabled_auto_submit_sites == 0 {
+        "Turn on at least one site in Platforms for auto-submit to fire"
+    } else {
+        "Attempt guarded auto-submit when clicking Apply in Radar (Apply Rules can override per job)"
+    };
+    let mut app_auto_submit_ctrl = row().gap(8.0).center_y();
+    if s.app_apply_auto_submit && !app_is_composer && enabled_auto_submit_sites == 0 {
+        app_auto_submit_ctrl = app_auto_submit_ctrl.child(
+            Button::new("Platforms")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|st: &mut AppState| st.open_platform_settings(None))
+                .build(k)
+                .key("scoring-auto-submit-platforms-btn"),
+        );
+    }
+    app_auto_submit_ctrl = app_auto_submit_ctrl.child(
+        Switch::new(s.app_apply_auto_submit)
+            .key("scoring-app-apply-auto-submit-toggle")
+            .label("Auto-submit on Apply")
+            .hide_label()
+            .disabled(app_is_composer)
+            .on_toggle(|st: &mut AppState| {
+                st.set_app_apply_auto_submit_now(!st.app_apply_auto_submit)
+            })
+            .build(k),
+    );
+    let apply_button_card = group_card(
+        k,
+        vec![
+            setting_row(
+                "Apply button action",
+                Some(
+                    "Default action when clicking Apply in Radar when no saved draft exists (Apply Rules can override per job)",
+                ),
+                app_action_select,
+                k,
+            ),
+            setting_row(
+                "Auto-submit on Apply",
+                Some(app_auto_submit_desc),
+                app_auto_submit_ctrl,
+                k,
+            ),
+        ],
+    );
+
     let scoring_paused = s.apply_policy.pause_job_scoring;
     let status_row = row()
         .key("scoring-status-row")
@@ -2040,6 +2116,14 @@ pub fn scoring_pane(s: &AppState, k: &Kit) -> El {
         .w_full()
         .min_w(0.0)
         .gap(18.0)
+        .child(
+            col()
+                .key("settings-scoring-apply-button-section")
+                .w_full()
+                .gap(8.0)
+                .child(section_header("Apply button", None, k))
+                .child(apply_button_card),
+        )
         .child(
             col()
                 .key("settings-scoring-policy-section")

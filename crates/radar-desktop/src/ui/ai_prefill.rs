@@ -145,29 +145,37 @@ impl AppState {
             .map(|e| e.now_utc())
             .unwrap_or_else(Utc::now);
         let auto_submit = auto_submit_trigger.and_then(|trigger| {
-            (self.apply_policy.auto_submit_mode != radar_core::AutoSubmitMode::Off
-                && resolved.auto_submit.value)
-                .then(|| AiPrefillAutoSubmitContext {
-                    trigger,
-                    resolved: resolved.clone(),
-                    is_applied: job.is_applied,
-                    policy: self.apply_policy.clone(),
-                    profile: self.freelancer_profile.clone(),
-                    platform_auto_submit_enabled: self
-                        .is_platform_auto_submit_enabled(job.job.platform),
-                    cached_score: self.apply_decisions.get(&job.id).and_then(|d| d.score),
-                    sync_state: self.proposal_sync_states.get(&job.job.platform).cloned(),
-                    cairo_day_actions_count: self
-                        .engine
-                        .as_ref()
-                        .and_then(|e| {
-                            e.store
-                                .count_cairo_day_actions(job.job.platform, now_eval)
-                                .ok()
-                        })
-                        .unwrap_or(0),
-                    suppress_audit_persist: false,
-                })
+            let armed = match trigger {
+                radar_core::AutoSubmitTrigger::App => resolved.app_apply_auto_submit.value,
+                radar_core::AutoSubmitTrigger::Notification => {
+                    resolved.notification_apply_auto_submit.value
+                }
+                radar_core::AutoSubmitTrigger::Arrival => {
+                    self.apply_policy.auto_submit_mode != radar_core::AutoSubmitMode::Off
+                        && resolved.auto_submit.value
+                }
+            };
+            armed.then(|| AiPrefillAutoSubmitContext {
+                trigger,
+                resolved: resolved.clone(),
+                is_applied: job.is_applied,
+                policy: self.apply_policy.clone(),
+                profile: self.freelancer_profile.clone(),
+                platform_auto_submit_enabled: self
+                    .is_platform_auto_submit_enabled(job.job.platform),
+                cached_score: self.apply_decisions.get(&job.id).and_then(|d| d.score),
+                sync_state: self.proposal_sync_states.get(&job.job.platform).cloned(),
+                cairo_day_actions_count: self
+                    .engine
+                    .as_ref()
+                    .and_then(|e| {
+                        e.store
+                            .count_cairo_day_actions(job.job.platform, now_eval)
+                            .ok()
+                    })
+                    .unwrap_or(0),
+                suppress_audit_persist: false,
+            })
         });
 
         // Mark read immediately after all confirmation/pre-flight gates pass; never touch is_applied.
