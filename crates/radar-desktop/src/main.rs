@@ -47,6 +47,26 @@ fn on_quit_request(s: &mut AppState, reason: QuitReason, _: &mut Tx) -> QuitResp
     s.handle_quit_request(reason)
 }
 
+fn on_window_geometry(s: &mut AppState, geometry: rune::WindowGeometry, tx: &mut Tx) -> bool {
+    if !s.window_open {
+        return false;
+    }
+    s.window_state
+        .handle_geometry(geometry, std::time::Instant::now());
+    s.schedule_window_state_flush(tx);
+    false
+}
+
+fn on_window_placement(s: &mut AppState, placement: rune::WindowPlacement, tx: &mut Tx) -> bool {
+    if !s.window_open {
+        return false;
+    }
+    s.window_state
+        .handle_placement(placement, std::time::Instant::now());
+    s.schedule_window_state_flush(tx);
+    false
+}
+
 fn default_data_dir() -> Option<PathBuf> {
     ProjectDirs::from("dev", "radar", "Radar").map(|d| d.data_local_dir().to_path_buf())
 }
@@ -1156,6 +1176,7 @@ fn main() {
     let pending_update_handoff: Arc<Mutex<Option<radar_desktop::PendingUpdateHandoff>>> =
         Arc::new(Mutex::new(None));
     let live_store_slot: Arc<Mutex<Option<DesktopStore>>> = Arc::new(Mutex::new(None));
+    let mut loaded_window_state = radar_desktop::window_state::PersistedWindowState::default();
 
     if !headless {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1167,6 +1188,9 @@ fn main() {
         let db_path = std::env::var("RADAR_DB_PATH")
             .map(PathBuf::from)
             .unwrap_or_else(|_| default_db_path());
+        let window_state_path = radar_desktop::window_state::window_state_path_for_db(&db_path);
+        loaded_window_state =
+            radar_desktop::window_state::PersistedWindowState::load(&window_state_path);
 
         let secrets = SecretStore::open_default();
         let (secret_store_ready, gemini_key_configured) = match secrets.has_gemini_api_key() {
@@ -1193,6 +1217,10 @@ fn main() {
             Ok(StartupDbOutcome::Ready(store)) => {
                 let prepared = Arc::new(prepare_live_runtime(store, &deps, &tray_slot));
                 let mut app_state = AppState::empty();
+                app_state.window_state = radar_desktop::window_state::WindowStateController::new(
+                    window_state_path.clone(),
+                    loaded_window_state.clone(),
+                );
                 attach_runtime_to_state(&mut app_state, &prepared, &deps);
                 start_minimized = cli_start_minimized || app_state.start_minimized;
                 app_state.window_open = !start_minimized;
@@ -1214,6 +1242,10 @@ fn main() {
                 // Always display the window when startup recovery is required.
                 start_minimized = false;
                 let mut app_state = AppState::empty();
+                app_state.window_state = radar_desktop::window_state::WindowStateController::new(
+                    window_state_path.clone(),
+                    loaded_window_state.clone(),
+                );
                 app_state.tokio_handle = Some(deps.rt_handle.clone());
                 app_state.secret_store_ready = deps.secret_store_ready;
                 app_state.autostart = Arc::clone(&deps.autostart);
@@ -1299,8 +1331,9 @@ fn main() {
         *cell.borrow_mut() = init_state_cell;
     });
 
+    let initial_window_size = (loaded_window_state.width, loaded_window_state.height);
     let spec = AppSpec::<AppState> {
-        min_size: Some((920.0, 580.0)),
+        min_size: Some(radar_desktop::window_state::MIN_WINDOW_SIZE),
         on_key: Some(on_key),
         poll: Some(radar_desktop::ui::poll),
         fonts: rune_theme_opencode::FONTS,
@@ -2668,7 +2701,7 @@ fn main() {
         ],
         ..AppSpec::new(
             "Radar: Freelance Job Monitor",
-            (1220.0, 760.0),
+            initial_window_size,
             init_app_state,
             radar_desktop::ui::view,
         )
@@ -2683,6 +2716,8 @@ fn main() {
         .keep_running()
         .release_gpu_when_closed()
         .release_gpu_when_minimized(std::time::Duration::from_secs(30))
+        .on_window_geometry(on_window_geometry)
+        .on_placement(on_window_placement)
         .on_close(|s: &mut AppState, tx: &mut Tx| {
             if s.startup_recovery.is_some() {
                 tx.quit();
@@ -2692,6 +2727,16 @@ fn main() {
             tracing::info!("window closed to tray; GPU context released");
         })
         .on_quit_request_with_reason(on_quit_request);
+
+    if !headless {
+        if let Some(placement) = loaded_window_state.to_rune_placement() {
+            app = app.window_placement(placement);
+        } else {
+            app = app
+                .maximized(loaded_window_state.maximized)
+                .full_screen(loaded_window_state.full_screen);
+        }
+    }
 
     if start_minimized && !headless {
         app = app.windowless();

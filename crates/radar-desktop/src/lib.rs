@@ -16,6 +16,7 @@ pub mod secrets;
 pub mod sync_client;
 pub mod ui;
 pub mod updater;
+pub mod window_state;
 
 pub use actions::{
     AutofillDispatchOutcome, BridgeDispatchPort, BridgeDispatchResult, BridgeFallbackOutcome,
