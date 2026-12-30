@@ -1684,7 +1684,7 @@ async fn scoring_refinement_respects_toggle_privacy_gates_all_three_modes_and_cl
         let mut cap_pol = store.get_apply_policy().unwrap();
         cap_pol.daily_cap_cairo = 1;
         store.save_apply_policy(&cap_pol, now).unwrap();
-        let _ = store
+        let cap_draft = store
             .create_draft(&radar_core::ProposalDraft {
                 id: 0,
                 job_id: Some(dj.id),
@@ -1735,6 +1735,7 @@ async fn scoring_refinement_respects_toggle_privacy_gates_all_three_modes_and_cl
         assert!(!cap_out.decision.stage1_passed);
         assert!(!cap_out.decision.llm_refined);
         assert!(forbid_http.calls.lock().unwrap().is_empty());
+        store.delete_draft(cap_draft.id).unwrap();
         cap_pol.daily_cap_cairo = 5;
         store.save_apply_policy(&cap_pol, now).unwrap();
     }
