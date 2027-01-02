@@ -16,9 +16,10 @@ use crate::ui::theme::{
 use chrono::{DateTime, Utc};
 use radar_core::{
     ApplyDecisionKind, ApplyDecisionRecord, ApplyPolicy, ClientMetrics, DesktopJob,
-    DetailFetchStatus, MetricValue, Platform, ProjectType, ProjectTypeFilter, ScrapedJob,
-    TrackedEvent, TrackedJob, TrackedSnapshot, TrackingState,
+    DetailFetchStatus, MetricValue, Platform, ProjectType, ProjectTypeFilter, ProposalOutcome,
+    ScrapedJob, TrackedEvent, TrackedJob, TrackedSnapshot, TrackingState,
 };
+use radar_storage::{ClientHistoryItem, ClientHistorySummary};
 use rune::{Cx, Direction, El, ScrollPos, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, IconButton,
@@ -1469,6 +1470,8 @@ pub fn view(
                 item,
                 &merged_snap,
                 metrics_parsed.as_ref(),
+                s.selected_client_history(),
+                now_ms,
                 draft_count,
                 &category_label,
                 source_label,
@@ -1512,6 +1515,14 @@ pub fn view(
             );
         }
         reading_col = reading_col.child(meta_strip);
+        if let Some(history) = s.selected_client_history() {
+            if history.repost_count > 0 {
+                reading_col = reading_col.child(repost_warning_banner(history, now_ms, k));
+            } else {
+                reading_col =
+                    reading_col.child(compact_client_history_line(history, !s.inspector_open, k));
+            }
+        }
         if let Some(est) = saved_estimate {
             let conf_variant = match est.confidence {
                 radar_core::DeliveryEstimateConfidence::High => BadgeVariant::Success,
@@ -1759,13 +1770,15 @@ fn build_decision_score_section(
     )
 }
 
-/// Renders the vertical A1 Split Inspector right rail containing Client, Listing, Score,
-/// and quiet Sync metadata (with no duplicated KPI strip metrics).
+/// Renders the vertical A1 Split Inspector right rail containing Client, Client history, Listing,
+/// Score, and quiet Sync metadata (with no duplicated KPI strip metrics).
 #[allow(clippy::too_many_arguments)]
 fn build_inspector_rail(
     item: &DesktopJob,
     snap: &TrackedSnapshot,
     metrics: Option<&ClientMetrics>,
+    client_history: Option<&ClientHistorySummary>,
+    now_ms: i64,
     draft_count: usize,
     category_label: &str,
     source_label: &str,
@@ -1957,6 +1970,11 @@ fn build_inspector_rail(
         .child(rail_kv_text("Synced", fetched_age.to_string(), true, k));
 
     let mut rail = col().w_full().min_w(0.0).gap(14.0);
+    if let Some(history) = client_history {
+        rail = rail
+            .child(build_client_history_section(history, now_ms, k))
+            .child(Divider::horizontal().build(k));
+    }
     if has_client_row {
         rail = rail
             .child(client_group)
@@ -1970,6 +1988,412 @@ fn build_inspector_rail(
         rail = rail.child(Divider::horizontal().build(k)).child(sec);
     }
     rail.child(Divider::horizontal().build(k)).child(sync_group)
+}
+
+/// Compact warning banner shown directly below the reading-pane KPI strip when the same client
+/// posted a very similar listing earlier without hiring (#7).
+fn repost_warning_banner(history: &ClientHistorySummary, now_ms: i64, k: &Kit) -> El {
+    let reposts: Vec<&ClientHistoryItem> = history.reposts().collect();
+    let headline = if reposts.len() == 1 {
+        let reason = reposts[0].hire_state.repost_reason_label();
+        format!("Similar earlier listing from this client ({reason}).")
+    } else {
+        format!(
+            "{} similar earlier listings from this client without hiring.",
+            reposts.len()
+        )
+    };
+
+    let mut banner = col()
+        .key("inbox-repost-banner")
+        .role("status")
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .radius(k.radius.md)
+        .fill(k.c.warning.bg)
+        .border(0.75, k.c.warning.border)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    Badge::new("Likely repost")
+                        .icon(&ic::OUTLINE_ROTATE_CLOCKWISE)
+                        .variant(BadgeVariant::Warning)
+                        .build(k)
+                        .key("inbox-repost-badge"),
+                )
+                .child(
+                    text(headline)
+                        .font(k.ty.small_medium)
+                        .color(k.c.warning.fg)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                ),
+        );
+
+    let max_shown = 3;
+    for prev in reposts.iter().take(max_shown) {
+        let prev_id = prev.job_id;
+        let (age, _) = format_relative_time(prev.posted_at, now_ms);
+        let sim_label = prev.repost_similarity.map(|sim| {
+            if sim >= 0.995 {
+                "Exact title".to_string()
+            } else {
+                format!("{}% similar", (sim * 100.0).round() as u32)
+            }
+        });
+        let mut meta_parts = vec![age, prev.hire_state.repost_reason_label().to_string()];
+        if let Some(sim_txt) = sim_label {
+            meta_parts.push(sim_txt);
+        }
+        if prev.is_hidden {
+            meta_parts.push("Hidden".to_string());
+        }
+
+        let mut actions = row().gap(4.0).center_y().shrink_by(0.0);
+        if !prev.is_hidden {
+            actions = actions.child(
+                Button::new("View")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Mini)
+                    .on_press(move |st: &mut AppState| st.open_client_history_job(prev_id))
+                    .build(k)
+                    .key(format!("repost-open-in-app-{prev_id}")),
+            );
+        }
+        if let Ok(valid_url) = validate_external_url(&prev.url) {
+            let open_url = valid_url.clone();
+            actions = actions.child(
+                IconButton::new(&ic::SQUARE_ARROW_TOP_RIGHT)
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Mini)
+                    .side(22.0)
+                    .label("Open earlier listing")
+                    .help(valid_url)
+                    .on_press(move |st: &mut AppState| st.open_url_with_toast(&open_url))
+                    .build(k)
+                    .key(format!("repost-open-url-{prev_id}")),
+            );
+        }
+
+        banner = banner.child(
+            row()
+                .key(format!("repost-item-{prev_id}"))
+                .w_full()
+                .min_w(0.0)
+                .px(8.0)
+                .py(6.0)
+                .gap(8.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .fill(k.c.bg_base)
+                .border(0.5, k.c.warning.border)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(prev.title.clone())
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_base)
+                                .w_full()
+                                .wrap()
+                                .max_lines(2)
+                                .dir(Direction::Auto),
+                        )
+                        .child(
+                            text(meta_parts.join(" · "))
+                                .font(k.ty.small.mono())
+                                .color(k.c.text_muted)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(actions),
+        );
+    }
+
+    if reposts.len() > max_shown {
+        banner = banner.child(
+            text(format!(
+                "+{} more earlier similar listings",
+                reposts.len() - max_shown
+            ))
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .single_line(),
+        );
+    }
+
+    banner = banner.child(
+        text(format!(
+            "Client history: {}",
+            history.compact_summary_line()
+        ))
+        .key("inbox-repost-history-summary")
+        .font(k.ty.small)
+        .color(k.c.text_muted)
+        .w_full()
+        .wrap(),
+    );
+
+    banner
+}
+
+/// Compact one-line repeat-client history summary shown directly below the KPI strip (#7).
+fn compact_client_history_line(history: &ClientHistorySummary, show_toggle: bool, k: &Kit) -> El {
+    let mut line = row()
+        .key("inbox-client-history-line")
+        .w_full()
+        .min_w(0.0)
+        .px(10.0)
+        .py(7.0)
+        .gap(8.0)
+        .center_y()
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(0.5, k.c.border_muted)
+        .child(
+            Badge::new("Repeat client")
+                .variant(BadgeVariant::Subtle)
+                .build(k),
+        )
+        .child(
+            text(history.compact_summary_line())
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        );
+    if show_toggle {
+        line = line.child(
+            Button::new("Show")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .on_press(|st: &mut AppState| st.toggle_inspector())
+                .build(k)
+                .key("inbox-client-history-show-btn"),
+        );
+    }
+    line
+}
+
+/// Right-inspector section listing repeat-client summary counts plus prior jobs, bids, outcomes,
+/// and notes matching the same `(platform, client_id)` (#7).
+fn build_client_history_section(history: &ClientHistorySummary, now_ms: i64, k: &Kit) -> El {
+    let mut header = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(rail_section_label("CLIENT HISTORY", k))
+        .child(spacer());
+    header = if history.repost_count > 0 {
+        header.child(
+            Badge::new("Repost")
+                .variant(BadgeVariant::Warning)
+                .build(k)
+                .key("detail-client-repost-badge"),
+        )
+    } else {
+        header.child(
+            Badge::new("Repeat")
+                .variant(BadgeVariant::Subtle)
+                .build(k)
+                .key("detail-client-repeat-badge"),
+        )
+    };
+
+    let mut sec = col()
+        .key("detail-client-history")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(header)
+        .child(
+            text(history.compact_summary_line())
+                .key("detail-client-history-summary")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap(),
+        );
+
+    let mut ordered: Vec<&ClientHistoryItem> = history.prior_jobs.iter().collect();
+    ordered.sort_by(|a, b| {
+        b.is_repost
+            .cmp(&a.is_repost)
+            .then_with(|| b.bid.is_some().cmp(&a.bid.is_some()))
+            .then_with(|| b.notes.is_some().cmp(&a.notes.is_some()))
+            .then_with(|| b.posted_at.cmp(&a.posted_at))
+            .then_with(|| b.job_id.cmp(&a.job_id))
+    });
+
+    let max_shown = 4;
+    for prev in ordered.iter().take(max_shown) {
+        let prev_id = prev.job_id;
+        let (age, _) = format_relative_time(prev.posted_at, now_ms);
+        let title_el = text(prev.title.clone())
+            .font(k.ty.small_medium)
+            .color(k.c.text_base)
+            .w_full()
+            .wrap()
+            .max_lines(2)
+            .dir(Direction::Auto);
+        let title_part = if !prev.is_hidden {
+            el().key(format!("client-history-open-{prev_id}"))
+                .role("button")
+                .label(format!("View prior listing: {}", prev.title))
+                .grow(1.0)
+                .min_w(0.0)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |st: &mut AppState| st.open_client_history_job(prev_id))
+                .child(title_el)
+        } else {
+            el().grow(1.0).min_w(0.0).child(title_el)
+        };
+
+        let mut top_row = row().w_full().min_w(0.0).gap(4.0).child(title_part);
+        if let Ok(valid_url) = validate_external_url(&prev.url) {
+            let open_url = valid_url.clone();
+            top_row = top_row.child(
+                IconButton::new(&ic::SQUARE_ARROW_TOP_RIGHT)
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Mini)
+                    .side(20.0)
+                    .label("Open prior listing")
+                    .help(valid_url)
+                    .on_press(move |st: &mut AppState| st.open_url_with_toast(&open_url))
+                    .build(k)
+                    .key(format!("client-history-url-{prev_id}")),
+            );
+        }
+
+        let mut badges = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                text(age)
+                    .font(k.ty.small.mono())
+                    .color(k.c.text_faint)
+                    .single_line(),
+            )
+            .child(
+                Badge::new(prev.hire_state.short_label())
+                    .variant(BadgeVariant::Subtle)
+                    .build(k),
+            );
+
+        if prev.is_repost {
+            badges = badges.child(Badge::new("Repost").variant(BadgeVariant::Warning).build(k));
+        }
+        if let Some(bid) = &prev.bid {
+            let variant = if bid.is_won() {
+                BadgeVariant::Success
+            } else if bid.is_lost() {
+                BadgeVariant::Danger
+            } else if bid.is_withdrawn() || bid.is_pending() {
+                BadgeVariant::Warning
+            } else {
+                BadgeVariant::Neutral
+            };
+            let label = match bid.formatted_amount() {
+                Some(amt) => format!("{} · {amt}", bid.effective_label()),
+                None => bid.effective_label().to_string(),
+            };
+            let mut badge = Badge::new(label)
+                .variant(variant)
+                .build(k)
+                .key(format!("client-history-bid-{prev_id}"));
+            if bid.outcome_is_manual
+                && let Some(o) = bid.outcome
+            {
+                badge = badge.label(format!("Outcome (manual override): {}", o.display_name()));
+            } else if bid.outcome == Some(ProposalOutcome::Won) {
+                badge = badge.label("Bid outcome: Won");
+            }
+            badges = badges.child(badge);
+        }
+        if prev.is_hidden {
+            badges = badges.child(
+                text("Hidden")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .single_line(),
+            );
+        }
+
+        let mut card = col()
+            .key(format!("client-history-item-{prev_id}"))
+            .w_full()
+            .min_w(0.0)
+            .px(8.0)
+            .py(7.0)
+            .gap(4.0)
+            .radius(k.radius.md)
+            .fill(k.c.bg_base)
+            .border(
+                0.5,
+                if prev.is_repost {
+                    k.c.warning.border
+                } else {
+                    k.c.border_muted
+                },
+            )
+            .child(top_row)
+            .child(badges);
+
+        if let Some(notes) = &prev.notes {
+            card = card.child(
+                row()
+                    .key(format!("client-history-note-{prev_id}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(5.0)
+                    .center_y()
+                    .child(status_dot(accent_amber(k), 5.0))
+                    .child(
+                        text(notes.clone())
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap()
+                            .max_lines(2)
+                            .dir(Direction::Auto),
+                    ),
+            );
+        }
+
+        sec = sec.child(card);
+    }
+
+    if ordered.len() > max_shown {
+        sec = sec.child(
+            text(format!(
+                "+{} more prior listings",
+                ordered.len() - max_shown
+            ))
+            .font(k.ty.small)
+            .color(k.c.text_faint)
+            .single_line(),
+        );
+    }
+
+    sec
 }
 
 /// Renders the Check now control (with 60s cooldown) and Change history timeline inside the right inspector rail (#18).

@@ -1351,6 +1351,20 @@ fn main() {
                 s.settings_open = false;
                 s.filter_form_open = false;
             }),
+            ("inbox-client-history", |s: &mut AppState| {
+                seed_client_history_scene(s, false);
+            }),
+            ("inbox-client-history-light", |s: &mut AppState| {
+                seed_client_history_scene(s, false);
+                s.theme_mode = ThemeMode::Light;
+            }),
+            ("inbox-repost-flag", |s: &mut AppState| {
+                seed_client_history_scene(s, true);
+            }),
+            ("inbox-repost-flag-light", |s: &mut AppState| {
+                seed_client_history_scene(s, true);
+                s.theme_mode = ThemeMode::Light;
+            }),
             ("inbox-apply-menu", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.settings_open = false;
@@ -2872,4 +2886,197 @@ fn main() {
             "failed to launch --apply-update supervisor handoff"
         );
     }
+}
+
+fn seed_client_history_scene(s: &mut AppState, include_repost: bool) {
+    s.seed_demo_data();
+    s.settings_open = false;
+    s.filter_form_open = false;
+    s.cmd_palette_open = false;
+    let now = chrono::Utc::now();
+    let metrics_json = radar_core::ClientMetrics {
+        client_id: Some("ahmed_hassan".into()),
+        client_name: Some("Ahmed Hassan".into()),
+        client_country: Some("Saudi Arabia".into()),
+        client_profile_url: Some("https://mostaql.com/u/ahmed_hassan".into()),
+        hiring_rate: radar_core::MetricValue::Value(42.0),
+        open_projects: radar_core::MetricValue::Value(2),
+        in_progress_projects: radar_core::MetricValue::Value(0),
+        ongoing_communications: radar_core::MetricValue::Value(4),
+        ..radar_core::ClientMetrics::default()
+    }
+    .to_json_if_non_empty();
+
+    if let Some(j1) = s.jobs.iter_mut().find(|j| j.id == 1) {
+        j1.job.client_metrics_json = metrics_json.clone();
+        j1.job.project_status = Some(radar_core::ProjectStatus::Open);
+        if include_repost {
+            j1.job.title = "Build Rust CLI & SQLite Automation Sync Tool".into();
+        }
+    }
+
+    let prior_closed = radar_core::DesktopJob {
+        id: 50,
+        server_seq_id: Some(35),
+        source: radar_core::JobSource::LocalFallback,
+        job: radar_core::ScrapedJob {
+            platform: radar_core::Platform::Mostaql,
+            external_id: "118900".into(),
+            title: if include_repost {
+                "Urgent: Build Rust CLI & SQLite Automation Sync Tool!".into()
+            } else {
+                "Build Inventory Analytics API in Rust".into()
+            },
+            description: "Previous archived listing for repeat-client history preview.".into(),
+            url: "https://mostaql.com/project/118900".into(),
+            budget_min: Some(250.0),
+            budget_max: Some(500.0),
+            currency: Some("USD".into()),
+            budget_raw: Some("$250 - $500".into()),
+            category: Some("Programming".into()),
+            skills: vec!["Rust".into(), "SQLite".into()],
+            offers_count: Some(14),
+            offers_count_is_lower_bound: false,
+            project_type: None,
+            renew_every: None,
+            renew_raw: None,
+            duration_raw: None,
+            duration_days: Some(10),
+            project_status: Some(radar_core::ProjectStatus::Closed),
+            client_metrics_json: metrics_json.clone(),
+            attachments_json: None,
+            last_activity_at: None,
+            agreed_price: None,
+            agreed_duration_days: None,
+            views_count: None,
+            work_started_at: None,
+            completed_at: None,
+            category_id: None,
+            posted_at: Some(now - chrono::Duration::days(12)),
+            posted_raw: Some("12 days ago".into()),
+            scraped_at: now - chrono::Duration::days(12),
+        },
+        is_read: true,
+        is_bookmarked: false,
+        is_applied: true,
+        is_hidden: false,
+        is_matched: true,
+        matched_profile_ids: vec![1],
+        notification_state: radar_core::NotificationState::Dispatched,
+        detail_status: radar_core::DetailFetchStatus::Ready,
+        detail_fetched_at: Some(now - chrono::Duration::days(12)),
+        detail_last_attempt_at: None,
+        detail_error: None,
+        notes: Some("No reply after follow-up. لم يرد بعد إرسال العرض.".into()),
+    };
+
+    let prior_won = radar_core::DesktopJob {
+        id: 51,
+        server_seq_id: Some(30),
+        source: radar_core::JobSource::LocalFallback,
+        job: radar_core::ScrapedJob {
+            platform: radar_core::Platform::Mostaql,
+            external_id: "114200".into(),
+            title: "تطوير لوحة تقارير SQLite مع تصدير CSV".into(),
+            description: "Completed earlier project with this client.".into(),
+            url: "https://mostaql.com/project/114200".into(),
+            budget_min: Some(300.0),
+            budget_max: Some(450.0),
+            currency: Some("USD".into()),
+            budget_raw: Some("$300 - $450".into()),
+            category: Some("Programming".into()),
+            skills: vec!["SQLite".into()],
+            offers_count: Some(7),
+            offers_count_is_lower_bound: false,
+            project_type: None,
+            renew_every: None,
+            renew_raw: None,
+            duration_raw: None,
+            duration_days: Some(7),
+            project_status: Some(radar_core::ProjectStatus::Completed),
+            client_metrics_json: metrics_json,
+            attachments_json: None,
+            last_activity_at: None,
+            agreed_price: None,
+            agreed_duration_days: None,
+            views_count: None,
+            work_started_at: None,
+            completed_at: None,
+            category_id: None,
+            posted_at: Some(now - chrono::Duration::days(24)),
+            posted_raw: Some("24 days ago".into()),
+            scraped_at: now - chrono::Duration::days(24),
+        },
+        is_read: true,
+        is_bookmarked: false,
+        is_applied: true,
+        is_hidden: false,
+        is_matched: true,
+        matched_profile_ids: vec![1],
+        notification_state: radar_core::NotificationState::Dispatched,
+        detail_status: radar_core::DetailFetchStatus::Ready,
+        detail_fetched_at: Some(now - chrono::Duration::days(24)),
+        detail_last_attempt_at: None,
+        detail_error: None,
+        notes: Some("Clear spec, paid on delivery.".into()),
+    };
+
+    s.jobs.push(prior_closed);
+    s.jobs.push(prior_won);
+    s.sent_applications.push(radar_core::ProposalRecord {
+        id: 500,
+        job_id: Some(50),
+        platform: radar_core::Platform::Mostaql,
+        external_job_id: Some("118900".into()),
+        external_bid_id: Some("b-500".into()),
+        source: radar_core::ProposalOrigin::Extension,
+        project_title: "Build Inventory Analytics API in Rust".into(),
+        project_url: "https://mostaql.com/project/118900".into(),
+        status: radar_core::ProposalStatus::Excluded,
+        raw_status: None,
+        bid_amount: Some(380.0),
+        currency: Some("USD".into()),
+        duration_days: Some(10),
+        body: None,
+        notes: None,
+        submitted_at: Some(now - chrono::Duration::days(12)),
+        last_seen_at: None,
+        is_hidden: false,
+        is_pinned: false,
+        language: Some("en".into()),
+        skills: vec![],
+        category: None,
+        outcome: Some(radar_core::ProposalOutcome::Lost),
+        created_at: now - chrono::Duration::days(12),
+        updated_at: now - chrono::Duration::days(12),
+    });
+    s.sent_applications.push(radar_core::ProposalRecord {
+        id: 501,
+        job_id: Some(51),
+        platform: radar_core::Platform::Mostaql,
+        external_job_id: Some("114200".into()),
+        external_bid_id: Some("b-501".into()),
+        source: radar_core::ProposalOrigin::Extension,
+        project_title: "تطوير لوحة تقارير SQLite مع تصدير CSV".into(),
+        project_url: "https://mostaql.com/project/114200".into(),
+        status: radar_core::ProposalStatus::Completed,
+        raw_status: None,
+        bid_amount: Some(420.0),
+        currency: Some("USD".into()),
+        duration_days: Some(7),
+        body: None,
+        notes: None,
+        submitted_at: Some(now - chrono::Duration::days(24)),
+        last_seen_at: None,
+        is_hidden: false,
+        is_pinned: false,
+        language: Some("ar".into()),
+        skills: vec![],
+        category: None,
+        outcome: Some(radar_core::ProposalOutcome::Won),
+        created_at: now - chrono::Duration::days(24),
+        updated_at: now - chrono::Duration::days(24),
+    });
+    s.selected_job_id = Some(1);
+    s.refresh_selected_client_history();
 }
