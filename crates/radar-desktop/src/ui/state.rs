@@ -60,11 +60,12 @@ use radar_core::{
 };
 use radar_storage::{
     AnalyticsExtraInputs, AnalyticsQuery, AnalyticsReport, AnalyticsScope, AnalyticsTimeRange,
-    AnalyticsTimezone, BreakdownDimension, DesktopStore, InboxCounts, InboxTabCounts,
-    JobListFilter, JobListQuery, JobPage, JobPageCursor, JobRowProjection, JobTrackedFilter,
-    PlatformPreference, PostingTimeMode, ProfilePipelineRow, SyncState, TrendMode,
-    build_analytics_report_in_memory, build_search_text_norm, default_backup_dir_for_db,
-    normalize_note, parse_search_query, parse_settings_import_json, restore_backup_into_path,
+    AnalyticsTimezone, BreakdownDimension, ClientHistorySummary, DesktopStore, InboxCounts,
+    InboxTabCounts, JobListFilter, JobListQuery, JobPage, JobPageCursor, JobRowProjection,
+    JobTrackedFilter, PlatformPreference, PostingTimeMode, ProfilePipelineRow, SyncState,
+    TrendMode, build_analytics_report_in_memory, build_search_text_norm,
+    compute_client_history_in_memory, default_backup_dir_for_db, normalize_note,
+    parse_search_query, parse_settings_import_json, restore_backup_into_path,
     validate_desktop_backup,
 };
 pub use radar_storage::{JobQualityFilter as QualityTierFilter, JobSortOrder as InboxSortOrder};
@@ -815,6 +816,9 @@ pub struct AppState {
     /// On-demand full `DesktopJob` hydrated by PK for `self.selected_job_id` so list rows omit
     /// large description and metadata JSON blobs (#148).
     selected_job_detail: Option<DesktopJob>,
+    /// Local repeat-client history and repost matches for `selected_job_id` (#7).
+    pub selected_client_history: Option<ClientHistorySummary>,
+    selected_client_history_job_id: Option<i64>,
     /// Job ID opened directly via notification click or Notes -> Open job when older than page 1.
     jumped_job_id: Option<i64>,
     /// All non-hidden jobs with private notes, loaded via `idx_jobs_visible_notes_sort` for the
@@ -1319,6 +1323,8 @@ impl AppState {
             inbox_counts: InboxCounts::default(),
             inbox_tab_counts_cached: InboxTabCounts::default(),
             selected_job_detail: None,
+            selected_client_history: None,
+            selected_client_history_job_id: None,
             jumped_job_id: None,
             notes_jobs: Vec::new(),
             draft_linked_jobs: BTreeMap::new(),
@@ -2163,6 +2169,7 @@ impl AppState {
             );
             self.sync_proposal_note_editor_for_selection();
         }
+        self.refresh_selected_client_history();
         if self.personas.is_empty() {
             self.personas = vec![
                 radar_core::FreelancerPersona {
@@ -3629,21 +3636,67 @@ impl AppState {
     pub(crate) fn hydrate_selected_job_detail(&mut self, force: bool) {
         let Some(engine) = &self.engine else {
             self.selected_job_detail = None;
+            if force || self.selected_client_history_job_id != self.selected_job_id {
+                self.refresh_selected_client_history();
+            }
             return;
         };
         let Some(id) = self.selected_job_id else {
             self.selected_job_detail = None;
+            self.selected_client_history = None;
+            self.selected_client_history_job_id = None;
             return;
         };
-        if !force
-            && self
+        let need_detail = force
+            || !self
                 .selected_job_detail
                 .as_ref()
-                .is_some_and(|d| d.id == id)
-        {
+                .is_some_and(|d| d.id == id);
+        if need_detail {
+            self.selected_job_detail = engine.store.get_job_by_id(id).ok().flatten();
+        }
+        if need_detail || self.selected_client_history_job_id != Some(id) {
+            self.refresh_selected_client_history();
+        }
+    }
+
+    /// Recomputes local repeat-client history and repost flags for `self.selected_job_id` (#7).
+    pub fn refresh_selected_client_history(&mut self) {
+        let Some(id) = self.selected_job_id else {
+            self.selected_client_history = None;
+            self.selected_client_history_job_id = None;
+            return;
+        };
+        self.selected_client_history_job_id = Some(id);
+        if let Some(engine) = &self.engine {
+            self.selected_client_history =
+                engine.store.get_client_history_for_job(id).ok().flatten();
             return;
         }
-        self.selected_job_detail = engine.store.get_job_by_id(id).ok().flatten();
+        let Some(current) = self
+            .jobs
+            .iter()
+            .chain(self.search_results.iter().flatten())
+            .find(|j| j.id == id)
+        else {
+            self.selected_client_history = None;
+            return;
+        };
+        self.selected_client_history = compute_client_history_in_memory(
+            current,
+            &self.jobs,
+            &self.sent_applications,
+            &self.tracked_jobs,
+        );
+    }
+
+    /// Returns cached repeat-client history for the currently selected job (#7).
+    pub fn selected_client_history(&self) -> Option<&ClientHistorySummary> {
+        let id = self.selected_job_id?;
+        if self.selected_client_history_job_id != Some(id) {
+            return None;
+        }
+        self.selected_client_history.as_ref()
     }
 
     /// Resolves the full `DesktopJob` for `job_id` (using `selected_job_detail`, PK lookup in
@@ -3792,8 +3845,11 @@ impl AppState {
         if self.selected_job_id == Some(updated.id) {
             if self.engine.is_some() {
                 self.hydrate_selected_job_detail(true);
-            } else if let Some(slot) = self.selected_job_detail.as_mut() {
-                *slot = updated.clone();
+            } else {
+                if let Some(slot) = self.selected_job_detail.as_mut() {
+                    *slot = updated.clone();
+                }
+                self.refresh_selected_client_history();
             }
         }
         if let Some(slot) = self.notes_jobs.iter_mut().find(|j| j.id == updated.id)
@@ -4329,6 +4385,7 @@ impl AppState {
                         let enabled =
                             tracked.is_tracked && tracked.tracking_state != TrackingState::Stopped;
                         self.tracked_jobs.insert(key, *tracked);
+                        self.refresh_selected_client_history();
                         if warn_20 && enabled {
                             self.push_toast(
                                 format!(
@@ -4358,6 +4415,7 @@ impl AppState {
                             if let Some(ev) = resp.event {
                                 self.tracked_events.entry(key).or_default().insert(0, ev);
                             }
+                            self.refresh_selected_client_history();
                             self.push_toast(
                                 if has_ev {
                                     "Tracked project updated"
@@ -5718,6 +5776,27 @@ impl AppState {
         self.ensure_notes_selection_synced();
     }
 
+    /// Opens an earlier archived job referenced by the client history or repost banner (#7).
+    pub fn open_client_history_job(&mut self, job_id: i64) {
+        if !self.flush_active_note() {
+            return;
+        }
+        self.note_popover_open = false;
+        let already_visible = self.sidebar_view == SidebarView::Inbox
+            && self.visible_jobs().iter().any(|j| j.id == job_id);
+        if !already_visible {
+            self.platform_filters.clear();
+            self.active_profile_filter = None;
+            self.inbox_tab = InboxTab::Inbox;
+            self.sidebar_view = SidebarView::Inbox;
+            self.reload_view_after_filter_change();
+        }
+        if self.engine.is_some() && !self.jobs.iter().any(|j| j.id == job_id) {
+            self.jumped_job_id = Some(job_id);
+        }
+        self.select_job(job_id);
+    }
+
     pub fn open_note_source(&mut self, entry: NoteEntryRef) {
         if !self.flush_active_note() || !self.flush_active_proposal_note() {
             return;
@@ -5834,6 +5913,7 @@ impl AppState {
         }
         self.note_save_error = None;
         self.note_save_state = NoteSaveState::Saved;
+        self.refresh_selected_client_history();
         true
     }
 

@@ -266,6 +266,7 @@ impl AppState {
             self.bridge_status = srv.status();
         }
         self.reload_scoring_from_store();
+        self.refresh_selected_client_history();
     }
 
     pub fn drafts_for_job(&self, job_id: i64) -> Vec<&ProposalDraft> {
@@ -1565,6 +1566,7 @@ impl AppState {
         }
         self.proposal_note_save_error = None;
         self.proposal_note_save_state = NoteSaveState::Saved;
+        self.refresh_selected_client_history();
         true
     }
 
@@ -1578,6 +1580,7 @@ impl AppState {
         if let Some(engine) = &self.engine {
             let _ = engine.store.set_proposal_hidden(id, true);
         }
+        self.refresh_selected_client_history();
         if self.applications_search_results_sent.is_some() {
             self.refresh_applications_search();
         }
@@ -1652,6 +1655,7 @@ impl AppState {
         if let Some(engine) = &self.engine {
             let _ = engine.store.set_proposal_outcome(id, outcome);
         }
+        self.refresh_selected_client_history();
         let msg = match outcome {
             Some(o) => format!("Outcome set to {}", o.display_name()),
             None => "Outcome cleared".to_string(),
