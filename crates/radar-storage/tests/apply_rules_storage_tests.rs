@@ -5,7 +5,7 @@ use radar_core::{
     PersonaFields, PersonaLanguage, Platform, ProjectType, ScrapedJob, SettingsImportMode,
 };
 use radar_storage::{CURRENT_DESKTOP_SCHEMA_VERSION, DesktopStore, parse_settings_import_json};
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 use tempfile::TempDir;
 
 fn sample_job(platform: Platform, ext: &str, title: &str, desc: &str) -> ScrapedJob {
@@ -664,7 +664,7 @@ fn v40_to_v41_auto_submit_settings_khamsat_guard_dedup_cap_audit_and_export_roun
     let (saved_job, _) = store
         .upsert_server_job(&sj, JobSource::Server, &[], NotificationState::Dispatched)
         .unwrap();
-    store
+    let draft = store
         .create_draft(&ProposalDraft {
             id: 0,
             job_id: Some(saved_job.id),
@@ -694,6 +694,17 @@ fn v40_to_v41_auto_submit_settings_khamsat_guard_dedup_cap_audit_and_export_roun
             updated_at: now,
         })
         .unwrap();
+    // `create_draft` stamps `created_at`/`updated_at` with wall-clock UTC now; align them with
+    // the test's fixed `now` before asserting Cairo-day counts (matching `analytics_tests.rs`).
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let ts = radar_core::format_utc_secs(now);
+        conn.execute(
+            "UPDATE drafts SET created_at = ?1, updated_at = ?1 WHERE id = ?2",
+            params![ts, draft.id],
+        )
+        .unwrap();
+    }
     assert_eq!(
         store
             .count_cairo_day_actions(Platform::Mostaql, now)
