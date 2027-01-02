@@ -2804,13 +2804,15 @@ fn issue_148_v37_to_v38_migration_adds_virtual_columns_drops_legacy_indexes_and_
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute_batch(
-            "DROP INDEX IF EXISTS idx_jobs_visible_counts;
+            "DROP INDEX IF EXISTS idx_jobs_platform_client_id;
+             DROP INDEX IF EXISTS idx_jobs_visible_counts;
              DROP INDEX IF EXISTS idx_jobs_visible_sort;
              DROP INDEX IF EXISTS idx_jobs_visible_matched_sort;
              DROP INDEX IF EXISTS idx_jobs_visible_unread_sort;
              DROP INDEX IF EXISTS idx_jobs_visible_matched_unread_sort;
              DROP INDEX IF EXISTS idx_jobs_visible_bookmarked_sort;
              DROP INDEX IF EXISTS idx_jobs_visible_notes_sort;
+             ALTER TABLE jobs DROP COLUMN client_id_norm;
              ALTER TABLE jobs DROP COLUMN sort_ts;
              ALTER TABLE jobs DROP COLUMN has_note;
              CREATE INDEX idx_desktop_jobs_flags_id ON jobs(is_hidden, is_matched, is_read, is_bookmarked, is_applied, id DESC);

@@ -1,6 +1,7 @@
 pub mod analytics;
 pub mod analytics_applications;
 mod apply_rules_store;
+pub mod client_history;
 pub mod data_management;
 pub mod desktop_store;
 mod persona_store;
@@ -24,6 +25,12 @@ pub use analytics_applications::{
     DurationStats, KafiilAgreedMetrics, LabeledCount, MostaqlCommsActivity, OutcomeBreakdownRow,
     OutcomeBreakdowns, PlatformOfferStats, ProposalResultBucket, QuotaEfficiencyRow,
     ResponseSpeedSummary, ResultCountRow,
+};
+pub use client_history::{
+    ClientHistoryCandidateJob, ClientHistoryItem, ClientHistoryProposalInput, ClientHistorySummary,
+    PriorBidSummary, PriorHireState, compute_client_history, compute_client_history_in_memory,
+    extract_client_id_from_metrics_json, normalize_client_id, normalize_title_for_repost,
+    title_repost_similarity,
 };
 pub use data_management::{
     AUTO_BACKUP_PREFIX, AUTO_BACKUP_SUFFIX, BACKUP_TEMP_PREFIX, BACKUP_TEMP_SUFFIX,
