@@ -1714,6 +1714,17 @@ async fn scoring_refinement_respects_toggle_privacy_gates_all_three_modes_and_cl
                 updated_at: now - Duration::minutes(10),
             })
             .unwrap();
+        // `create_draft` stamps wall-clock UTC now; align with `now - 10m` so the daily Cairo cap
+        // (not cooldown against a future wall-clock timestamp) is what blocks Stage 2a.
+        {
+            let conn = rusqlite::Connection::open(dir.path().join("desktop.db")).unwrap();
+            let ts = radar_core::format_utc_secs(now - Duration::minutes(10));
+            conn.execute(
+                "UPDATE drafts SET created_at = ?1, updated_at = ?1 WHERE id = ?2",
+                rusqlite::params![ts, cap_draft.id],
+            )
+            .unwrap();
+        }
         let cap_out = evaluate_and_draft_job(
             &store,
             &clock,
@@ -1733,6 +1744,14 @@ async fn scoring_refinement_respects_toggle_privacy_gates_all_three_modes_and_cl
         .await
         .unwrap();
         assert!(!cap_out.decision.stage1_passed);
+        assert!(
+            cap_out.decision.gate_failures.iter().any(|f| matches!(
+                f,
+                radar_core::Stage1GateFailure::DailyCapReachedCairo { used: 1, cap: 1 }
+            )),
+            "expected DailyCapReachedCairo, got {:?}",
+            cap_out.decision.gate_failures
+        );
         assert!(!cap_out.decision.llm_refined);
         assert!(forbid_http.calls.lock().unwrap().is_empty());
         store.delete_draft(cap_draft.id).unwrap();
