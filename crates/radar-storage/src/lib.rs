@@ -1,6 +1,7 @@
 pub mod analytics;
 pub mod analytics_applications;
 mod apply_rules_store;
+mod automation_audit;
 pub mod client_history;
 pub mod data_management;
 pub mod desktop_store;
@@ -26,6 +27,7 @@ pub use analytics_applications::{
     OutcomeBreakdowns, PlatformOfferStats, ProposalResultBucket, QuotaEfficiencyRow,
     ResponseSpeedSummary, ResultCountRow,
 };
+pub use automation_audit::{AutomationAuditSummary, AutomationAuditWindow};
 pub use client_history::{
     ClientHistoryCandidateJob, ClientHistoryItem, ClientHistoryProposalInput, ClientHistorySummary,
     PriorBidSummary, PriorHireState, compute_client_history, compute_client_history_in_memory,

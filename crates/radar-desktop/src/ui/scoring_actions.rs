@@ -110,9 +110,7 @@ impl AppState {
         if let Ok(log) = engine.store.list_apply_audit_log(50) {
             self.apply_audit_log = log;
         }
-        if let Ok(as_log) = engine.store.list_automation_audit_log(15) {
-            self.auto_submit_audit_log = as_log;
-        }
+        self.refresh_automation_audit_log();
         self.sync_quota_inputs_from_state();
     }
 

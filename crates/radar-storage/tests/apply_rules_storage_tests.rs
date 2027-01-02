@@ -1146,3 +1146,239 @@ fn v41_to_v42_auto_apply_on_arrival_migration_draft_guard_khamsat_lock_audit_and
         Some(true)
     );
 }
+
+fn automation_audit_entry(
+    stage: &str,
+    action: &str,
+    occurred_at: chrono::DateTime<Utc>,
+    error_code: Option<&str>,
+) -> radar_core::ApplyAuditEntry {
+    radar_core::ApplyAuditEntry {
+        id: 0,
+        job_key: "mostaql:audit-summary".into(),
+        stage_reached: stage.into(),
+        gate_failure_reasons: Vec::new(),
+        client_metrics_snapshot_json: None,
+        profile_version: 1,
+        rules_version: 1,
+        llm_model: None,
+        score: None,
+        rationale: None,
+        prompt_excerpt: None,
+        response_excerpt: None,
+        system_prompt_id: None,
+        style_example_ids: Vec::new(),
+        linter_flags: Vec::new(),
+        action_taken: action.into(),
+        credit_balance_before: None,
+        credit_balance_after: None,
+        error_code: error_code.map(str::to_owned),
+        occurred_at,
+    }
+}
+
+#[test]
+fn automation_audit_summary_counts_each_outcome_once_across_rolling_windows() {
+    use radar_core::{
+        AUTO_APPLY_ACTION_PREFILLED, AUTO_APPLY_ACTION_SKIPPED, AUTO_APPLY_ARRIVAL_AUDIT_STAGE,
+        AUTO_SUBMIT_ACTION_AMBIGUOUS, AUTO_SUBMIT_ACTION_BLOCKED_ABORTED,
+        AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED, AUTO_SUBMIT_ACTION_FAILED,
+        AUTO_SUBMIT_ACTION_SUBMITTED, AUTO_SUBMIT_AUDIT_STAGE,
+    };
+    use radar_storage::{AutomationAuditSummary, AutomationAuditWindow};
+
+    let dir = TempDir::new().unwrap();
+    let store = DesktopStore::open(dir.path().join("automation.db")).unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 30, 10, 0, 0).unwrap();
+    let week = now - chrono::Duration::days(7);
+    let month = now - chrono::Duration::days(30);
+    let second = chrono::Duration::seconds(1);
+    assert_eq!(
+        store.automation_audit_summary(now).unwrap(),
+        AutomationAuditSummary::default()
+    );
+
+    let click = AUTO_SUBMIT_AUDIT_STAGE;
+    let arrival = AUTO_APPLY_ARRIVAL_AUDIT_STAGE;
+    let mut entries = vec![
+        automation_audit_entry(click, AUTO_SUBMIT_ACTION_SUBMITTED, now, None),
+        automation_audit_entry(arrival, AUTO_APPLY_ACTION_PREFILLED, month, None),
+        automation_audit_entry(click, AUTO_SUBMIT_ACTION_FAILED, week, Some("bridge_error")),
+        automation_audit_entry(
+            click,
+            AUTO_SUBMIT_ACTION_AMBIGUOUS,
+            now,
+            Some("submit_ambiguous"),
+        ),
+        automation_audit_entry(
+            click,
+            AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED,
+            week,
+            Some("daily_cap_reached"),
+        ),
+        automation_audit_entry(
+            click,
+            AUTO_SUBMIT_ACTION_BLOCKED_ABORTED,
+            week - second,
+            Some("quota_stale"),
+        ),
+        automation_audit_entry(
+            arrival,
+            AUTO_APPLY_ACTION_SKIPPED,
+            now,
+            Some("daily_cap_reached"),
+        ),
+        automation_audit_entry(arrival, AUTO_APPLY_ACTION_SKIPPED, month, None),
+        // Outside the windows, scoring-only and unrecognized events do not count.
+        automation_audit_entry(click, AUTO_SUBMIT_ACTION_SUBMITTED, now + second, None),
+        automation_audit_entry(arrival, AUTO_APPLY_ACTION_PREFILLED, month - second, None),
+        automation_audit_entry("stage1_rejected", AUTO_APPLY_ACTION_SKIPPED, now, None),
+        automation_audit_entry(click, "unknown_action", now, None),
+    ];
+    for (age, code) in [
+        (1, Some("stage1_screening_failed")),
+        (3, Some("unknown")),
+        (6, None),
+    ] {
+        let mut entry = automation_audit_entry(arrival, AUTO_APPLY_ACTION_SKIPPED, now, code);
+        let gate = radar_core::Stage1GateFailure::ClientAccountTooNew {
+            age_days: age,
+            min_days: 30,
+        };
+        entry.gate_failure_reasons = vec![
+            radar_core::ArrivalPreflightFailure::Stage1ScreeningFailed {
+                reasons: vec![gate.summary()],
+            }
+            .summary(),
+            "Job score 30 is below minimum 60".into(),
+        ];
+        entries.push(entry);
+    }
+    for entry in &entries {
+        store.append_apply_audit_log(entry).unwrap();
+    }
+
+    let summary = store.automation_audit_summary(now).unwrap();
+    assert_eq!(summary, AutomationAuditSummary::from_entries(&entries, now));
+    assert_eq!(
+        summary.last_7_days,
+        AutomationAuditWindow {
+            auto_submitted: 1,
+            prefilled: 0,
+            skipped: 4,
+            blocked: 1,
+            failed: 1,
+            ambiguous: 1,
+            top_reasons: vec![
+                ("min_account_age_days".into(), 3),
+                ("daily_cap_reached".into(), 2)
+            ],
+        }
+    );
+    assert_eq!(
+        summary.last_30_days,
+        AutomationAuditWindow {
+            auto_submitted: 1,
+            prefilled: 1,
+            skipped: 5,
+            blocked: 2,
+            failed: 1,
+            ambiguous: 1,
+            top_reasons: vec![
+                ("min_account_age_days".into(), 3),
+                ("daily_cap_reached".into(), 2),
+                ("quota_stale".into(), 1),
+                ("unknown".into(), 1)
+            ],
+        }
+    );
+}
+
+#[test]
+fn automation_audit_summary_groups_the_first_screening_gate_across_jobs() {
+    use radar_core::{
+        AUTO_SUBMIT_ACTION_BLOCKED_ABORTED, AUTO_SUBMIT_AUDIT_STAGE, AutoSubmitGuardrailFailure,
+        Stage1GateFailure,
+    };
+    let dir = TempDir::new().unwrap();
+    let store = DesktopStore::open(dir.path().join("automation.db")).unwrap();
+    let now = Utc::now();
+    for gate in [
+        Stage1GateFailure::OffersCapExceeded {
+            offers: 26,
+            max_offers: 20,
+        },
+        Stage1GateFailure::OffersCapExceeded {
+            offers: 41,
+            max_offers: 30,
+        },
+        Stage1GateFailure::MissingBudget,
+        Stage1GateFailure::DeliveryDaysAboveMax {
+            job_days: 10,
+            max_days: 4,
+        },
+    ] {
+        let failure = AutoSubmitGuardrailFailure::Stage1ScreeningFailed {
+            reasons: vec![
+                gate.summary(),
+                Stage1GateFailure::FreelancerUnavailable.summary(),
+            ],
+        };
+        let mut entry = automation_audit_entry(
+            AUTO_SUBMIT_AUDIT_STAGE,
+            AUTO_SUBMIT_ACTION_BLOCKED_ABORTED,
+            now,
+            Some(failure.code()),
+        );
+        entry.gate_failure_reasons.push(failure.summary());
+        store.append_apply_audit_log(&entry).unwrap();
+    }
+    let summary = store.automation_audit_summary(now).unwrap();
+    assert_eq!(
+        summary.last_7_days.top_reasons,
+        vec![
+            ("offers_cap_exceeded".into(), 2),
+            ("delivery_days_above_max".into(), 1),
+            ("missing_budget".into(), 1),
+        ]
+    );
+}
+
+#[test]
+fn automation_audit_summary_ranks_reasons_beyond_the_recent_log_limit() {
+    use radar_core::{AUTO_APPLY_ACTION_SKIPPED, AUTO_APPLY_ARRIVAL_AUDIT_STAGE};
+
+    let dir = TempDir::new().unwrap();
+    let store = DesktopStore::open(dir.path().join("automation.db")).unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 30, 10, 0, 0).unwrap();
+    for code in std::iter::repeat_n("quiet_hours_active", 201).chain([
+        "min_score_not_met",
+        "daily_cap_reached",
+        "quota_stale",
+        "already_bid",
+        "queue_full",
+    ]) {
+        store
+            .append_apply_audit_log(&automation_audit_entry(
+                AUTO_APPLY_ARRIVAL_AUDIT_STAGE,
+                AUTO_APPLY_ACTION_SKIPPED,
+                now,
+                Some(code),
+            ))
+            .unwrap();
+    }
+
+    let summary = store.automation_audit_summary(now).unwrap();
+    assert_eq!(summary.last_7_days, summary.last_30_days);
+    assert_eq!(summary.last_7_days.skipped, 206);
+    assert_eq!(
+        summary.last_7_days.top_reasons,
+        vec![
+            ("quiet_hours_active".into(), 201),
+            ("already_bid".into(), 1),
+            ("daily_cap_reached".into(), 1),
+            ("min_score_not_met".into(), 1),
+            ("queue_full".into(), 1),
+        ]
+    );
+}

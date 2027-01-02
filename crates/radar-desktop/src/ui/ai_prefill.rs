@@ -308,9 +308,6 @@ impl AppState {
             if let Ok(log) = engine.store.list_apply_audit_log(50) {
                 self.apply_audit_log = log;
             }
-            if let Ok(as_log) = engine.store.list_automation_audit_log(15) {
-                self.auto_submit_audit_log = as_log;
-            }
         } else {
             let duplicate = self.auto_submit_audit_log.iter().any(|e| {
                 e.job_key == local.job_key
@@ -324,6 +321,7 @@ impl AppState {
                 self.auto_submit_audit_log.truncate(15);
             }
         }
+        self.refresh_automation_audit_log();
     }
 
     pub fn handle_ai_prefill_event(&mut self, event: AiPrefillPipelineEvent) {
