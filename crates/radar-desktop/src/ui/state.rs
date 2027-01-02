@@ -60,10 +60,10 @@ use radar_core::{
 };
 use radar_storage::{
     AnalyticsExtraInputs, AnalyticsQuery, AnalyticsReport, AnalyticsScope, AnalyticsTimeRange,
-    AnalyticsTimezone, BreakdownDimension, ClientHistorySummary, DesktopStore, InboxCounts,
-    InboxTabCounts, JobListFilter, JobListQuery, JobPage, JobPageCursor, JobRowProjection,
-    JobTrackedFilter, PlatformPreference, PostingTimeMode, ProfilePipelineRow, SyncState,
-    TrendMode, build_analytics_report_in_memory, build_search_text_norm,
+    AnalyticsTimezone, AutomationAuditSummary, BreakdownDimension, ClientHistorySummary,
+    DesktopStore, InboxCounts, InboxTabCounts, JobListFilter, JobListQuery, JobPage, JobPageCursor,
+    JobRowProjection, JobTrackedFilter, PlatformPreference, PostingTimeMode, ProfilePipelineRow,
+    SyncState, TrendMode, build_analytics_report_in_memory, build_search_text_norm,
     compute_client_history_in_memory, default_backup_dir_for_db, normalize_note,
     parse_search_query, parse_settings_import_json, restore_backup_into_path,
     validate_desktop_backup,
@@ -1181,6 +1181,8 @@ pub struct AppState {
     pub pending_auto_submit_mode_confirm: Option<radar_core::AutoSubmitMode>,
     pub pending_auto_apply_enable_confirm: bool,
     pub auto_submit_audit_log: Vec<ApplyAuditEntry>,
+    pub automation_audit_summary: Option<AutomationAuditSummary>,
+    pub automation_audit_30_days: bool,
     pub auto_apply_handle: Option<crate::auto_apply::AutoApplyHandle>,
 
     // Client-metric scoring, drafting policy, and ranked prefill queue (#23)
@@ -1664,6 +1666,8 @@ impl AppState {
             pending_auto_submit_mode_confirm: None,
             pending_auto_apply_enable_confirm: false,
             auto_submit_audit_log: Vec::new(),
+            automation_audit_summary: None,
+            automation_audit_30_days: false,
             auto_apply_handle: None,
             fp_min_budget_input: TextEdit::new(
                 default_fp
@@ -2730,9 +2734,7 @@ impl AppState {
             if let Ok(rules) = engine.store.list_apply_rules() {
                 self.apply_rules = rules;
             }
-            if let Ok(as_log) = engine.store.list_automation_audit_log(15) {
-                self.auto_submit_audit_log = as_log;
-            }
+            self.refresh_automation_audit_log();
         }
         // Only query `local_scraper_state` when config changed or local scraping is actually active.
         let local_active = self.monitoring_mode == MonitoringMode::Local
@@ -3113,8 +3115,7 @@ impl AppState {
             }
             (UnsavedEditorKind::FilterProfile, PendingAction::SwitchSettingsTab(tab)) => {
                 self.close_filter_form_force();
-                self.settings_tab = tab;
-                self.settings_open = true;
+                self.show_settings_tab(tab);
             }
             (UnsavedEditorKind::FilterProfile, PendingAction::SwitchSidebarView(view)) => {
                 self.close_filter_form_force();
@@ -3177,8 +3178,33 @@ impl AppState {
             return;
         }
         self.auto_save_settings_on_leave();
+        self.show_settings_tab(tab);
+    }
+
+    fn show_settings_tab(&mut self, tab: SettingsTab) {
         self.settings_tab = tab;
         self.settings_open = true;
+        self.refresh_automation_audit_log();
+    }
+
+    pub(crate) fn refresh_automation_audit_log(&mut self) {
+        if !self.settings_open
+            || self.settings_tab != SettingsTab::Activity
+            || self.activity_log_tab != ActivityLogTab::AutomationLog
+        {
+            return;
+        }
+        self.automation_audit_summary = if let Some(engine) = &self.engine {
+            if let Ok(log) = engine.store.list_automation_audit_log(15) {
+                self.auto_submit_audit_log = log;
+            }
+            engine.store.automation_audit_summary(engine.now_utc()).ok()
+        } else {
+            Some(AutomationAuditSummary::from_entries(
+                &self.auto_submit_audit_log,
+                Utc::now(),
+            ))
+        };
     }
 
     /// Handles a window/session quit request, flushing both note buffers and window state on
@@ -6601,8 +6627,7 @@ impl AppState {
         self.filter_menu_id = None;
         self.cmd_palette_open = false;
         self.close_filter_form_force();
-        self.settings_tab = tab;
-        self.settings_open = true;
+        self.show_settings_tab(tab);
     }
 
     pub fn open_platform_settings(&mut self, scope: Option<Platform>) {

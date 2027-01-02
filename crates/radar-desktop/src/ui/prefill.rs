@@ -1660,9 +1660,6 @@ impl AppState {
             if let Ok(log) = engine.store.list_apply_audit_log(50) {
                 self.apply_audit_log = log;
             }
-            if let Ok(as_log) = engine.store.list_automation_audit_log(15) {
-                self.auto_submit_audit_log = as_log;
-            }
         } else {
             let mut local = entry;
             local.id = self
@@ -1676,6 +1673,7 @@ impl AppState {
             self.auto_submit_audit_log.insert(0, local);
             self.auto_submit_audit_log.truncate(15);
         }
+        self.refresh_automation_audit_log();
     }
 
     pub(crate) fn execute_prefill_template(

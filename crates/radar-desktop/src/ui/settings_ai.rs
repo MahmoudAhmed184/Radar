@@ -2363,6 +2363,119 @@ fn humanize_audit_action(raw: &str) -> String {
     }
 }
 
+fn automation_audit_summary_strip(s: &AppState, k: &Kit) -> El {
+    let Some(summary) = &s.automation_audit_summary else {
+        return group_card(
+            k,
+            vec![setting_row(
+                "Automation summary unavailable",
+                None,
+                spacer(),
+                k,
+            )],
+        )
+        .key("auto-submit-audit-summary-unavailable");
+    };
+
+    let range_idx = if s.automation_audit_30_days { 1 } else { 0 };
+    let range_switch = SegmentedControl::new(&["Last 7 days", "Last 30 days"], Some(range_idx))
+        .key("automation-audit-summary-range")
+        .label("Automation summary range")
+        .segment_key(0, "automation-audit-range-7-days")
+        .segment_key(1, "automation-audit-range-30-days")
+        .fit()
+        .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
+            st.automation_audit_30_days = i == 1;
+        })
+        .build(pill_kit(k, 26.0, 12.0));
+
+    let window = if s.automation_audit_30_days {
+        &summary.last_30_days
+    } else {
+        &summary.last_7_days
+    };
+
+    let mut metrics = row().w_full().min_w(0.0).gap(8.0).flex_wrap();
+    for (key, label, count) in [
+        ("auto-submitted", "Auto-submitted", window.auto_submitted),
+        ("prefilled", "Prefilled", window.prefilled),
+        ("skipped", "Skipped", window.skipped),
+        ("blocked", "Blocked", window.blocked),
+        ("failed", "Failed", window.failed),
+    ] {
+        metrics = metrics.child(
+            col()
+                .key(format!("automation-summary-{key}"))
+                .w(90.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(label).font(k.ty.small).color(k.c.text_faint).wrap())
+                .child(
+                    text(count.to_string())
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .single_line(),
+                ),
+        );
+    }
+
+    let mut content = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .px(16.0)
+        .py(12.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    text("Automation summary")
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
+                )
+                .child(spacer())
+                .child(range_switch),
+        )
+        .child(metrics);
+    if window.ambiguous > 0 {
+        content = content.child(
+            text(format!("Needs manual check · {}", window.ambiguous))
+                .key("automation-summary-ambiguous")
+                .font(k.ty.small_medium)
+                .color(warning_color(k)),
+        );
+    }
+
+    let mut reasons = row().w_full().min_w(0.0).gap(8.0).flex_wrap();
+    if window.top_reasons.is_empty() {
+        reasons = reasons.child(
+            text("No skips or blocks in this period.")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .wrap(),
+        );
+    } else {
+        content = content.child(
+            text("Top reasons for skips and blocks")
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        );
+        for (idx, (reason, count)) in window.top_reasons.iter().enumerate() {
+            reasons = reasons.child(
+                Badge::new(format!("{} · {count}", humanize_snake_case(reason)))
+                    .variant(BadgeVariant::Subtle)
+                    .build(k)
+                    .key(format!("automation-summary-reason-{idx}")),
+            );
+        }
+    }
+    group_card(k, vec![content.child(reasons)]).key("auto-submit-audit-summary")
+}
+
 pub fn activity_pane(s: &AppState, k: &Kit) -> El {
     let pill_k = pill_kit(k, 26.0, 12.0);
     let active_idx = match s.activity_log_tab {
@@ -2377,11 +2490,12 @@ pub fn activity_pane(s: &AppState, k: &Kit) -> El {
             .segment_key(1, "activity-tab-automation")
             .fit()
             .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
-                st.activity_log_tab = if i == 1 {
-                    ActivityLogTab::AutomationLog
+                if i == 1 {
+                    st.activity_log_tab = ActivityLogTab::AutomationLog;
+                    st.refresh_automation_audit_log();
                 } else {
-                    ActivityLogTab::ScoringDecisions
-                };
+                    st.activity_log_tab = ActivityLogTab::ScoringDecisions;
+                }
             })
             .build(pill_k);
 
@@ -2508,12 +2622,16 @@ pub fn activity_pane(s: &AppState, k: &Kit) -> El {
         }
     };
 
-    col()
-        .w_full()
-        .min_w(0.0)
-        .gap(12.0)
-        .child(section_header("Recent logs", Some(switcher), k))
-        .child(card)
+    let mut pane =
+        col()
+            .w_full()
+            .min_w(0.0)
+            .gap(12.0)
+            .child(section_header("Recent logs", Some(switcher), k));
+    if s.activity_log_tab == ActivityLogTab::AutomationLog {
+        pane = pane.child(automation_audit_summary_strip(s, k));
+    }
+    pane.child(card)
 }
 
 /// Focused modal dialog for creating or editing a `SystemPrompt`.

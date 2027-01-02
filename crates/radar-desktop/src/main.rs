@@ -8,7 +8,7 @@ use radar_core::{
     BrowserFallback, MonitoringMode, PriorityGate, ProxyConfig, SystemClock, ThemeMode,
     WreqTransport,
 };
-use radar_desktop::ui::state::{AppState, SettingsTab};
+use radar_desktop::ui::state::{ActivityLogTab, AppState, SettingsTab};
 use radar_desktop::ui::theme::{theme_mode_to_color_scheme, tray_icon_rgba};
 use radar_desktop::{
     AutostartPort, DesktopEngine, RuneNotificationTraySink, SecretStore, StartupDbOutcome,
@@ -1773,6 +1773,13 @@ fn main() {
                 s.seed_demo_data();
                 s.seed_demo_auto_submit_audit_log();
                 s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Activity);
+            }),
+            ("settings-automation-log", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.seed_demo_auto_submit_audit_log();
+                s.dismiss_all_toasts();
+                s.activity_log_tab = ActivityLogTab::AutomationLog;
                 s.open_settings(SettingsTab::Activity);
             }),
             ("settings-about", |s: &mut AppState| {

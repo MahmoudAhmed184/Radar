@@ -591,6 +591,83 @@ fn open_from_notification_to_composer_loads_job_and_resolves_rules_without_ai_ca
 }
 
 #[test]
+fn automation_log_switches_summary_windows_without_filtering_recent_rows() {
+    let mut s = demo_state();
+    s.seed_demo_auto_submit_audit_log();
+    let skipped = s.auto_submit_audit_log.last_mut().unwrap();
+    skipped.occurred_at = chrono::Utc::now() - chrono::Duration::days(10);
+    s.open_settings(SettingsTab::Activity);
+
+    let mut rt = Runtime::new(s, view, (1280.0, 900.0), Env::default());
+    rt.poll = Some(poll);
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(!has_elem(&rt, "auto-submit-audit-summary"));
+    tap(&mut rt, "activity-tab-automation");
+    assert!(has_elem(&rt, "auto-submit-audit-log-list"));
+    assert!(text_inside(&rt, "automation-summary-skipped").contains('0'));
+    assert!(text_inside(&rt, "automation-summary-blocked").contains('1'));
+    assert!(!text_inside(&rt, "auto-submit-audit-summary").contains("Quiet hours active"));
+
+    tap(&mut rt, "automation-audit-range-30-days");
+    assert!(text_inside(&rt, "automation-summary-skipped").contains('1'));
+    assert!(text_inside(&rt, "auto-submit-audit-summary").contains("Quiet hours active"));
+    assert_eq!(rt.state.auto_submit_audit_log.len(), 3);
+    tap(&mut rt, "automation-audit-range-7-days");
+    assert!(text_inside(&rt, "automation-summary-skipped").contains('0'));
+    assert!(has_elem(&rt, "auto-submit-audit-log-list"));
+
+    tap(&mut rt, "activity-tab-scoring");
+    assert!(!has_elem(&rt, "auto-submit-audit-summary"));
+}
+
+#[test]
+fn automation_log_refreshes_from_the_store_while_open_and_on_return() {
+    use radar_core::{SystemClock, WreqTransport};
+    use radar_desktop::ui::state::ActivityLogTab;
+    use radar_desktop::{DesktopEngine, RuneNotificationTraySink};
+
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("audit.db")).unwrap();
+    let mut s = AppState::empty();
+    s.seed_demo_auto_submit_audit_log();
+    let skipped = s.auto_submit_audit_log.pop().unwrap();
+    s.auto_submit_audit_log.clear();
+    for _ in 0..16 {
+        store.append_apply_audit_log(&skipped).unwrap();
+    }
+    s.engine = Some(DesktopEngine::new(
+        store.clone(),
+        Arc::new(WreqTransport::chrome_default().unwrap()),
+        Arc::new(SystemClock),
+        Arc::new(RuneNotificationTraySink::new(Arc::new(Mutex::new(None)))),
+    ));
+    s.activity_log_tab = ActivityLogTab::AutomationLog;
+    s.open_settings(SettingsTab::Activity);
+    let count = |s: &AppState| {
+        s.automation_audit_summary
+            .as_ref()
+            .unwrap()
+            .last_7_days
+            .skipped
+    };
+    assert_eq!(count(&s), 16);
+    assert_eq!(s.auto_submit_audit_log.len(), 15);
+
+    store.append_apply_audit_log(&skipped).unwrap();
+    s.on_engine_wake();
+    assert_eq!(count(&s), 17);
+    s.request_switch_settings_tab(SettingsTab::AutoSubmit);
+    store.append_apply_audit_log(&skipped).unwrap();
+    s.on_engine_wake();
+    assert_eq!(count(&s), 17);
+    s.request_switch_settings_tab(SettingsTab::Activity);
+    assert_eq!(count(&s), 18);
+    assert_eq!(s.auto_submit_audit_log.len(), 15);
+}
+
+#[test]
 fn auto_submit_settings_confirm_dialog_kill_switch_khamsat_lock_indicator_and_audit_log() {
     use radar_core::AutoSubmitMode;
 
